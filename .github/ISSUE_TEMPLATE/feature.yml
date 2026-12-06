@@ -2,6 +2,13 @@ name: Feature
 description: A roadmap feature with acceptance criteria
 labels: [feature]
 body:
+  - type: dropdown
+    id: track
+    attributes:
+      label: Track (ADR-0003)
+      description: Add the matching platform label after filing.
+      options: [shared, windows, linux]
+    validations: { required: true }
   - type: textarea
     id: what
     attributes: { label: What and why }

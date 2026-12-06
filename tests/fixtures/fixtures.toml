@@ -1,7 +1,7 @@
 # Test portraits. Images are NOT committed: `cargo xtask fetch-fixtures` downloads them into
 # tests/fixtures/cache/ (Wikimedia standard thumbnails, max 3840 px wide) and checks the SHA-256 pins in fixtures.lock.
 # Source: Wikimedia Commons (CC0 / public domain / CC BY / CC BY-SA). Attribution kept per entry.
-# Tags were inferred from titles/descriptions and are UNVERIFIED until reviewed at the M0 gate.
+# Tags were checked against a contact sheet at the M0 gate (2026-12-06). Open questions are in docs/explore/M0.md.
 
 [[fixture]]
 id = "brunette-woman-portrait-unsplash"
@@ -21,7 +21,7 @@ page = "https://commons.wikimedia.org/wiki/File:Portrait_of_elderly_woman_(Unspl
 license = "CC0"
 artist = "Christian Gertenbach kc_gertenbach"
 size = "1920x2880"
-tags = ["woman", "elderly", "asian", "wrinkles"]
+tags = ["woman", "elderly", "asian", "wrinkles", "seated", "small-face"]
 
 [[fixture]]
 id = "smiling-woman-in-blanket-unsplash"
@@ -51,7 +51,7 @@ page = "https://commons.wikimedia.org/wiki/File:Curly_hair_and_freckles_man_(Uns
 license = "CC0"
 artist = "Jeremy Bishop tidesinourveins"
 size = "1920x2880"
-tags = ["man", "freckles", "curly-hair"]
+tags = ["man", "freckles", "curly-hair", "monochrome"]
 
 [[fixture]]
 id = "face-portrait-unsplash"
@@ -81,7 +81,7 @@ page = "https://commons.wikimedia.org/wiki/File:Man_in_front_of_brick_wall_(Unsp
 license = "CC0"
 artist = "Brooke Cagle brookecagle"
 size = "3840x2560"
-tags = ["man", "young"]
+tags = ["man", "young", "full-body", "small-face"]
 
 [[fixture]]
 id = "man-vanguard-glasses-outdoors-unsplash"
@@ -101,7 +101,7 @@ page = "https://commons.wikimedia.org/wiki/File:Man_with_a_white_beard_and_glass
 license = "CC0"
 artist = "Angelina Litvin"
 size = "1920x2880"
-tags = ["man", "elderly", "beard", "glasses"]
+tags = ["man", "elderly", "beard", "glasses", "monochrome"]
 
 [[fixture]]
 id = "man-with-wrinkles-and-cap-unsplash"
@@ -141,7 +141,7 @@ page = "https://commons.wikimedia.org/wiki/File:Helsinki_woman_in_hat_(Unsplash)
 license = "CC0"
 artist = "Toni Hukkanen hukkanen"
 size = "3840x2415"
-tags = ["woman", "hat"]
+tags = ["woman", "hat", "backlit", "monochrome", "small-face"]
 
 [[fixture]]
 id = "kyiv-city-body-portrait-unsplash"
@@ -151,7 +151,7 @@ page = "https://commons.wikimedia.org/wiki/File:Kyiv_city_body_portrait_(Unsplas
 license = "CC0"
 artist = "Olenka Kotyk olenka_kotyk"
 size = "1920x2880"
-tags = ["woman", "full-body"]
+tags = ["woman", "full-body", "monochrome", "no-frontal-face", "dancer"]
 
 [[fixture]]
 id = "old-asian-man-in-black-and-white"
@@ -171,7 +171,7 @@ page = "https://commons.wikimedia.org/wiki/File:Closed_Eyes_(Unsplash).jpg"
 license = "CC0"
 artist = "Toa Heftiba heftiba"
 size = "1920x2963"
-tags = ["man", "beard", "closed-eyes"]
+tags = ["man", "beard", "closed-eyes", "dreadlocks"]
 
 [[fixture]]
 id = "expresion-unsplash"
@@ -181,7 +181,7 @@ page = "https://commons.wikimedia.org/wiki/File:Expresion!_(Unsplash).jpg"
 license = "CC0"
 artist = "Rikky Alves rikkyalves"
 size = "1920x1282"
-tags = ["expression", "glasses"]
+tags = ["woman", "sunglasses", "expression"]
 
 [[fixture]]
 id = "old-man-with-hearing-aid-unsplash"
@@ -191,7 +191,7 @@ page = "https://commons.wikimedia.org/wiki/File:Old_man_with_hearing_aid._(Unspl
 license = "CC0"
 artist = "JD  Mason jmason"
 size = "3840x2560"
-tags = ["man", "elderly", "hearing-aid"]
+tags = ["man", "elderly", "hearing-aid", "profile", "low-key"]
 
 [[fixture]]
 id = "business-professional-unsplash"
@@ -201,7 +201,7 @@ page = "https://commons.wikimedia.org/wiki/File:Business_Professional_(Unsplash)
 license = "CC0"
 artist = "Heng Films hengfilms"
 size = "3840x2159"
-tags = ["man", "suit", "clothes"]
+tags = ["man", "suit", "clothes", "no-face"]
 
 [[fixture]]
 id = "bride-with-a-regal-bouquet-unsplash"
@@ -211,7 +211,7 @@ page = "https://commons.wikimedia.org/wiki/File:Bride_with_a_regal_bouquet_(Unsp
 license = "CC0"
 artist = "Beatriz Pérez Moya beatriz_perez"
 size = "1920x2945"
-tags = ["woman", "bride", "dress", "clothes"]
+tags = ["woman", "bride", "dress", "clothes", "no-face"]
 
 [[fixture]]
 id = "bride-leans-into-husband-unsplash"
@@ -231,7 +231,7 @@ page = "https://commons.wikimedia.org/wiki/File:Fashionable_woman_and_bokeh_(Uns
 license = "CC0"
 artist = "chelsea ferenando chelferen"
 size = "3840x2560"
-tags = ["woman", "large-file", "bokeh"]
+tags = ["woman", "dark-skin", "bokeh", "monochrome"]
 
 [[fixture]]
 id = "sitting-and-smiling-unsplash"
@@ -241,7 +241,7 @@ page = "https://commons.wikimedia.org/wiki/File:Sitting_And_Smiling_(Unsplash).j
 license = "CC0"
 artist = "Brooke Cagle brookecagle"
 size = "3840x2560"
-tags = ["smile", "beard"]
+tags = ["man", "smile", "beard", "dreadlocks"]
 
 [[fixture]]
 id = "kutia-kondh-woman-3"
@@ -251,7 +251,7 @@ page = "https://commons.wikimedia.org/wiki/File:Kutia_kondh_woman_3.jpg"
 license = "CC BY-SA 4.0"
 artist = "PICQ, background blur by Samsara"
 size = "1920x1474"
-tags = ["woman", "south-asian", "dark-skin", "facial-tattoo"]
+tags = ["woman", "south-asian", "dark-skin", "facial-tattoo", "jewelry", "smile", "teeth"]
 
 [[fixture]]
 id = "portrait-nepalese-hindu-priest-in-kathmandu-070a"
@@ -271,7 +271,7 @@ page = "https://commons.wikimedia.org/wiki/File:Old_man_smoking_hookah,_near_Jai
 license = "CC BY-SA 4.0"
 artist = "Yann Forget"
 size = "1920x2816"
-tags = ["man", "elderly", "south-asian", "beard"]
+tags = ["man", "elderly", "south-asian", "beard", "turban", "full-body", "seated"]
 
 [[fixture]]
 id = "fishmonger-smiling-maracaibo-street-market-venez"
@@ -281,7 +281,7 @@ page = "https://commons.wikimedia.org/wiki/File:Fishmonger_smiling,_Maracaibo_st
 license = "CC0"
 artist = "Wilfredo Rodríguez (Wilfredor)"
 size = "1920x1278"
-tags = ["man", "latino", "smile", "beard"]
+tags = ["man", "latino", "smile", "beard", "hat", "missing-teeth", "monochrome"]
 
 [[fixture]]
 id = "winter-baby-10-months-old"

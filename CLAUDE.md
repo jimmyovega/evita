@@ -6,6 +6,12 @@ Targets:
 - **Linux:** ZenBook UX434DA running Omarchy (Arch, Hyprland/Wayland, kernel 7.x), Ryzen 7 3700U (4c/8t), **Radeon Vega 10 iGPU (gfx902, shared memory)**, 13.6 GB RAM, 1920×1080 display, btrfs.
   ROCm/MIGraphX don't support this GPU. Use Vulkan (RADV) for both rendering and inference; the CPU is the fallback.
 
+## Start here: project hub in Notion
+Status, the full plan, the handoff guide, benchmarks, test runs and lessons learned live in the user's Notion page **Evita**: https://app.notion.com/p/42e3c01a5a498173a9c9cd8c0ae76aad (private; needs the Notion connector).
+- Read the hub's **Status** table and **Evita Lessons** before starting work.
+- Before ending a session, update **Status** (date, milestone, last commit, blockers, next step). Add rows to **Evita Test Runs**, **Evita Benchmarks** and **Evita Lessons** as they happen.
+- Code-adjacent docs (ADRs, test plan, charters) stay in this repo. Without Notion access, use `docs/roadmap.md`, `docs/explore/` and GitHub issues, and tell the user Notion wasn't updated.
+
 ## Ground rules
 - **Clean-room.** Nothing from Evoto's binaries, models, shaders, configs, or assets goes into this repo. Only its public feature set informs design (see `docs/research/evoto-feature-taxonomy.md`). Never decrypt `resources/pixcook` or `effect.json` files.
 - **Models are not committed.** Add them to `models/manifest.toml` (license recorded), publish as Release assets (tag `models-v1`), pin `sha256`, fetch with `cargo xtask fetch-models`.

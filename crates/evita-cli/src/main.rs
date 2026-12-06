@@ -1,9 +1,12 @@
 //! `evita` — headless command line. `apply`, `analyze` and `bench` land in M1–M3.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use evita_ml::{Manifest, ModelStatus};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Where the model manifest lives relative to the repo root or the unpacked release.
+const MANIFEST_REL: &str = "models/manifest.toml";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,9 +25,36 @@ enum Command {
     Info,
     /// List models in the manifest and their status.
     Models {
-        #[arg(long, default_value = "models/manifest.toml")]
-        manifest: PathBuf,
+        /// Manifest file. Default: models/manifest.toml in the current folder,
+        /// then next to the evita executable.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
+}
+
+/// Picks the manifest: an explicit path wins; otherwise the first existing
+/// default among the current folder and the executable's folder.
+fn resolve_manifest(
+    explicit: Option<PathBuf>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    let candidates: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(exe_dir)
+        .map(|d| d.join(MANIFEST_REL))
+        .collect();
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Ok(found.clone());
+    }
+    let tried = candidates
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    bail!("no model manifest found; looked in:\n{tried}\nPass --manifest <file> to choose one.")
 }
 
 fn main() -> Result<()> {
@@ -38,7 +68,14 @@ fn main() -> Result<()> {
             );
         }
         Command::Models { manifest } => {
-            let m = Manifest::load(&manifest)?;
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let path = resolve_manifest(manifest, &std::env::current_dir()?, exe_dir.as_deref())?;
+            let m = Manifest::load(&path)?;
+            if m.models.is_empty() {
+                println!("no models in {}", path.display());
+            }
             for e in &m.models {
                 let s = match e.status {
                     ModelStatus::Planned => "planned",
@@ -52,4 +89,51 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("evita-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put_manifest(dir: &Path) -> PathBuf {
+        let p = dir.join(MANIFEST_REL);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "").unwrap();
+        p
+    }
+
+    #[test]
+    fn explicit_path_wins() {
+        let d = temp("explicit");
+        put_manifest(&d);
+        let p = resolve_manifest(Some("x.toml".into()), &d, Some(&d)).unwrap();
+        assert_eq!(p, PathBuf::from("x.toml"));
+    }
+
+    #[test]
+    fn prefers_current_folder_then_exe_folder() {
+        let (cwd, exe) = (temp("cwd"), temp("exe"));
+        let in_exe = put_manifest(&exe);
+        assert_eq!(resolve_manifest(None, &cwd, Some(&exe)).unwrap(), in_exe);
+        let in_cwd = put_manifest(&cwd);
+        assert_eq!(resolve_manifest(None, &cwd, Some(&exe)).unwrap(), in_cwd);
+    }
+
+    #[test]
+    fn missing_everywhere_names_every_place_tried() {
+        let (cwd, exe) = (temp("none-cwd"), temp("none-exe"));
+        let msg = resolve_manifest(None, &cwd, Some(&exe))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(&cwd.display().to_string()), "{msg}");
+        assert!(msg.contains(&exe.display().to_string()), "{msg}");
+    }
 }

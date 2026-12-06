@@ -11,9 +11,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
-    #[error("reading {path}: {source}")]
+    // The underlying error is exposed as `source()`, not repeated in the
+    // message, so error reporters (anyhow) print it exactly once.
+    #[error("reading {path}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("parsing manifest: {0}")]
+    #[error("invalid manifest TOML")]
     Parse(#[from] toml::de::Error),
     #[error("duplicate model name `{0}`")]
     Duplicate(String),

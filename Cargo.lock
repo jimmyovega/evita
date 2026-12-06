@@ -1246,6 +1246,7 @@ dependencies = [
  "anyhow",
  "evita-ml",
  "serde",
+ "sha2",
  "toml",
  "ureq",
 ]

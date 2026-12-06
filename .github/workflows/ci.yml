@@ -22,8 +22,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-targets --locked
       - run: cargo run -p evita-cli --locked -- models
+      # Type-check the Windows build on Linux minutes so the linux track can't
+      # break Windows unnoticed (ADR-0003). No linking, so no MSVC needed.
+      # xtask is excluded: its TLS stack compiles C code, which needs MSVC.
+      - name: Check Windows target
+        run: cargo clippy --workspace --exclude xtask --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings

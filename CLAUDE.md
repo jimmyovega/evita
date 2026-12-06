@@ -12,6 +12,18 @@ Status, the full plan, the handoff guide, benchmarks, test runs and lessons lear
 - Before ending a session, update **Status** (date, milestone, last commit, blockers, next step). Add rows to **Evita Test Runs**, **Evita Benchmarks** and **Evita Lessons** as they happen.
 - Code-adjacent docs (ADRs, test plan, charters) stay in this repo. Without Notion access, use `docs/roadmap.md`, `docs/explore/` and GitHub issues, and tell the user Notion wasn't updated.
 
+## Platform tracks (ADR-0003)
+Development runs in parallel on two machines, sharing one `main`. Work out your track from the OS you're running on:
+- **Windows → `windows` track:** shared features first, DirectML/CUDA backend, Windows packaging and performance.
+- **Linux (Omarchy) → `linux` track:** Vulkan/CPU inference backends, Wayland/Hyprland, PKGBUILD, Linux performance, and checking every shared feature on Vega 10.
+- **Cloud session → no platform track:** `shared` CPU work only.
+
+Rules:
+- `git pull` at the start of every session. Branch as `win/…`, `linux/…` or `shared/…`, and merge to `main` by PR within a day or two, once Linux and Windows CI both pass.
+- Pick issues labeled for your track or `shared`. Change a shared crate's public API only in a `shared/` PR.
+- Platform code goes behind traits in `evita-gpu`/`evita-ml` with `cfg(target_os)` and target-specific dependencies, never scattered through effects or UI.
+- Update only your track's row in the Notion Status table, and set Track on the Notion rows you add.
+
 ## Ground rules
 - **Clean-room.** Nothing from Evoto's binaries, models, shaders, configs, or assets goes into this repo. Only its public feature set informs design (see `docs/research/evoto-feature-taxonomy.md`). Never decrypt `resources/pixcook` or `effect.json` files.
 - **Models are not committed.** Add them to `models/manifest.toml` (license recorded), publish as Release assets (tag `models-v1`), pin `sha256`, fetch with `cargo xtask fetch-models`.

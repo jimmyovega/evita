@@ -1,4 +1,4 @@
-name: release
+﻿name: release
 # v*-explore tags -> pre-release demo builds for the milestone exploratory gate.
 # v* tags        -> full releases.
 on:
@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p evita-cli -p evita-app

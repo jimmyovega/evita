@@ -1,0 +1,18 @@
+[package]
+name = "evita-app"
+description = "egui desktop editor (M2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+evita-core.workspace = true
+evita-gpu.workspace = true
+evita-io.workspace = true
+evita-vision.workspace = true
+evita-effects.workspace = true
+
+[lints]
+workspace = true

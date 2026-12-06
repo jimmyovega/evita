@@ -1,0 +1,86 @@
+//! `cargo xtask <command>`
+//!   fetch-models   download every `ready` model into models/cache/ and verify SHA-256
+//!   verify-models  re-hash cached models against the manifest
+
+use anyhow::{Context, Result, bail};
+use evita_ml::{Manifest, manifest::sha256_file};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn main() -> Result<()> {
+    let cmd = std::env::args().nth(1).unwrap_or_default();
+    let manifest = Manifest::load(&root().join("models/manifest.toml"))?;
+    let cache = root().join("models/cache");
+    match cmd.as_str() {
+        "fetch-models" => fetch(&manifest, &cache),
+        "verify-models" => verify(&manifest, &cache),
+        _ => {
+            eprintln!("usage: cargo xtask <fetch-models|verify-models>");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
+    fs::create_dir_all(cache)?;
+    let mut n = 0;
+    for e in m.ready() {
+        let dest = cache.join(e.file_name());
+        let want = e.sha256.as_deref().unwrap_or_default();
+        if dest.exists() && sha256_file(&dest)? == want {
+            println!("ok      {}", e.name);
+            continue;
+        }
+        let url = e.url.as_deref().unwrap_or_default();
+        println!("fetch   {} <- {url}", e.name);
+        // Private release assets need a token; GITHUB_TOKEN or `gh auth token`.
+        let mut req = ureq::get(url).set("Accept", "application/octet-stream");
+        if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .with_context(|| format!("downloading {}", e.name))?;
+        let tmp = dest.with_extension("part");
+        io::copy(&mut resp.into_reader(), &mut fs::File::create(&tmp)?)?;
+        let got = sha256_file(&tmp)?;
+        if got != want {
+            fs::remove_file(&tmp).ok();
+            bail!("{}: sha256 mismatch (got {got}, want {want})", e.name);
+        }
+        fs::rename(&tmp, &dest)?;
+        n += 1;
+    }
+    let planned = m.models.len() - m.ready().count();
+    println!("{n} downloaded; {planned} model(s) still planned (not yet published)");
+    Ok(())
+}
+
+fn verify(m: &Manifest, cache: &Path) -> Result<()> {
+    let mut bad = 0;
+    for e in m.ready() {
+        let p = cache.join(e.file_name());
+        let status = match sha256_file(&p) {
+            Ok(h) if Some(h.as_str()) == e.sha256.as_deref() => "ok",
+            Ok(_) => {
+                bad += 1;
+                "MISMATCH"
+            }
+            Err(_) => {
+                bad += 1;
+                "missing"
+            }
+        };
+        println!("{status:<9} {}", e.name);
+    }
+    if bad > 0 {
+        bail!("{bad} model(s) failed verification");
+    }
+    Ok(())
+}

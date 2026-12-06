@@ -1,0 +1,12 @@
+name: Feature
+description: A roadmap feature with acceptance criteria
+labels: [feature]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What and why }
+    validations: { required: true }
+  - type: textarea
+    id: acceptance
+    attributes: { label: Acceptance criteria, value: "- [ ] \n- [ ] tests: \n- [ ] perf: " }
+    validations: { required: true }

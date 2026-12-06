@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "LicenseRef-Personal-Use"
+publish = false
+
+[workspace.dependencies]
+evita-core = { path = "crates/evita-core" }
+evita-gpu = { path = "crates/evita-gpu" }
+evita-ml = { path = "crates/evita-ml" }
+evita-vision = { path = "crates/evita-vision" }
+evita-effects = { path = "crates/evita-effects" }
+evita-io = { path = "crates/evita-io" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sha2 = "0.10"
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

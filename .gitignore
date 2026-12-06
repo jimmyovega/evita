@@ -1,0 +1,8 @@
+/target
+/models/cache/
+/out/
+*.onnx
+*.ncnn.*
+*.pdb
+.DS_Store
+/tests/fixtures/private/

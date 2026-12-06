@@ -1,0 +1,30 @@
+name: Exploratory finding
+description: Something found during a milestone exploratory session
+labels: [exploratory]
+body:
+  - type: input
+    id: milestone
+    attributes: { label: Milestone / build, placeholder: "M4 · v0.4.0-explore" }
+    validations: { required: true }
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options: [blocker, major, minor, cosmetic, idea]
+    validations: { required: true }
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options: [Windows / RTX 3050 Ti, Omarchy / AMD, both]
+  - type: textarea
+    id: steps
+    attributes: { label: Steps to reproduce, description: Photo type, sliders, actions }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: Expected vs actual (attach before/after crops and the report bundle) }
+  - type: textarea
+    id: test
+    attributes: { label: Regression test idea }

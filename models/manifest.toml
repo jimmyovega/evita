@@ -1,0 +1,85 @@
+# Models Evita may load. Weights are NOT stored in git.
+# status = "planned" -> chosen, not yet exported to ONNX / uploaded.
+# status = "ready"   -> url + sha256 pinned; `cargo xtask fetch-models` downloads into models/cache/.
+# Hosting: GitHub Release assets on the private repo (tag `models-v1`).
+# Personal-use project: non-commercial licenses are acceptable but recorded here.
+
+[[model]]
+name = "scrfd_2.5g"
+task = "face-detect"
+milestone = "M3"
+source = "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+license = "InsightFace (non-commercial)"
+status = "planned"
+
+[[model]]
+name = "yunet_2023mar"
+task = "face-detect-fallback"
+milestone = "M3"
+source = "https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet"
+license = "MIT"
+status = "planned"
+
+[[model]]
+name = "mediapipe_face_landmarker"
+task = "face-landmarks-478-iris"
+milestone = "M3"
+source = "https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker"
+license = "Apache-2.0"
+status = "planned"
+
+[[model]]
+name = "bisenet_face_parsing"
+task = "face-parsing-19class"
+milestone = "M3"
+source = "https://github.com/zllrunning/face-parsing.PyTorch"
+license = "MIT code; CelebAMask-HQ data non-commercial"
+status = "planned"
+
+[[model]]
+name = "dwpose_wholebody"
+task = "pose-133kp"
+milestone = "M3"
+source = "https://github.com/IDEA-Research/DWPose"
+license = "Apache-2.0"
+status = "planned"
+
+[[model]]
+name = "schp_lip"
+task = "human-parsing-clothes"
+milestone = "M3"
+source = "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing"
+license = "MIT code; LIP data research-only"
+status = "planned"
+
+[[model]]
+name = "birefnet_lite"
+task = "matting"
+milestone = "M3"
+source = "https://github.com/ZhengPeng7/BiRefNet"
+license = "MIT"
+status = "planned"
+
+[[model]]
+name = "migan_512"
+task = "inpaint-fast"
+milestone = "M4"
+source = "https://github.com/Picsart-AI-Research/MI-GAN"
+license = "MIT"
+status = "planned"
+
+[[model]]
+name = "lama_big"
+task = "inpaint-quality"
+milestone = "M5"
+source = "https://github.com/advimman/lama"
+license = "Apache-2.0"
+status = "planned"
+
+[[model]]
+name = "gfpgan_1.4"
+task = "face-restore-optional"
+milestone = "M8"
+source = "https://github.com/TencentARC/GFPGAN"
+license = "Apache-2.0 (some components non-commercial)"
+status = "planned"

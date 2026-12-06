@@ -1245,6 +1245,8 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "evita-ml",
+ "serde",
+ "toml",
  "ureq",
 ]
 

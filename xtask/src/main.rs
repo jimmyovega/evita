@@ -1,6 +1,7 @@
 //! `cargo xtask <command>`
 //!   fetch-models   download every `ready` model into models/cache/ and verify SHA-256
 //!   verify-models  re-hash cached models against the manifest
+//!   fetch-fixtures download test portraits into tests/fixtures/cache/; pins SHA-256 in fixtures.lock
 
 use anyhow::{Context, Result, bail};
 use evita_ml::{Manifest, manifest::sha256_file};
@@ -9,19 +10,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod fixtures;
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 fn main() -> Result<()> {
     let cmd = std::env::args().nth(1).unwrap_or_default();
+    if cmd == "fetch-fixtures" {
+        return fixtures::fetch(&root().join("tests/fixtures"));
+    }
     let manifest = Manifest::load(&root().join("models/manifest.toml"))?;
     let cache = root().join("models/cache");
     match cmd.as_str() {
         "fetch-models" => fetch(&manifest, &cache),
         "verify-models" => verify(&manifest, &cache),
         _ => {
-            eprintln!("usage: cargo xtask <fetch-models|verify-models>");
+            eprintln!("usage: cargo xtask <fetch-models|verify-models|fetch-fixtures>");
             std::process::exit(2);
         }
     }

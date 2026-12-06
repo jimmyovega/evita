@@ -1,0 +1,304 @@
+# Test portraits. Images are NOT committed: `cargo xtask fetch-fixtures` downloads them into
+# tests/fixtures/cache/ (Wikimedia standard thumbnails, max 3840 px wide) and checks the SHA-256 pins in fixtures.lock.
+# Source: Wikimedia Commons (CC0 / public domain / CC BY / CC BY-SA). Attribution kept per entry.
+# Tags were inferred from titles/descriptions and are UNVERIFIED until reviewed at the M0 gate.
+
+[[fixture]]
+id = "brunette-woman-portrait-unsplash"
+title = "Brunette woman portrait (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/16/Brunette_woman_portrait_%28Unsplash%29.jpg/3840px-Brunette_woman_portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Brunette_woman_portrait_(Unsplash).jpg"
+license = "CC0"
+artist = "Christopher Campbell chrisjoelcampbell"
+size = "3840x2560"
+tags = ["woman", "light-skin", "headshot"]
+
+[[fixture]]
+id = "portrait-of-elderly-woman-unsplash"
+title = "Portrait of elderly woman (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/70/Portrait_of_elderly_woman_%28Unsplash%29.jpg/1920px-Portrait_of_elderly_woman_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Portrait_of_elderly_woman_(Unsplash).jpg"
+license = "CC0"
+artist = "Christian Gertenbach kc_gertenbach"
+size = "1920x2880"
+tags = ["woman", "elderly", "asian", "wrinkles"]
+
+[[fixture]]
+id = "smiling-woman-in-blanket-unsplash"
+title = "Smiling woman in blanket (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0f/Smiling_woman_in_blanket_%28Unsplash%29.jpg/3840px-Smiling_woman_in_blanket_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Smiling_woman_in_blanket_(Unsplash).jpg"
+license = "CC0"
+artist = "REASONS ART reas"
+size = "3840x2550"
+tags = ["woman", "smile", "teeth"]
+
+[[fixture]]
+id = "woman-knitwear-car-unsplash"
+title = "Woman knitwear car (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/8c/Woman_knitwear_car_%28Unsplash%29.jpg/1920px-Woman_knitwear_car_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Woman_knitwear_car_(Unsplash).jpg"
+license = "CC0"
+artist = "Brooke Cagle brookecagle"
+size = "1920x2880"
+tags = ["woman", "young"]
+
+[[fixture]]
+id = "curly-hair-and-freckles-man-unsplash"
+title = "Curly hair and freckles man (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/16/Curly_hair_and_freckles_man_%28Unsplash%29.jpg/1920px-Curly_hair_and_freckles_man_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Curly_hair_and_freckles_man_(Unsplash).jpg"
+license = "CC0"
+artist = "Jeremy Bishop tidesinourveins"
+size = "1920x2880"
+tags = ["man", "freckles", "curly-hair"]
+
+[[fixture]]
+id = "face-portrait-unsplash"
+title = "Face portrait (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/04/Face_portrait_%28Unsplash%29.jpg/3840px-Face_portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Face_portrait_(Unsplash).jpg"
+license = "CC0"
+artist = "William Stitt willpower"
+size = "3840x2560"
+tags = ["man", "dark-skin", "headshot"]
+
+[[fixture]]
+id = "gray-haired-man-portrait-unsplash"
+title = "Gray-haired man portrait (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bf/Gray-haired_man_portrait_%28Unsplash%29.jpg/3840px-Gray-haired_man_portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Gray-haired_man_portrait_(Unsplash).jpg"
+license = "CC0"
+artist = "Foto  Sushi fotosushi"
+size = "3840x2560"
+tags = ["man", "elderly", "gray-hair"]
+
+[[fixture]]
+id = "man-in-front-of-brick-wall-unsplash"
+title = "Man in front of brick wall (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c4/Man_in_front_of_brick_wall_%28Unsplash%29.jpg/3840px-Man_in_front_of_brick_wall_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Man_in_front_of_brick_wall_(Unsplash).jpg"
+license = "CC0"
+artist = "Brooke Cagle brookecagle"
+size = "3840x2560"
+tags = ["man", "young"]
+
+[[fixture]]
+id = "man-vanguard-glasses-outdoors-unsplash"
+title = "Man vanguard glasses outdoors (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6e/Man_vanguard_glasses_outdoors_%28Unsplash%29.jpg/1920px-Man_vanguard_glasses_outdoors_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Man_vanguard_glasses_outdoors_(Unsplash).jpg"
+license = "CC0"
+artist = "Seth Doyle sethdoylee"
+size = "1920x1875"
+tags = ["man", "glasses"]
+
+[[fixture]]
+id = "man-with-a-white-beard-and-glasses-by-angelina-l"
+title = "Man with a white beard and glasses, by Angelina Litvin, 2015-10-05 (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f9/Man_with_a_white_beard_and_glasses%2C_by_Angelina_Litvin%2C_2015-10-05_%28Unsplash%29.jpg/1920px-Man_with_a_white_beard_and_glasses%2C_by_Angelina_Litvin%2C_2015-10-05_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Man_with_a_white_beard_and_glasses,_by_Angelina_Litvin,_2015-10-05_(Unsplash).jpg"
+license = "CC0"
+artist = "Angelina Litvin"
+size = "1920x2880"
+tags = ["man", "elderly", "beard", "glasses"]
+
+[[fixture]]
+id = "man-with-wrinkles-and-cap-unsplash"
+title = "Man with wrinkles and cap (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/63/Man_with_wrinkles_and_cap_%28Unsplash%29.jpg/3840px-Man_with_wrinkles_and_cap_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Man_with_wrinkles_and_cap_(Unsplash).jpg"
+license = "CC0"
+artist = "Kahar Saidyhalam kahar"
+size = "3840x2555"
+tags = ["man", "elderly", "asian", "wrinkles", "hat"]
+
+[[fixture]]
+id = "portrait-of-a-man-unsplash"
+title = "Portrait of a man (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/91/Portrait_of_a_man_%28Unsplash%29.jpg/3840px-Portrait_of_a_man_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Portrait_of_a_man_(Unsplash).jpg"
+license = "CC0"
+artist = "William Stitt willpower"
+size = "3840x2561"
+tags = ["man", "dark-skin"]
+
+[[fixture]]
+id = "shadowed-portrait-unsplash"
+title = "Shadowed Portrait (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f5/Shadowed_Portrait_%28Unsplash%29.jpg/3840px-Shadowed_Portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Shadowed_Portrait_(Unsplash).jpg"
+license = "CC0"
+artist = "WillSpirit SBLN willspirit"
+size = "3840x2472"
+tags = ["man", "low-light", "shadow"]
+
+[[fixture]]
+id = "helsinki-woman-in-hat-unsplash"
+title = "Helsinki woman in hat (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ed/Helsinki_woman_in_hat_%28Unsplash%29.jpg/3840px-Helsinki_woman_in_hat_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Helsinki_woman_in_hat_(Unsplash).jpg"
+license = "CC0"
+artist = "Toni Hukkanen hukkanen"
+size = "3840x2415"
+tags = ["woman", "hat"]
+
+[[fixture]]
+id = "kyiv-city-body-portrait-unsplash"
+title = "Kyiv city body portrait (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/08/Kyiv_city_body_portrait_%28Unsplash%29.jpg/1920px-Kyiv_city_body_portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Kyiv_city_body_portrait_(Unsplash).jpg"
+license = "CC0"
+artist = "Olenka Kotyk olenka_kotyk"
+size = "1920x2880"
+tags = ["woman", "full-body"]
+
+[[fixture]]
+id = "old-asian-man-in-black-and-white"
+title = "Old Asian Man in Black and White.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/9b/Old_Asian_Man_in_Black_and_White.jpg/1920px-Old_Asian_Man_in_Black_and_White.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Old_Asian_Man_in_Black_and_White.jpg"
+license = "CC0"
+artist = "Ton Henry"
+size = "1920x2878"
+tags = ["man", "elderly", "asian", "monochrome"]
+
+[[fixture]]
+id = "closed-eyes-unsplash"
+title = "Closed Eyes (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/35/Closed_Eyes_%28Unsplash%29.jpg/1920px-Closed_Eyes_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Closed_Eyes_(Unsplash).jpg"
+license = "CC0"
+artist = "Toa Heftiba heftiba"
+size = "1920x2963"
+tags = ["man", "beard", "closed-eyes"]
+
+[[fixture]]
+id = "expresion-unsplash"
+title = "Expresion! (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f3/Expresion%21_%28Unsplash%29.jpg/1920px-Expresion%21_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Expresion!_(Unsplash).jpg"
+license = "CC0"
+artist = "Rikky Alves rikkyalves"
+size = "1920x1282"
+tags = ["expression", "glasses"]
+
+[[fixture]]
+id = "old-man-with-hearing-aid-unsplash"
+title = "Old man with hearing aid. (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1c/Old_man_with_hearing_aid._%28Unsplash%29.jpg/3840px-Old_man_with_hearing_aid._%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Old_man_with_hearing_aid._(Unsplash).jpg"
+license = "CC0"
+artist = "JD  Mason jmason"
+size = "3840x2560"
+tags = ["man", "elderly", "hearing-aid"]
+
+[[fixture]]
+id = "business-professional-unsplash"
+title = "Business Professional (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e4/Business_Professional_%28Unsplash%29.jpg/3840px-Business_Professional_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Business_Professional_(Unsplash).jpg"
+license = "CC0"
+artist = "Heng Films hengfilms"
+size = "3840x2159"
+tags = ["man", "suit", "clothes"]
+
+[[fixture]]
+id = "bride-with-a-regal-bouquet-unsplash"
+title = "Bride with a regal bouquet (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/05/Bride_with_a_regal_bouquet_%28Unsplash%29.jpg/1920px-Bride_with_a_regal_bouquet_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Bride_with_a_regal_bouquet_(Unsplash).jpg"
+license = "CC0"
+artist = "Beatriz Pérez Moya beatriz_perez"
+size = "1920x2945"
+tags = ["woman", "bride", "dress", "clothes"]
+
+[[fixture]]
+id = "bride-leans-into-husband-unsplash"
+title = "Bride leans into husband (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/2c/Bride_leans_into_husband_%28Unsplash%29.jpg/1920px-Bride_leans_into_husband_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Bride_leans_into_husband_(Unsplash).jpg"
+license = "CC0"
+artist = "Brooke Cagle brookecagle"
+size = "1920x2880"
+tags = ["couple", "two-faces"]
+
+[[fixture]]
+id = "fashionable-woman-and-bokeh-unsplash"
+title = "Fashionable woman and bokeh (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f7/Fashionable_woman_and_bokeh_%28Unsplash%29.jpg/3840px-Fashionable_woman_and_bokeh_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Fashionable_woman_and_bokeh_(Unsplash).jpg"
+license = "CC0"
+artist = "chelsea ferenando chelferen"
+size = "3840x2560"
+tags = ["woman", "large-file", "bokeh"]
+
+[[fixture]]
+id = "sitting-and-smiling-unsplash"
+title = "Sitting And Smiling (Unsplash).jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/23/Sitting_And_Smiling_%28Unsplash%29.jpg/3840px-Sitting_And_Smiling_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Sitting_And_Smiling_(Unsplash).jpg"
+license = "CC0"
+artist = "Brooke Cagle brookecagle"
+size = "3840x2560"
+tags = ["smile", "beard"]
+
+[[fixture]]
+id = "kutia-kondh-woman-3"
+title = "Kutia kondh woman 3.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/ba/Kutia_kondh_woman_3.jpg/1920px-Kutia_kondh_woman_3.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Kutia_kondh_woman_3.jpg"
+license = "CC BY-SA 4.0"
+artist = "PICQ, background blur by Samsara"
+size = "1920x1474"
+tags = ["woman", "south-asian", "dark-skin", "facial-tattoo"]
+
+[[fixture]]
+id = "portrait-nepalese-hindu-priest-in-kathmandu-070a"
+title = "Portrait Nepalese hindu priest in Kathmandu-070A2930.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/e6/Portrait_Nepalese_hindu_priest_in_Kathmandu-070A2930.jpg/3840px-Portrait_Nepalese_hindu_priest_in_Kathmandu-070A2930.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Portrait_Nepalese_hindu_priest_in_Kathmandu-070A2930.jpg"
+license = "CC BY-SA 4.0"
+artist = "Bijay Chaurasia"
+size = "3840x3840"
+tags = ["man", "south-asian", "beard", "face-paint"]
+
+[[fixture]]
+id = "old-man-smoking-hookah-near-jaipur-rajasthan-ind"
+title = "Old man smoking hookah, near Jaipur, Rajasthan, India.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/2d/Old_man_smoking_hookah%2C_near_Jaipur%2C_Rajasthan%2C_India.jpg/1920px-Old_man_smoking_hookah%2C_near_Jaipur%2C_Rajasthan%2C_India.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Old_man_smoking_hookah,_near_Jaipur,_Rajasthan,_India.jpg"
+license = "CC BY-SA 4.0"
+artist = "Yann Forget"
+size = "1920x2816"
+tags = ["man", "elderly", "south-asian", "beard"]
+
+[[fixture]]
+id = "fishmonger-smiling-maracaibo-street-market-venez"
+title = "Fishmonger smiling, Maracaibo street market, Venezuela.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b4/Fishmonger_smiling%2C_Maracaibo_street_market%2C_Venezuela.jpg/1920px-Fishmonger_smiling%2C_Maracaibo_street_market%2C_Venezuela.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Fishmonger_smiling,_Maracaibo_street_market,_Venezuela.jpg"
+license = "CC0"
+artist = "Wilfredo Rodríguez (Wilfredor)"
+size = "1920x1278"
+tags = ["man", "latino", "smile", "beard"]
+
+[[fixture]]
+id = "winter-baby-10-months-old"
+title = "Winter baby 10-months-old.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c4/Winter_baby_10-months-old.jpg/1920px-Winter_baby_10-months-old.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Winter_baby_10-months-old.jpg"
+license = "CC BY-SA 3.0"
+artist = "Kozuch"
+size = "1920x1440"
+tags = ["child", "baby"]
+
+[[fixture]]
+id = "woman-redhead-natural-portrait-1"
+title = "Woman redhead natural portrait 1.jpg"
+url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/03/Woman_redhead_natural_portrait_1.jpg/1920px-Woman_redhead_natural_portrait_1.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+page = "https://commons.wikimedia.org/wiki/File:Woman_redhead_natural_portrait_1.jpg"
+license = "CC BY 2.0"
+artist = "dusdin on flickr, cropped by Gridge"
+size = "1920x1583"
+tags = ["woman", "redhead", "freckles"]

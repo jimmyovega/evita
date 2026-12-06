@@ -15,6 +15,7 @@
 | Determinism | CPU backend bit-identical; GPU within tolerance | CI + local |
 | Recovery | kill during edit → autosave restores project | local |
 | Accessibility / HiDPI | keyboard paths, AccessKit labels, 1.25×/1.5×/2× scaling on Windows and Hyprland | exploratory |
+| Low-end GPU path | Vega 10 iGPU: shared-memory pressure, Vulkan device loss, CPU fallback, smaller proxy and tile sizes, thermals on long batches | Omarchy, every gate |
 
 ## Fixture set (`tests/fixtures/`)
 ~20–40 portraits covering Fitzpatrick I–VI, ages, genders, beards/stubble, freckles, tattoos, makeup, glasses, hats, profile/occluded faces, group shots, full body, low light, high-ISO noise, 50 MP RAW, tiny images, odd aspect ratios.

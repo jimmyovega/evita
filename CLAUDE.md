@@ -1,12 +1,15 @@
 # Evita — guidance for Claude sessions
 
 Personal-use AI portrait retouching app (Evoto-like feature set), written in Rust.
-Targets: Windows 11 laptop (RTX 3050 Ti, 4 GB VRAM, 16 GB RAM) and an Omarchy (Arch + Hyprland/Wayland) machine with an AMD GPU.
+Targets:
+- **Windows:** Ryzen 9 5900HX laptop, RTX 3050 Ti (4 GB VRAM), 16 GB RAM.
+- **Linux:** ZenBook UX434DA running Omarchy (Arch, Hyprland/Wayland, kernel 7.x), Ryzen 7 3700U (4c/8t), **Radeon Vega 10 iGPU (gfx902, shared memory)**, 13.6 GB RAM, 1920×1080 display, btrfs.
+  ROCm/MIGraphX don't support this GPU. Use Vulkan (RADV) for both rendering and inference; the CPU is the fallback.
 
 ## Ground rules
 - **Clean-room.** Nothing from Evoto's binaries, models, shaders, configs, or assets goes into this repo. Only its public feature set informs design (see `docs/research/evoto-feature-taxonomy.md`). Never decrypt `resources/pixcook` or `effect.json` files.
 - **Models are not committed.** Add them to `models/manifest.toml` (license recorded), publish as Release assets (tag `models-v1`), pin `sha256`, fetch with `cargo xtask fetch-models`.
-- **4 GB VRAM budget.** Load models one at a time, fp16 where safe, tile large images.
+- **Memory budgets.** Windows: 4 GB VRAM. Linux iGPU: VRAM is carved out of system RAM, so plan for about 1.5 GB of GPU memory. Load models one at a time, use fp16 where safe (Vega supports packed fp16), and tile large images.
 - **Architecture principle:** run AI analysis once per photo, cache it; every slider is a cheap GPU pass over cached masks/landmarks.
 
 ## Layout

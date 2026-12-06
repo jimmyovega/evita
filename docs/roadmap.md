@@ -5,7 +5,7 @@ Every milestone ends with the **exploratory-testing gate** (`docs/test-plan.md`)
 | # | Milestone | Highlights |
 |---|---|---|
 | M0 | Foundations | toolchain, workspace, CI, model manifest, fixtures, test plan |
-| M1 | Core engine + backend spikes | image IO incl. RAW, linear pipeline, wgpu + tiling, edit graph, CLI `apply`; ADR-0001 inference backend (DirectML on Windows; MIGraphX vs CPU vs ncnn-Vulkan on AMD Linux) |
+| M1 | Core engine + backend spikes | image IO incl. RAW, linear pipeline, wgpu + tiling, edit graph, CLI `apply`; ADR-0002 inference backend (DirectML on Windows; ncnn-Vulkan vs ORT-WebGPU vs CPU on the Vega 10 iGPU) |
 | M2 | Editor shell | egui canvas zoom/pan, preview proxy, before/after, history, sliders, brushes, filmstrip, Hyprland check |
 | M3 | Scene analysis | face detect, 478 landmarks + iris, face parsing, pose, human parsing, matte; per-image cache; debug overlay |
 | M4 | Skin retouching | frequency separation, blemish/acne, wrinkles/eye bags/neck lines, shine, tone unify, body skin |
@@ -15,5 +15,13 @@ Every milestone ends with the **exploratory-testing gate** (`docs/test-plan.md`)
 | M8 | Workflow & performance | presets, sync across photos, batch export, VRAM hardening, optional worker process |
 | M9 | Packaging & release | Windows zip/MSI, Arch PKGBUILD + .desktop, tagged CI releases |
 
-## Performance targets (RTX 3050 Ti)
-Preview ≥30 fps at ≤2560 px proxy · analysis ≤1.5 s / 24 MP · export (skin + reshape) ≤3 s / 24 MP · VRAM ≤3 GB · RAM ≤4 GB.
+## Performance targets
+| Metric | Windows (RTX 3050 Ti) | Linux (Vega 10 iGPU) |
+|---|---|---|
+| Slider preview | ≥30 fps at ≤2560 px proxy | ≥24 fps at ≤1600 px proxy |
+| Scene analysis per 24 MP photo | ≤1.5 s | ≤6 s |
+| Export, skin + reshape, 24 MP | ≤3 s | ≤12 s |
+| GPU memory | ≤3 GB | ≤1.5 GB |
+| Process RAM | ≤4 GB | ≤3 GB |
+
+The Linux targets are first estimates, to be revised after the M1 spikes.

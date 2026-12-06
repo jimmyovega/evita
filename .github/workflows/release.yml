@@ -1,4 +1,4 @@
-﻿name: release
+name: release
 # v*-explore tags -> pre-release demo builds for the milestone exploratory gate.
 # v* tags        -> full releases.
 on:

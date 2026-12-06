@@ -1,4 +1,4 @@
-﻿name: windows
+name: windows
 # Windows minutes count 2x against the free private-repo allowance, so run only
 # on PRs into main, nightly, and on demand.
 on:

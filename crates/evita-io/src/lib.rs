@@ -2,7 +2,7 @@
 //!
 //! Supported now: JPEG, PNG and TIFF, via pure-Rust decoders (`image` with zune-jpeg,
 //! png and tiff). Embedded ICC profiles are applied with the pure-Rust `moxcms`
-//! colour engine; RAW arrives later in M1.
+//! colour engine. Camera RAW (incl. DNG) is developed by `rawler` (see `raw`).
 //!
 //! Working space: linear light with sRGB (Rec. 709) primaries. Colours from wider
 //! profiles (Adobe RGB, Display P3, ProPhoto) that fall outside sRGB are clipped on
@@ -17,6 +17,8 @@ use evita_core::{ImageF32, color::srgb_to_linear};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::{fmt, fs, io::Cursor, path::Path, sync::OnceLock};
 use thiserror::Error;
+
+mod raw;
 
 /// Size limits applied before decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum Format {
     Jpeg,
     Png,
     Tiff,
+    /// Camera RAW or DNG, developed by rawler.
+    Raw,
 }
 
 impl fmt::Display for Format {
@@ -65,13 +69,14 @@ impl fmt::Display for Format {
             Format::Jpeg => "JPEG",
             Format::Png => "PNG",
             Format::Tiff => "TIFF",
+            Format::Raw => "camera RAW",
         })
     }
 }
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
-    #[error("not a supported image format (JPEG, PNG or TIFF)")]
+    #[error("not a supported image format (JPEG, PNG, TIFF or camera RAW)")]
     Unsupported,
     #[error(
         "image is too large: {width}x{height} ({pixels} px); the limit is \
@@ -123,7 +128,11 @@ fn format_of(bytes: &[u8]) -> Result<Format, DecodeError> {
     match image::guess_format(bytes) {
         Ok(ImageFormat::Jpeg) => Ok(Format::Jpeg),
         Ok(ImageFormat::Png) => Ok(Format::Png),
+        // Most RAW formats (NEF, CR2, ARW, DNG, PEF) are TIFF containers.
+        Ok(ImageFormat::Tiff) if raw::is_raw(bytes) => Ok(Format::Raw),
         Ok(ImageFormat::Tiff) => Ok(Format::Tiff),
+        // Others (CR3, RAF, ORF, RW2) have their own signatures.
+        _ if raw::is_raw(bytes) => Ok(Format::Raw),
         _ => Err(DecodeError::Unsupported),
     }
 }
@@ -132,7 +141,8 @@ fn image_format(f: Format) -> ImageFormat {
     match f {
         Format::Jpeg => ImageFormat::Jpeg,
         Format::Png => ImageFormat::Png,
-        Format::Tiff => ImageFormat::Tiff,
+        // RAW never reaches the `image` decoders; TIFF is the closest container.
+        Format::Tiff | Format::Raw => ImageFormat::Tiff,
     }
 }
 
@@ -182,6 +192,14 @@ pub fn check_size(width: u32, height: u32, limits: &DecodeLimits) -> Result<(), 
 /// Read the format and declared size from the header only.
 pub fn probe(bytes: &[u8]) -> Result<Probe, DecodeError> {
     let format = format_of(bytes)?;
+    if format == Format::Raw {
+        let (width, height) = raw::dimensions(bytes)?;
+        return Ok(Probe {
+            format,
+            width,
+            height,
+        });
+    }
     // Header-only read; the dimension limits are lifted here so a huge declared
     // size is reported as TooLarge by `check_size`, not as a decoder error.
     let mut r = ImageReader::with_format(Cursor::new(bytes), image_format(format));
@@ -202,6 +220,9 @@ pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Deco
         height,
     } = probe(bytes)?;
     check_size(width, height, limits)?;
+    if format == Format::Raw {
+        return raw::decode(bytes, limits);
+    }
 
     let mut dec = reader(bytes, format, limits)
         .into_decoder()
@@ -236,7 +257,7 @@ pub fn decode_file(path: &Path, limits: &DecodeLimits) -> Result<Decoded, Decode
     decode_bytes(&bytes, limits)
 }
 
-fn orientation_code(o: image::metadata::Orientation) -> u8 {
+pub(crate) fn orientation_code(o: image::metadata::Orientation) -> u8 {
     use image::metadata::Orientation::*;
     match o {
         NoTransforms => 1,
@@ -269,6 +290,8 @@ pub enum ColorHandling {
     Converted,
     /// A profile was embedded but couldn't be used; pixels are treated as sRGB.
     ProfileIgnored { reason: String },
+    /// Camera RAW developed with the camera's colour matrix into sRGB primaries.
+    RawDeveloped,
 }
 
 /// Pixels as sRGB-encoded RGBA u16, converting from the embedded profile if any.

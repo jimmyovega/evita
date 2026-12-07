@@ -1,0 +1,1 @@
+{"version":1,"images":[{"source":"shoot/a.jpg","ops":[{"effect":"exposure","params":{"ev":0.5}},{"effect":"blur.box","params":{"radius":2},"enabled":false}]}]}

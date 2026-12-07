@@ -18,6 +18,7 @@ impl From<&str> for EffectId {
 
 /// One effect application with its parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditOp {
     pub effect: EffectId,
     #[serde(default)]

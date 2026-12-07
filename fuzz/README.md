@@ -7,9 +7,10 @@ Fuzz targets for Evita's untrusted-input parsers (`docs/security.md`, T1). Needs
 cargo run -p evita-io --example fuzz_seeds -- fuzz/corpus/decode   # synthetic seeds
 cargo +nightly fuzz run decode fuzz/corpus/decode -- -max_total_time=600 -rss_limit_mb=2048
 cargo +nightly fuzz run icc -- -max_total_time=600      # ICC profile parsing + conversion
+cargo +nightly fuzz run project fuzz/corpus/project fuzz/seeds/project -- -max_total_time=600   # project + preset files
 ```
 
-`corpus/`, `artifacts/` and `target/` are git-ignored. Seeds are synthetic images
+`seeds/project/` holds small hand-written project and preset files (committed). `corpus/`, `artifacts/` and `target/` are git-ignored. Seeds are synthetic images
 made by the example, never photos.
 
 `decode` also reaches the RAW path (rawler) for TIFF-like and unknown inputs. In the

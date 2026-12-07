@@ -7,3 +7,8 @@
 .DS_Store
 /tests/fixtures/private/
 /tests/fixtures/cache/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/target/
+/fuzz/Cargo.lock
+/fuzz/coverage/

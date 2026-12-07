@@ -9,6 +9,11 @@ publish.workspace = true
 
 [dependencies]
 evita-core.workspace = true
+image.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
 
 [lints]
 workspace = true

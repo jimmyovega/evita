@@ -1,4 +1,312 @@
-//! Image decode/encode (JPEG, PNG, TIFF, RAW) with EXIF/ICC preservation. Implemented in M1.
+//! Image decoding into Evita's linear-light buffers.
+//!
+//! Supported now: JPEG, PNG and TIFF, via pure-Rust decoders (`image` with zune-jpeg,
+//! png and tiff). RAW and ICC colour conversion arrive later in M1.
+//!
+//! Security (docs/security.md, T1/T8): every file's header is read first, and its
+//! declared size is checked against [`DecodeLimits`] **before** any pixel memory is
+//! allocated. The decoders also get their own allocation cap. Malformed input
+//! returns an error, never a panic (fuzzed; see `fuzz/`).
 
-// Placeholder re-export so the dependency edge is live until real code lands.
-pub use evita_core;
+use evita_core::{ImageF32, color::srgb_to_linear};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use std::{fmt, fs, io::Cursor, path::Path, sync::OnceLock};
+use thiserror::Error;
+
+/// Size limits applied before decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    /// Largest accepted width or height, in pixels.
+    pub max_dimension: u32,
+    /// Largest accepted width × height.
+    pub max_pixels: u64,
+    /// Cap on memory the decoder itself may allocate, in bytes.
+    pub max_decoder_alloc: u64,
+}
+
+impl DecodeLimits {
+    /// Bytes per pixel of the decoded output (RGBA f32).
+    pub const OUTPUT_BYTES_PER_PIXEL: u64 = 16;
+
+    /// Memory the decoded [`ImageF32`] would need for `pixels`.
+    pub fn output_bytes(pixels: u64) -> u64 {
+        pixels.saturating_mul(Self::OUTPUT_BYTES_PER_PIXEL)
+    }
+}
+
+impl Default for DecodeLimits {
+    /// Sized for 50 MP RAW-class photos with headroom on both target machines:
+    /// 100 MP → 1.6 GB as RGBA f32.
+    fn default() -> Self {
+        Self {
+            max_dimension: 65_535,
+            max_pixels: 100_000_000,
+            max_decoder_alloc: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Container formats Evita can decode today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Jpeg,
+    Png,
+    Tiff,
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Format::Jpeg => "JPEG",
+            Format::Png => "PNG",
+            Format::Tiff => "TIFF",
+        })
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("not a supported image format (JPEG, PNG or TIFF)")]
+    Unsupported,
+    #[error(
+        "image is too large: {width}x{height} ({pixels} px); the limit is \
+         {max_dimension} px per side and {max_pixels} px in total"
+    )]
+    TooLarge {
+        width: u32,
+        height: u32,
+        pixels: u64,
+        max_dimension: u32,
+        max_pixels: u64,
+    },
+    #[error("image has zero width or height")]
+    Empty,
+    #[error("malformed {format} file: {reason}")]
+    Malformed { format: Format, reason: String },
+    #[error("reading {path}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+/// Header facts, read without decoding pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A decoded image plus the metadata Evita preserves on export.
+#[derive(Debug, Clone)]
+pub struct Decoded {
+    /// Linear-light RGBA, already rotated upright per EXIF orientation.
+    pub image: ImageF32,
+    pub format: Format,
+    /// Embedded ICC profile bytes, kept for export. Not yet applied: pixels are
+    /// treated as sRGB until ICC conversion lands.
+    pub icc: Option<Vec<u8>>,
+    /// Raw EXIF block, kept for export.
+    pub exif: Option<Vec<u8>>,
+    /// EXIF orientation that was applied (1 = none).
+    pub orientation: u8,
+}
+
+fn format_of(bytes: &[u8]) -> Result<Format, DecodeError> {
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Jpeg) => Ok(Format::Jpeg),
+        Ok(ImageFormat::Png) => Ok(Format::Png),
+        Ok(ImageFormat::Tiff) => Ok(Format::Tiff),
+        _ => Err(DecodeError::Unsupported),
+    }
+}
+
+fn image_format(f: Format) -> ImageFormat {
+    match f {
+        Format::Jpeg => ImageFormat::Jpeg,
+        Format::Png => ImageFormat::Png,
+        Format::Tiff => ImageFormat::Tiff,
+    }
+}
+
+fn malformed(format: Format, e: impl fmt::Display) -> DecodeError {
+    DecodeError::Malformed {
+        format,
+        reason: e.to_string(),
+    }
+}
+
+fn decoder_limits(l: &DecodeLimits) -> Limits {
+    let mut lim = Limits::default();
+    lim.max_image_width = Some(l.max_dimension);
+    lim.max_image_height = Some(l.max_dimension);
+    lim.max_alloc = Some(l.max_decoder_alloc);
+    lim
+}
+
+fn reader<'a>(
+    bytes: &'a [u8],
+    format: Format,
+    limits: &DecodeLimits,
+) -> ImageReader<Cursor<&'a [u8]>> {
+    let mut r = ImageReader::with_format(Cursor::new(bytes), image_format(format));
+    r.limits(decoder_limits(limits));
+    r
+}
+
+/// Check declared dimensions against the limits.
+pub fn check_size(width: u32, height: u32, limits: &DecodeLimits) -> Result<(), DecodeError> {
+    if width == 0 || height == 0 {
+        return Err(DecodeError::Empty);
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if width > limits.max_dimension || height > limits.max_dimension || pixels > limits.max_pixels {
+        return Err(DecodeError::TooLarge {
+            width,
+            height,
+            pixels,
+            max_dimension: limits.max_dimension,
+            max_pixels: limits.max_pixels,
+        });
+    }
+    Ok(())
+}
+
+/// Read the format and declared size from the header only.
+pub fn probe(bytes: &[u8]) -> Result<Probe, DecodeError> {
+    let format = format_of(bytes)?;
+    // Header-only read; the dimension limits are lifted here so a huge declared
+    // size is reported as TooLarge by `check_size`, not as a decoder error.
+    let mut r = ImageReader::with_format(Cursor::new(bytes), image_format(format));
+    r.no_limits();
+    let (width, height) = r.into_dimensions().map_err(|e| malformed(format, e))?;
+    Ok(Probe {
+        format,
+        width,
+        height,
+    })
+}
+
+/// Decode an in-memory image, enforcing `limits` before any pixel allocation.
+pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, DecodeError> {
+    let Probe {
+        format,
+        width,
+        height,
+    } = probe(bytes)?;
+    check_size(width, height, limits)?;
+
+    let mut dec = reader(bytes, format, limits)
+        .into_decoder()
+        .map_err(|e| malformed(format, e))?;
+    let icc = dec.icc_profile().ok().flatten();
+    let exif = dec.exif_metadata().ok().flatten();
+    let orientation = dec
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(dec).map_err(|e| malformed(format, e))?;
+    img.apply_orientation(orientation);
+
+    Ok(Decoded {
+        image: to_linear(img)?,
+        format,
+        icc,
+        exif,
+        orientation: orientation_code(orientation),
+    })
+}
+
+/// Decode a file from disk.
+pub fn decode_file(path: &Path, limits: &DecodeLimits) -> Result<Decoded, DecodeError> {
+    let bytes = fs::read(path).map_err(|source| DecodeError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    decode_bytes(&bytes, limits)
+}
+
+fn orientation_code(o: image::metadata::Orientation) -> u8 {
+    use image::metadata::Orientation::*;
+    match o {
+        NoTransforms => 1,
+        FlipHorizontal => 2,
+        Rotate180 => 3,
+        FlipVertical => 4,
+        Rotate90FlipH => 5,
+        Rotate90 => 6,
+        Rotate270FlipH => 7,
+        Rotate270 => 8,
+    }
+}
+
+/// sRGB-encoded 16-bit value → linear light, for every possible value.
+fn srgb16_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|v| srgb_to_linear(f32::from(v) / 65535.0))
+            .collect()
+    })
+}
+
+/// Gamma-encoded integer pixels → linear-light RGBA f32 (sRGB transfer assumed).
+/// 8-bit values widen exactly to 16-bit (v × 257), so one lookup table serves both.
+fn to_linear(img: DynamicImage) -> Result<ImageF32, DecodeError> {
+    let (w, h) = (img.width(), img.height());
+    let lut = srgb16_lut();
+    let src = img.into_rgba16().into_raw();
+    let mut data = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        data.extend_from_slice(&[
+            lut[usize::from(px[0])],
+            lut[usize::from(px[1])],
+            lut[usize::from(px[2])],
+            f32::from(px[3]) / 65535.0,
+        ]);
+    }
+    ImageF32::from_raw(w, h, data).map_err(|_| DecodeError::Empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_check_boundaries() {
+        let l = DecodeLimits {
+            max_dimension: 100,
+            max_pixels: 5_000,
+            max_decoder_alloc: 1 << 20,
+        };
+        assert!(check_size(100, 50, &l).is_ok());
+        assert!(matches!(
+            check_size(101, 1, &l),
+            Err(DecodeError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            check_size(100, 51, &l),
+            Err(DecodeError::TooLarge { .. })
+        ));
+        assert!(matches!(check_size(0, 10, &l), Err(DecodeError::Empty)));
+    }
+
+    #[test]
+    fn default_limits_fit_a_50mp_raw_class_image() {
+        let l = DecodeLimits::default();
+        assert!(check_size(8688, 5792, &l).is_ok());
+        assert!(DecodeLimits::output_bytes(l.max_pixels) <= 1_600_000_000);
+    }
+
+    #[test]
+    fn unknown_bytes_are_unsupported() {
+        assert!(matches!(
+            decode_bytes(b"GIF89a....", &DecodeLimits::default()),
+            Err(DecodeError::Unsupported)
+        ));
+        assert!(matches!(
+            decode_bytes(&[], &DecodeLimits::default()),
+            Err(DecodeError::Unsupported)
+        ));
+    }
+}

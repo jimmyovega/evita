@@ -67,12 +67,12 @@ fn exposure_is_applied_and_written() {
 }
 
 #[test]
-fn edits_file_and_negative_exposure() {
+fn preset_file_and_negative_exposure() {
     let d = temp("edits");
     grey_png(&d.join("a.png"));
     fs::write(
         d.join("e.json"),
-        r#"{"ops":[{"effect":"blur.box","params":{"radius":2}},{"effect":"exposure","params":{"ev":1}}]}"#,
+        r#"{"version":1,"name":"t","ops":[{"effect":"blur.box","params":{"radius":2}},{"effect":"exposure","params":{"ev":1}}]}"#,
     )
     .unwrap();
     let out = evita(
@@ -81,7 +81,7 @@ fn edits_file_and_negative_exposure() {
             "a.png",
             "-o",
             "out",
-            "--edits",
+            "--preset",
             "e.json",
             "--exposure",
             "-1",
@@ -96,18 +96,24 @@ fn edits_file_and_negative_exposure() {
 }
 
 #[test]
-fn bad_edits_fail_before_writing_anything() {
+fn bad_presets_fail_before_writing_anything() {
     let d = temp("bad");
     grey_png(&d.join("a.png"));
     for (json, want) in [
-        (r#"{"ops":[{"effect":"skin.nope"}]}"#, "unknown effect"),
         (
-            r#"{"ops":[{"effect":"exposure","params":{"ev":99}}]}"#,
+            r#"{"version":1,"ops":[{"effect":"skin.nope"}]}"#,
+            "unknown effect",
+        ),
+        (
+            r#"{"version":1,"ops":[{"effect":"exposure","params":{"ev":99}}]}"#,
             "outside",
         ),
-        ("not json", "not a valid edit list"),
+        (r#"{"version":7,"ops":[]}"#, "Update Evita"),
+        (r#"{"ops":[]}"#, "unsupported version"),
+        ("not json", "not a valid preset"),
     ] {
         fs::write(d.join("e.json"), json).unwrap();
+        // `--edits` is the old name; it must keep working.
         let out = evita(&d, &["a.png", "-o", "out", "--edits", "e.json", "--cpu"]);
         assert!(!out.status.success());
         assert!(text(&out.stderr).contains(want), "{}", text(&out.stderr));

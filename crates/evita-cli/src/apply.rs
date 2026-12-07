@@ -1,7 +1,7 @@
 //! `evita apply`: decode → render the edit list → encode, for each input.
 
 use anyhow::{Context, Result, bail};
-use evita_core::{EditGraph, EditOp};
+use evita_core::{EditOp, Preset};
 use evita_effects::{Gpu, render, validate};
 use evita_gpu::{GpuContext, Kernels};
 use evita_io::{DecodeLimits, EncodeOptions, ExifPolicy, OutFormat, decode_file, encode_file};
@@ -12,9 +12,6 @@ use std::{
     time::Instant,
 };
 
-/// Edit files are tiny; refuse anything big rather than parse it.
-const MAX_EDITS_BYTES: u64 = 1 << 20;
-
 #[derive(Debug, clap::Args)]
 pub struct ApplyArgs {
     /// Images to process (JPEG, PNG, TIFF or camera RAW).
@@ -23,10 +20,10 @@ pub struct ApplyArgs {
     /// Output folder (created if missing). Files are named <stem>.<ext>.
     #[arg(short, long)]
     out: PathBuf,
-    /// Edit list (JSON, as saved by Evita: {"ops": [{"effect": .., "params": {..}}]}).
-    #[arg(long)]
-    edits: Option<PathBuf>,
-    /// Add an exposure change in stops (−10..10), after the edit list.
+    /// Preset file (JSON): {"version": 1, "name": .., "ops": [{"effect": .., "params": {..}}]}.
+    #[arg(long, visible_alias = "edits")]
+    preset: Option<PathBuf>,
+    /// Add an exposure change in stops (−10..10), after the preset's edits.
     #[arg(long, allow_hyphen_values = true)]
     exposure: Option<f32>,
     /// Output format: jpg, png (16-bit), png8, tiff (16-bit).
@@ -58,7 +55,7 @@ pub fn run(a: ApplyArgs) -> Result<()> {
     {
         bail!("--quality must be 1–100, got {quality}");
     }
-    let ops = edit_list(a.edits.as_deref(), a.exposure)?;
+    let ops = edit_list(a.preset.as_deref(), a.exposure)?;
     validate(&ops)?;
     let jobs = plan(&a.inputs, &a.out, format)?;
     fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
@@ -113,20 +110,9 @@ pub fn run(a: ApplyArgs) -> Result<()> {
 fn edit_list(path: Option<&Path>, exposure: Option<f32>) -> Result<Vec<EditOp>> {
     let mut ops = match path {
         Some(p) => {
-            let len = fs::metadata(p)
-                .with_context(|| format!("reading {}", p.display()))?
-                .len();
-            if len > MAX_EDITS_BYTES {
-                bail!(
-                    "{} is {len} bytes; edit files are at most 1 MiB",
-                    p.display()
-                );
-            }
-            let s = fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            EditGraph::from_json(&s)
-                .with_context(|| format!("{} is not a valid edit list", p.display()))?
-                .ops()
-                .to_vec()
+            Preset::load(p)
+                .with_context(|| format!("preset {}", p.display()))?
+                .ops
         }
         None => Vec::new(),
     };

@@ -2,7 +2,9 @@
 # Run locally: `cargo deny check`. CI: .github/workflows/security.yml.
 
 [graph]
-all-features = true
+# Check the dependency graph we actually build (default features). Checking with
+# every optional feature on pulls in test-only crates (e.g. rav1e's fuzzing deps).
+all-features = false
 
 [advisories]
 # RustSec database (the same one cargo-audit uses). Any vulnerability, plus
@@ -23,6 +25,7 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
+    "NCSA",            # LLVM's permissive licence (libFuzzer)
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
@@ -30,6 +33,13 @@ allow = [
 confidence-threshold = 0.9
 # Keep a few common permissive licences pre-approved even if no current crate uses them.
 unused-allowed-license = "allow"
+
+# The one copyleft exception: camera RAW decoding (user decision 2026-12-06).
+# rawler is pure Rust; LGPL-2.1 adds no obligations for personal use. If Evita is
+# ever distributed, LGPL relinking terms apply to this crate only.
+[[licenses.exceptions]]
+crate = "rawler"
+allow = ["LGPL-2.1"]
 
 [licenses.private]
 # Our own workspace crates are publish = false and personal-use; skip them.

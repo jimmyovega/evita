@@ -12,6 +12,11 @@ cargo +nightly fuzz run icc -- -max_total_time=600      # ICC profile parsing + 
 `corpus/`, `artifacts/` and `target/` are git-ignored. Seeds are synthetic images
 made by the example, never photos.
 
+`decode` also reaches the RAW path (rawler) for TIFF-like and unknown inputs. In the
+app, rawler panics are caught and become errors. The fuzzer still reports them as
+crashes (libfuzzer-sys aborts on panic), which is what we want: keep the input as a
+regression test and report it upstream to dnglab/rawler.
+
 ## When the fuzzer finds a crash
 1. Minimise it: `cargo +nightly fuzz tmin decode fuzz/artifacts/decode/crash-<hash>`.
 2. Copy the minimised file to `fuzz/regressions/<target>/` **without a file extension**

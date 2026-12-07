@@ -302,6 +302,7 @@ dependencies = [
  "crc32fast",
  "evita-core",
  "image",
+ "moxcms",
  "thiserror",
 ]
 

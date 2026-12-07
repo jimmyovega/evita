@@ -28,6 +28,8 @@ proptest = "1"
 # Pure-Rust decoders only (docs/security.md T1): zune-jpeg, png, tiff.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 crc32fast = "1"
+# Pure-Rust ICC colour management (already used by `image`; same version, no duplicate).
+moxcms = "0.7"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -1,7 +1,12 @@
 //! Image decoding into Evita's linear-light buffers.
 //!
 //! Supported now: JPEG, PNG and TIFF, via pure-Rust decoders (`image` with zune-jpeg,
-//! png and tiff). RAW and ICC colour conversion arrive later in M1.
+//! png and tiff). Embedded ICC profiles are applied with the pure-Rust `moxcms`
+//! colour engine; RAW arrives later in M1.
+//!
+//! Working space: linear light with sRGB (Rec. 709) primaries. Colours from wider
+//! profiles (Adobe RGB, Display P3, ProPhoto) that fall outside sRGB are clipped on
+//! import for now; a wide-gamut working space is a later decision.
 //!
 //! Security (docs/security.md, T1/T8): every file's header is read first, and its
 //! declared size is checked against [`DecodeLimits`] **before** any pixel memory is
@@ -104,9 +109,10 @@ pub struct Decoded {
     /// Linear-light RGBA, already rotated upright per EXIF orientation.
     pub image: ImageF32,
     pub format: Format,
-    /// Embedded ICC profile bytes, kept for export. Not yet applied: pixels are
-    /// treated as sRGB until ICC conversion lands.
+    /// Embedded ICC profile bytes, kept for export.
     pub icc: Option<Vec<u8>>,
+    /// What was done with the embedded profile.
+    pub color: ColorHandling,
     /// Raw EXIF block, kept for export.
     pub exif: Option<Vec<u8>>,
     /// EXIF orientation that was applied (1 = none).
@@ -207,9 +213,13 @@ pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Deco
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(dec).map_err(|e| malformed(format, e))?;
     img.apply_orientation(orientation);
+    let (w, h) = (img.width(), img.height());
+    let (rgba16, color) = to_srgb16(img, icc.as_deref());
+    let image = to_linear(w, h, &rgba16)?;
 
     Ok(Decoded {
-        image: to_linear(img)?,
+        image,
+        color,
         format,
         icc,
         exif,
@@ -250,12 +260,95 @@ fn srgb16_lut() -> &'static [f32] {
     })
 }
 
-/// Gamma-encoded integer pixels → linear-light RGBA f32 (sRGB transfer assumed).
-/// 8-bit values widen exactly to 16-bit (v × 257), so one lookup table serves both.
-fn to_linear(img: DynamicImage) -> Result<ImageF32, DecodeError> {
-    let (w, h) = (img.width(), img.height());
+/// How the embedded colour profile was handled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColorHandling {
+    /// No profile embedded; pixels are sRGB by convention.
+    AssumedSrgb,
+    /// The embedded RGB or grey profile was converted to sRGB.
+    Converted,
+    /// A profile was embedded but couldn't be used; pixels are treated as sRGB.
+    ProfileIgnored { reason: String },
+}
+
+/// Pixels as sRGB-encoded RGBA u16, converting from the embedded profile if any.
+/// Holds at most one extra 16-bit copy of the image at a time.
+fn to_srgb16(img: DynamicImage, icc: Option<&[u8]>) -> (Vec<u16>, ColorHandling) {
+    use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+    let Some(bytes) = icc else {
+        return (img.into_rgba16().into_raw(), ColorHandling::AssumedSrgb);
+    };
+    let ignored = |reason: String| ColorHandling::ProfileIgnored { reason };
+    let src = match ColorProfile::new_from_slice(bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            let why = format!("unreadable ICC profile: {e}");
+            return (img.into_rgba16().into_raw(), ignored(why));
+        }
+    };
+    let (layout, pixels) = match src.color_space {
+        DataColorSpace::Rgb => (Layout::Rgba, img.into_rgba16().into_raw()),
+        DataColorSpace::Gray => (Layout::GrayAlpha, img.into_luma_alpha16().into_raw()),
+        other => {
+            let why = format!("{other:?} profiles aren't supported yet; treated as sRGB");
+            return (img.into_rgba16().into_raw(), ignored(why));
+        }
+    };
+    // Fallback when conversion fails: the same pixels, widened to RGBA if grey.
+    let as_rgba = |px: Vec<u16>| -> Vec<u16> {
+        if layout == Layout::Rgba {
+            px
+        } else {
+            px.chunks_exact(2)
+                .flat_map(|ga| [ga[0], ga[0], ga[0], ga[1]])
+                .collect()
+        }
+    };
+    // Grey converts as Gray → Rgb (moxcms needs matching alpha lanes); alpha is
+    // carried across separately.
+    let (src_layout, dst_layout) = if layout == Layout::Rgba {
+        (Layout::Rgba, Layout::Rgba)
+    } else {
+        (Layout::Gray, Layout::Rgb)
+    };
+    let transform = match src.create_transform_16bit(
+        src_layout,
+        &ColorProfile::new_srgb(),
+        dst_layout,
+        TransformOptions::default(),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            let why = format!("can't convert from this profile: {e}");
+            return (as_rgba(pixels), ignored(why));
+        }
+    };
+    if layout == Layout::Rgba {
+        let mut out = vec![0u16; pixels.len()];
+        return match transform.transform(&pixels, &mut out) {
+            Ok(()) => (out, ColorHandling::Converted),
+            Err(e) => (pixels, ignored(format!("profile conversion failed: {e}"))),
+        };
+    }
+    let grey: Vec<u16> = pixels.iter().step_by(2).copied().collect();
+    let mut rgb = vec![0u16; grey.len() * 3];
+    if let Err(e) = transform.transform(&grey, &mut rgb) {
+        return (
+            as_rgba(pixels),
+            ignored(format!("profile conversion failed: {e}")),
+        );
+    }
+    let out = rgb
+        .chunks_exact(3)
+        .zip(pixels.iter().skip(1).step_by(2))
+        .flat_map(|(c, a)| [c[0], c[1], c[2], *a])
+        .collect();
+    (out, ColorHandling::Converted)
+}
+
+/// sRGB-encoded RGBA u16 → linear-light RGBA f32.
+fn to_linear(w: u32, h: u32, src: &[u16]) -> Result<ImageF32, DecodeError> {
     let lut = srgb16_lut();
-    let src = img.into_rgba16().into_raw();
     let mut data = Vec::with_capacity(src.len());
     for px in src.chunks_exact(4) {
         data.extend_from_slice(&[

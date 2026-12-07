@@ -144,16 +144,6 @@ size = "3840x2415"
 tags = ["woman", "hat", "backlit", "monochrome", "small-face"]
 
 [[fixture]]
-id = "kyiv-city-body-portrait-unsplash"
-title = "Kyiv city body portrait (Unsplash).jpg"
-url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/08/Kyiv_city_body_portrait_%28Unsplash%29.jpg/1920px-Kyiv_city_body_portrait_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
-page = "https://commons.wikimedia.org/wiki/File:Kyiv_city_body_portrait_(Unsplash).jpg"
-license = "CC0"
-artist = "Olenka Kotyk olenka_kotyk"
-size = "1920x2880"
-tags = ["woman", "full-body", "monochrome", "no-frontal-face", "dancer"]
-
-[[fixture]]
 id = "old-asian-man-in-black-and-white"
 title = "Old Asian Man in Black and White.jpg"
 url = "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/9b/Old_Asian_Man_in_Black_and_White.jpg/1920px-Old_Asian_Man_in_Black_and_White.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"

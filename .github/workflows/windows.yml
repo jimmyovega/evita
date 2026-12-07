@@ -24,5 +24,11 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ort.pyke.io
+          key: ort-windows-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --all-targets --locked
+        env:
+          EVITA_BACKEND: cpu
       - run: cargo run -p evita-cli --locked -- info

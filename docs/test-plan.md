@@ -10,12 +10,35 @@
 | End-to-end CLI | `evita apply` every effect + presets over the fixture set | CI |
 | End-to-end UI | `egui_kittest` (AccessKit clicks + snapshots): open → analyze → slider → undo → export | CI (Linux), local |
 | Fuzzing | `cargo-fuzz` on decoders and project-file parser | local / nightly |
+| Security | `cargo deny` + `cargo audit`, decode limits, path confinement, model-pin checks, `forbid(unsafe_code)` + Miri; see §Security | CI (every PR + weekly), local fuzzing |
+| Model integration | per-model contract tests, backend parity, failure/fallback, lifecycle and cache; see §Model integration | CI (CPU backend), local GPU / self-hosted runner |
 | Soak | 500-photo batch export, VRAM/RAM sampling, `dhat` heap profile | local, before M8/M9 gates |
 | Concurrency | cancel mid-analysis, UI responsiveness, `loom` on the worker queue | CI |
 | Determinism | CPU backend bit-identical; GPU within tolerance | CI + local |
 | Recovery | kill during edit → autosave restores project | local |
 | Accessibility / HiDPI | keyboard paths, AccessKit labels, 1.25×/1.5×/2× scaling on Windows and Hyprland | exploratory |
 | Low-end GPU path | Vega 10 iGPU: shared-memory pressure, Vulkan device loss, CPU fallback, smaller proxy and tile sizes, thermals on long batches | Omarchy, every gate |
+
+## Security
+Threat model: `docs/security.md` (T1–T8). Required before the matching feature ships:
+- **Supply chain (T5):** `cargo deny check` (advisories, licences, bans, sources) and `cargo audit` in CI on every PR and on a weekly schedule. A new advisory fails the build until it's fixed or explicitly ignored with a reason in `deny.toml`.
+- **Decoders (T1):** one `cargo-fuzz` target per decoder (JPEG, PNG, TIFF, RAW, EXIF, ICC). Runs locally and nightly on the self-hosted runner. Every crash input is minimised and committed as a regression test (crash inputs are synthetic, never photos).
+- **Decode limits (T1, T8):** files whose header declares more than the configured pixel or memory budget are rejected before allocation. Test with crafted headers (e.g. 100,000 × 100,000 px).
+- **Project, preset and cache files (T2):** fuzz the parsers; reject unknown versions cleanly; path-traversal tests (`../`, absolute paths, symlinks) on every path read from a file; the cache is invalidated when the image hash or model sha256 changes.
+- **Model files (T3):** a tampered (one byte flipped) or truncated model is refused before any native code parses it; error names the model and the remedy.
+- **Unsafe code (T4):** every crate except the FFI modules has `#![forbid(unsafe_code)]` (CI check). Pure-Rust `unsafe` runs under Miri in CI.
+- **Privacy (T7):** the app binary links no HTTP client and makes no network calls (CI check on the dependency tree); the report bundle and logs contain no photo pixels or private-folder paths; the "strip location (GPS)" option is tested on export.
+- **Panics:** `evita` CLI and decoders return errors, never panic, on any fuzz corpus input (`cargo test` runs the corpus).
+
+## Model integration
+Covers the seam between Evita and each model behind the `InferenceBackend` trait. CPU variants run in Linux CI (small or quantised models cached by manifest hash); GPU variants run locally and on the self-hosted runner, and on Omarchy for the Vega 10 path.
+- **Contract (per model):** the manifest's input spec (shape, dtype, layout, RGB vs BGR, mean/std, value range) matches what the preprocessing code produces; output shapes and ranges are validated. A golden input gives the stored output within tolerance.
+- **Coordinate mapping:** EXIF orientation (all 8), letterbox or resize, crop-to-face, then mapping back. Landmarks and boxes land on the original image within a pixel tolerance, on portrait and landscape images.
+- **Backend parity:** CPU vs DirectML/CUDA vs Vulkan (ncnn or ORT WebGPU), and fp16 vs fp32, agree within per-model tolerances (landmark NME, mask IoU).
+- **Failure and fallback:** model missing, corrupt, wrong version or wrong pin, GPU device lost, out of memory. Each shows a clear error or falls back (smaller tiles, then CPU), and the app keeps running.
+- **Lifecycle:** models load one at a time; after unload, GPU and process memory return to baseline within tolerance (checked over 50 load/unload cycles); cancelling mid-inference is clean; no model stays resident after analysis.
+- **Analysis cache:** a hit returns identical results; changing the image or any model sha256 invalidates it; a corrupted cache file is discarded, not trusted.
+- **Edge inputs:** no face, 10+ faces, a 64 px image, a 50 MP image (tiled), monochrome, heavy noise.
 
 ## Fixture set (`tests/fixtures/`)
 ~20–40 portraits covering Fitzpatrick I–VI, ages, genders, beards/stubble, freckles, tattoos, makeup, glasses, hats, profile/occluded faces, group shots, full body, low light, high-ISO noise, 50 MP RAW, tiny images, odd aspect ratios.

@@ -23,3 +23,8 @@ A WebGPU-based EP would give one inference path on both machines, so it's worth 
 
 ## Decision rule
 Choose a default per platform behind the `InferenceBackend` trait. A model that fails on the Linux GPU path falls back to CPU, with a timing warning in the UI.
+
+## Progress
+- **2026-12-06, CPU reference backend (#37):** `evita_ml::InferenceBackend` / `Session` traits, with `ort` 2.0.0-rc.15 on the ONNX Runtime CPU EP as the reference on both machines. Backends take a `VerifiedModel` (SHA-256-checked bytes, #36) and load from memory. `EVITA_BACKEND` selects the backend (`cpu` default; `directml`, `cuda`, `ncnn` return a clear "not built yet" error until their spikes land). The model-integration tests in `crates/evita-ml/tests/model_integration.rs` use a generated ONNX model, so they need no download and no committed weights.
+- **Consequence: Windows CRT.** The prebuilt ONNX Runtime is built against the dynamic C runtime (/MD), and ort-sys offers no static-CRT build, so `+crt-static` (M0 issue #3) was removed. The Windows release zip now carries the VC++ runtime DLLs and `DirectML.dll` app-local, and `release.yml` fails if a binary imports one that isn't bundled.
+- The Windows ort-sys download already includes the DirectML EP, so the DirectML spike needs no extra download.

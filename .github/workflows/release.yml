@@ -31,12 +31,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p evita-cli -p evita-app
-      - name: Check Windows binaries don't need the VC++ runtime
+      # Issue #3: the exe must start on a clean Windows install. The prebuilt ONNX
+      # Runtime needs the dynamic VC++ runtime (no +crt-static), so ship those DLLs
+      # app-local (allowed by Microsoft's redistributable licence), plus the
+      # DirectML.dll that ort-sys copies next to the binaries.
+      - name: Bundle VC++ runtime and DirectML (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          New-Item -ItemType Directory -Force dist-extra | Out-Null
+          Copy-Item "$($crt.FullName)\*.dll" dist-extra
+          Copy-Item target\release\DirectML.dll dist-extra
+          Get-ChildItem dist-extra | Format-Table Name, Length
+      - name: Check every VC++ runtime DLL the binaries import is bundled
         if: runner.os == 'Windows'
         shell: bash
         run: |
           for f in target/release/evita.exe target/release/evita-app.exe; do
-            if grep -qai 'vcruntime140' "$f"; then echo "::error::$f imports VCRUNTIME140.dll"; exit 1; fi
+            for dll in $(grep -aoiE '(vcruntime140(_1)?|msvcp140(_[0-9a-z]+)?|concrt140|directml)\.dll' "$f" | tr 'A-Z' 'a-z' | sort -u); do
+              if ! ls dist-extra | tr 'A-Z' 'a-z' | grep -qx "$dll"; then
+                echo "::error::$f imports $dll but it is not bundled"; exit 1
+              fi
+            done
           done
       - name: Package
         shell: bash
@@ -46,6 +64,7 @@ jobs:
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
           cp "target/release/evita$ext" "target/release/evita-app$ext" README.md "dist/$name/"
           cp -r models docs/explore "dist/$name/"
+          [ -d dist-extra ] && cp dist-extra/* "dist/$name/"
           cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then 7z a "$name.zip" "$name"; else tar czf "$name.tar.gz" "$name"; fi
       - uses: actions/upload-artifact@v7

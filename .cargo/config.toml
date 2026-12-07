@@ -1,7 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
 
-# Link the C runtime statically so release .exe files run on Windows installs
-# without the Visual C++ Redistributable (M0 issue #3).
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# No `+crt-static` on Windows (it was added for M0 issue #3): the prebuilt ONNX
+# Runtime that `ort` links is compiled against the dynamic C runtime (/MD), and
+# mixing static and dynamic CRTs in one binary is unsupported. Instead the Windows
+# release zip carries the VC++ runtime DLLs app-local, and release.yml fails if the
+# exe imports one that isn't in the zip (issue #3 regression test, updated in M1).

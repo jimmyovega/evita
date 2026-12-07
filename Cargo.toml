@@ -6,7 +6,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "LicenseRef-Personal-Use"
 publish = false
 
@@ -32,6 +32,11 @@ crc32fast = "1"
 moxcms = "0.7"
 # Camera RAW (pure Rust). LGPL-2.1: the one licence exception in deny.toml (user decision 2026-12-06).
 rawler = { version = "0.7", default-features = false }
+# ONNX Runtime (ADR-0002): CPU reference backend; GPU EPs come with the M1 spikes.
+# Pinned exactly (release candidate). The prebuilt runtime is downloaded at build
+# time and checked against SHA-256 hashes shipped inside ort-sys. rustls, not
+# OpenSSL, for that download. No ndarray/tracing.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-17"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

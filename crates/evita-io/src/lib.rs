@@ -322,8 +322,10 @@ fn to_srgb16(img: DynamicImage, icc: Option<&[u8]>) -> (Vec<u16>, ColorHandling)
         if layout == Layout::Rgba {
             px
         } else {
-            px.chunks_exact(2)
-                .flat_map(|ga| [ga[0], ga[0], ga[0], ga[1]])
+            px.as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|&[g, a]| [g, g, g, a])
                 .collect()
         }
     };
@@ -362,9 +364,11 @@ fn to_srgb16(img: DynamicImage, icc: Option<&[u8]>) -> (Vec<u16>, ColorHandling)
         );
     }
     let out = rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .zip(pixels.iter().skip(1).step_by(2))
-        .flat_map(|(c, a)| [c[0], c[1], c[2], *a])
+        .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
         .collect();
     (out, ColorHandling::Converted)
 }
@@ -373,7 +377,7 @@ fn to_srgb16(img: DynamicImage, icc: Option<&[u8]>) -> (Vec<u16>, ColorHandling)
 fn to_linear(w: u32, h: u32, src: &[u16]) -> Result<ImageF32, DecodeError> {
     let lut = srgb16_lut();
     let mut data = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
+    for px in src.as_chunks::<4>().0 {
         data.extend_from_slice(&[
             lut[usize::from(px[0])],
             lut[usize::from(px[1])],

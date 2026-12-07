@@ -263,11 +263,12 @@ fn display_p3_profile_is_converted_to_srgb() {
 }
 
 #[test]
-fn srgb_profile_is_close_to_identity() {
+fn srgb_profile_is_used_as_is() {
     let srgb = moxcms::ColorProfile::new_srgb().encode().unwrap();
     let px = [200u8, 100, 50, 255];
     let d = decode(&png_with_icc(ExtendedColorType::Rgba8, 1, 1, &px, srgb));
-    assert_eq!(d.color, ColorHandling::Converted);
+    // Recognised as sRGB: no conversion, so no 16-bit transform error.
+    assert_eq!(d.color, ColorHandling::SrgbTagged);
     let got = d.image.get(0, 0);
     for (c, v) in [200u8, 100, 50].iter().enumerate() {
         let want = srgb_to_linear(f32::from(*v) / 255.0);

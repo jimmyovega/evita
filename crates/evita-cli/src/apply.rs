@@ -1,0 +1,251 @@
+//! `evita apply`: decode → render the edit list → encode, for each input.
+
+use anyhow::{Context, Result, bail};
+use evita_core::{EditGraph, EditOp};
+use evita_effects::{Gpu, render, validate};
+use evita_gpu::{GpuContext, Kernels};
+use evita_io::{DecodeLimits, EncodeOptions, ExifPolicy, OutFormat, decode_file, encode_file};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+/// Edit files are tiny; refuse anything big rather than parse it.
+const MAX_EDITS_BYTES: u64 = 1 << 20;
+
+#[derive(Debug, clap::Args)]
+pub struct ApplyArgs {
+    /// Images to process (JPEG, PNG, TIFF or camera RAW).
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// Output folder (created if missing). Files are named <stem>.<ext>.
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Edit list (JSON, as saved by Evita: {"ops": [{"effect": .., "params": {..}}]}).
+    #[arg(long)]
+    edits: Option<PathBuf>,
+    /// Add an exposure change in stops (−10..10), after the edit list.
+    #[arg(long, allow_hyphen_values = true)]
+    exposure: Option<f32>,
+    /// Output format: jpg, png (16-bit), png8, tiff (16-bit).
+    #[arg(long, default_value = "jpg")]
+    format: String,
+    /// JPEG quality, 1–100.
+    #[arg(long, default_value_t = 92)]
+    quality: u8,
+    /// Render on the CPU even if a GPU is available.
+    #[arg(long)]
+    cpu: bool,
+    /// Keep GPS location in the copied EXIF (removed by default).
+    #[arg(long, conflicts_with = "no_exif")]
+    keep_gps: bool,
+    /// Write no EXIF at all.
+    #[arg(long)]
+    no_exif: bool,
+    /// Replace existing output files.
+    #[arg(long)]
+    overwrite: bool,
+}
+
+pub fn run(a: ApplyArgs) -> Result<()> {
+    let Some(format) = OutFormat::parse(&a.format, a.quality) else {
+        bail!("unknown format {:?}; use jpg, png, png8 or tiff", a.format);
+    };
+    if let OutFormat::Jpeg { quality } = format
+        && !(1..=100).contains(&quality)
+    {
+        bail!("--quality must be 1–100, got {quality}");
+    }
+    let ops = edit_list(a.edits.as_deref(), a.exposure)?;
+    validate(&ops)?;
+    let jobs = plan(&a.inputs, &a.out, format)?;
+    fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
+    // Checked after the folder exists, so paths can be canonicalised.
+    for (input, output) in &jobs {
+        if same_file(input, output) {
+            bail!(
+                "{} would overwrite its own input; choose another --out folder",
+                output.display()
+            );
+        }
+        if output.exists() && !a.overwrite {
+            bail!(
+                "{} already exists; pass --overwrite to replace it",
+                output.display()
+            );
+        }
+    }
+
+    let gpu = if a.cpu { None } else { open_gpu() };
+    let gpu_ref = gpu.as_ref().map(|(ctx, kernels)| Gpu { ctx, kernels });
+    let exif = if a.no_exif {
+        ExifPolicy::Drop
+    } else if a.keep_gps {
+        ExifPolicy::KeepAll
+    } else {
+        ExifPolicy::KeepWithoutLocation
+    };
+
+    let mut failed = 0;
+    for (input, output) in &jobs {
+        let t = Instant::now();
+        match process(input, output, &ops, gpu_ref, format, exif, a.overwrite) {
+            Ok(note) => println!(
+                "{} -> {} ({note}, {:.2}s)",
+                input.display(),
+                output.display(),
+                t.elapsed().as_secs_f32()
+            ),
+            Err(e) => {
+                failed += 1;
+                eprintln!("error: {}: {e:#}", input.display());
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} files failed", jobs.len());
+    }
+    Ok(())
+}
+
+fn edit_list(path: Option<&Path>, exposure: Option<f32>) -> Result<Vec<EditOp>> {
+    let mut ops = match path {
+        Some(p) => {
+            let len = fs::metadata(p)
+                .with_context(|| format!("reading {}", p.display()))?
+                .len();
+            if len > MAX_EDITS_BYTES {
+                bail!(
+                    "{} is {len} bytes; edit files are at most 1 MiB",
+                    p.display()
+                );
+            }
+            let s = fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            EditGraph::from_json(&s)
+                .with_context(|| format!("{} is not a valid edit list", p.display()))?
+                .ops()
+                .to_vec()
+        }
+        None => Vec::new(),
+    };
+    if let Some(ev) = exposure {
+        ops.push(EditOp::new("exposure").with("ev", ev));
+    }
+    Ok(ops)
+}
+
+/// Input → output path pairs. Two inputs mapping to one output is an error,
+/// found before any file is written.
+fn plan(inputs: &[PathBuf], out: &Path, format: OutFormat) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut seen: HashMap<PathBuf, &Path> = HashMap::new();
+    let mut jobs = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if !input.is_file() {
+            bail!("{} is not a file", input.display());
+        }
+        let stem = input
+            .file_stem()
+            .with_context(|| format!("{} has no file name", input.display()))?;
+        let mut name = stem.to_owned();
+        name.push(".");
+        name.push(format.extension());
+        let output = out.join(name);
+        // Case-insensitive on Windows/macOS file systems: compare lowercased.
+        let key = PathBuf::from(output.to_string_lossy().to_lowercase());
+        if let Some(prev) = seen.insert(key, input) {
+            bail!(
+                "{} and {} would both be written to {}",
+                prev.display(),
+                input.display(),
+                output.display()
+            );
+        }
+        jobs.push((input.clone(), output));
+    }
+    Ok(jobs)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn open_gpu() -> Option<(GpuContext, Kernels)> {
+    match GpuContext::new() {
+        Ok(ctx) => {
+            let k = Kernels::new(&ctx);
+            Some((ctx, k))
+        }
+        Err(e) => {
+            eprintln!("note: rendering on the CPU ({e})");
+            None
+        }
+    }
+}
+
+fn process(
+    input: &Path,
+    output: &Path,
+    ops: &[EditOp],
+    gpu: Option<Gpu<'_>>,
+    format: OutFormat,
+    exif: ExifPolicy,
+    overwrite: bool,
+) -> Result<String> {
+    let d = decode_file(input, &DecodeLimits::default())?;
+    let (img, rep) = render(ops, d.image, gpu)?;
+    let opts = EncodeOptions {
+        exif,
+        source_exif: d.exif,
+    };
+    let enc = encode_file(&img, output, format, &opts, overwrite)?;
+    let mut note = match (rep.gpu_ops, rep.cpu_ops) {
+        (0, 0) => "no edits".to_owned(),
+        (_, 0) => "gpu".to_owned(),
+        (0, _) => "cpu".to_owned(),
+        _ => "gpu+cpu".to_owned(),
+    };
+    if let Some(f) = rep.gpu_failure {
+        eprintln!(
+            "warning: {}: GPU failed, finished on the CPU ({f})",
+            input.display()
+        );
+    }
+    if enc.gps_removed {
+        note.push_str(", GPS removed");
+    }
+    Ok(note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_rejects_two_inputs_with_one_output() {
+        let d = std::env::temp_dir().join(format!("evita-plan-{}", std::process::id()));
+        fs::create_dir_all(d.join("a")).unwrap();
+        fs::create_dir_all(d.join("b")).unwrap();
+        let (x, y) = (d.join("a/IMG_1.jpg"), d.join("b/img_1.png"));
+        fs::write(&x, b"").unwrap();
+        fs::write(&y, b"").unwrap();
+        let err = plan(&[x.clone(), y], &d.join("out"), OutFormat::Png16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would both be written"), "{err}");
+        let ok = plan(&[x], &d.join("out"), OutFormat::Png16).unwrap();
+        assert_eq!(ok[0].1, d.join("out").join("IMG_1.png"));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn exposure_flag_appends_after_edit_file() {
+        let ops = edit_list(None, Some(-1.5)).unwrap();
+        assert_eq!(ops, vec![EditOp::new("exposure").with("ev", -1.5)]);
+        assert!(edit_list(None, None).unwrap().is_empty());
+    }
+}

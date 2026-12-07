@@ -1,6 +1,6 @@
 [package]
 name = "evita-effects"
-description = "Retouching effects: analysis requirements, params, GPU passes (M4+)"
+description = "Retouching effects: parameter schema, GPU passes with CPU fallback"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 evita-core.workspace = true
+evita-gpu.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

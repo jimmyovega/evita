@@ -1,5 +1,7 @@
-//! `evita` — headless command line. `apply`, `analyze` and `bench` land in M1–M3.
+//! `evita` — headless command line. `analyze` and `bench` land in M3.
 #![forbid(unsafe_code)]
+
+mod apply;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -31,6 +33,10 @@ enum Command {
         #[arg(long)]
         manifest: Option<PathBuf>,
     },
+    /// Apply edits to images and export them.
+    ///
+    /// Example: evita apply photos/*.jpg -o out --exposure 0.5 --format png
+    Apply(apply::ApplyArgs),
 }
 
 /// Picks the manifest: an explicit path wins; otherwise the first existing
@@ -76,6 +82,7 @@ fn main() -> Result<()> {
                 Err(e) => println!("gpu: none ({e})"),
             }
         }
+        Command::Apply(args) => apply::run(args)?,
         Command::Models { manifest } => {
             let exe_dir = std::env::current_exe()
                 .ok()

@@ -98,6 +98,10 @@ pub enum DecodeError {
     },
     #[error("image has zero width or height")]
     Empty,
+    #[error("the file is empty (0 bytes)")]
+    EmptyFile,
+    #[error("{0}")]
+    UnsupportedVariant(&'static str),
     #[error("malformed {format} file: {reason}")]
     Malformed { format: Format, reason: String },
     #[error("reading {path}")]
@@ -221,6 +225,9 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, DecodeError> {
 
 /// Decode an in-memory image, enforcing `limits` before any pixel allocation.
 pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::EmptyFile);
+    }
     let Probe {
         format,
         width,
@@ -229,6 +236,9 @@ pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Deco
     check_size(width, height, limits)?;
     if format == Format::Raw {
         return raw::decode(bytes, limits);
+    }
+    if format == Format::Jpeg {
+        check_jpeg(bytes)?;
     }
 
     let mut dec = reader(bytes, format, limits)
@@ -253,6 +263,60 @@ pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Deco
         exif,
         orientation: orientation_code(orientation),
     })
+}
+
+/// JPEG checks the decoder doesn't make (#57, #62).
+///
+/// - Truncation: the JPEG decoder fills missing scan data with grey instead of
+///   failing, so a half-downloaded file would export "successfully". Every
+///   complete JPEG has an end-of-image marker (FF D9) after its first scan; inside
+///   entropy-coded data FF is always stuffed (FF 00) or a restart marker, so an
+///   FF D9 there is the real end. Data after it (e.g. MPF previews) is fine.
+/// - CMYK / YCCK (4 components) is refused: converting it correctly needs the
+///   embedded print profile, and a naive conversion shifts colours.
+fn check_jpeg(bytes: &[u8]) -> Result<(), DecodeError> {
+    let truncated = || {
+        malformed(
+            Format::Jpeg,
+            "the file is truncated (no end-of-image marker)",
+        )
+    };
+    // Walk the marker segments from SOI to the first scan (SOS).
+    let mut i = 2;
+    let sos = loop {
+        // Markers may be preceded by any number of FF fill bytes.
+        while bytes.get(i) == Some(&0xFF) && bytes.get(i + 1) == Some(&0xFF) {
+            i += 1;
+        }
+        let (Some(&0xFF), Some(&m)) = (bytes.get(i), bytes.get(i + 1)) else {
+            return Err(truncated());
+        };
+        match m {
+            0xDA => break i,
+            // Standalone markers have no length field.
+            0x01 | 0xD0..=0xD7 => i += 2,
+            _ => {
+                let (Some(&hi), Some(&lo)) = (bytes.get(i + 2), bytes.get(i + 3)) else {
+                    return Err(truncated());
+                };
+                let len = usize::from(u16::from_be_bytes([hi, lo]));
+                // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC): byte 9 is
+                // the component count.
+                let is_sof = matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC);
+                if is_sof && bytes.get(i + 9) == Some(&4) {
+                    return Err(DecodeError::UnsupportedVariant(
+                        "CMYK JPEG isn't supported; save it as RGB first",
+                    ));
+                }
+                i += 2 + len;
+            }
+        }
+    };
+    if bytes[sos..].windows(2).any(|w| w == [0xFF, 0xD9]) {
+        Ok(())
+    } else {
+        Err(truncated())
+    }
 }
 
 /// Decode a file from disk.
@@ -477,7 +541,44 @@ mod tests {
         ));
         assert!(matches!(
             decode_bytes(&[], &DecodeLimits::default()),
-            Err(DecodeError::Unsupported)
+            Err(DecodeError::EmptyFile)
         ));
+    }
+
+    /// Minimal JPEG marker skeleton: SOI, SOFn with `comps` components, SOS,
+    /// some scan bytes (with a stuffed FF 00), then optionally EOI.
+    fn skeleton(comps: u8, eoi: bool) -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8];
+        // APP1 whose payload contains FF D9 (as an embedded thumbnail would).
+        b.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD9, 0x00, 0x00]);
+        let sof_len = 8 + 3 * u16::from(comps);
+        b.extend_from_slice(&[0xFF, 0xC0]);
+        b.extend_from_slice(&sof_len.to_be_bytes());
+        b.extend_from_slice(&[8, 0, 16, 0, 16, comps]);
+        for c in 0..comps {
+            b.extend_from_slice(&[c + 1, 0x11, 0]);
+        }
+        b.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0]);
+        b.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56]);
+        if eoi {
+            b.extend_from_slice(&[0xFF, 0xD9]);
+        }
+        b
+    }
+
+    #[test]
+    fn jpeg_end_marker_and_components_are_checked() {
+        assert!(check_jpeg(&skeleton(3, true)).is_ok());
+        assert!(check_jpeg(&skeleton(1, true)).is_ok());
+        // An FF D9 inside APP1 (thumbnail) must not count as the end.
+        let e = check_jpeg(&skeleton(3, false)).unwrap_err().to_string();
+        assert!(e.contains("truncated"), "{e}");
+        let e = check_jpeg(&skeleton(4, true)).unwrap_err().to_string();
+        assert!(e.contains("CMYK"), "{e}");
+        // Cut anywhere before the end: always an error, never a panic.
+        let full = skeleton(3, true);
+        for cut in 2..full.len() {
+            assert!(check_jpeg(&full[..cut]).is_err(), "cut {cut}");
+        }
     }
 }

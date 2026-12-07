@@ -168,6 +168,64 @@ fn refuses_to_write_over_its_input() {
 }
 
 #[test]
+fn clear_messages_for_missing_input_folder_input_and_file_out() {
+    // #62: these used to say "is not a file" or surface "os error 183".
+    let d = temp("messages");
+    grey_png(&d.join("a.png"));
+    fs::create_dir_all(d.join("dir")).unwrap();
+    for (args, want) in [
+        (&["nope.png", "-o", "out"][..], "does not exist"),
+        (&["dir", "-o", "out"][..], "is a folder"),
+        (&["a.png", "-o", "a.png"][..], "it must be a folder"),
+    ] {
+        let out = evita(&d, &[args, &["--cpu"]].concat());
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains(want), "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn preset_with_utf8_bom_is_accepted() {
+    // #61: Windows PowerShell 5.1 and some editors write a BOM.
+    let d = temp("bom");
+    grey_png(&d.join("a.png"));
+    fs::write(
+        d.join("e.json"),
+        "\u{feff}{\"version\":1,\"name\":\"t\",\"ops\":[{\"effect\":\"exposure\",\"params\":{\"ev\":1}}]}",
+    )
+    .unwrap();
+    let out = evita(&d, &["a.png", "-o", "out", "--preset", "e.json", "--cpu"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn truncated_input_fails_and_writes_nothing() {
+    // #57: a half-downloaded JPEG used to export "successfully".
+    let d = temp("truncated");
+    let mut img = ImageF32::new(64, 48).unwrap();
+    for y in 0..48 {
+        for x in 0..64 {
+            img.set(x, y, [x as f32 / 64.0, y as f32 / 48.0, 0.3, 1.0]);
+        }
+    }
+    let (b, _) = encode(
+        &img,
+        OutFormat::Jpeg { quality: 90 },
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    fs::write(d.join("cut.jpg"), &b[..b.len() * 2 / 3]).unwrap();
+    let out = evita(&d, &["cut.jpg", "-o", "out", "--cpu"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("truncated"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!d.join("out/cut.jpg").exists());
+}
+
+#[test]
 fn one_bad_input_does_not_stop_the_rest() {
     let d = temp("partial");
     grey_png(&d.join("good.png"));

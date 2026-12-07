@@ -79,10 +79,13 @@ fn tiled_blur_has_no_seams() {
     // result must match the untiled CPU reference everywhere, edges included.
     let Some((ctx, k)) = gpu() else { return };
     let img = pattern(53, 37);
-    for (r, tile) in [(1, 8), (2, 7), (4, 5), (3, 64)] {
+    for (r, tile) in [(1, 8), (2, 7), (4, 5), (3, 64), (20, 16), (60, 9)] {
         let g = k.box_blur_tiled(&ctx, &img, r, tile).unwrap();
         let d = max_diff(&g, &cpu::box_blur(&img, r));
         assert!(d <= TOL, "radius {r}, tile {tile}: {d}");
+        // And against the direct (2r+1)² window, the definition of the blur.
+        let d = max_diff(&g, &cpu::box_blur_reference(&img, r));
+        assert!(d <= TOL, "radius {r}, tile {tile} vs reference: {d}");
     }
 }
 

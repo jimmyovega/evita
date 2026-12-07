@@ -280,6 +280,8 @@ fn parse_versioned<T: serde::de::DeserializeOwned>(
             detail: format!("{} bytes (limit {MAX_FILE_BYTES})", bytes.len()),
         });
     }
+    // A UTF-8 byte order mark is not JSON, but Windows tools write one (#61).
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     // serde also accepts structs written as JSON arrays; files must be objects.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(ProjectError::Parse(
@@ -465,6 +467,19 @@ mod tests {
         assert_eq!(Project::from_json(p.to_json().as_bytes()).unwrap(), p);
         let pr = Preset::new("warm", vec![EditOp::new("exposure").with("ev", 1.0)]);
         assert_eq!(Preset::from_json(pr.to_json().as_bytes()).unwrap(), pr);
+    }
+
+    #[test]
+    fn utf8_bom_is_ignored() {
+        // #61: Windows PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM.
+        let pr = Preset::new("warm", vec![EditOp::new("exposure").with("ev", 1.0)]);
+        let with_bom = [&b"\xEF\xBB\xBF"[..], pr.to_json().as_bytes()].concat();
+        assert_eq!(Preset::from_json(&with_bom).unwrap(), pr);
+        let p = sample();
+        let with_bom = [&b"\xEF\xBB\xBF"[..], p.to_json().as_bytes()].concat();
+        assert_eq!(Project::from_json(&with_bom).unwrap(), p);
+        // Only one BOM, and only at the start.
+        assert!(Preset::from_json(b"\xEF\xBB\xBF\xEF\xBB\xBF{\"version\":1}").is_err());
     }
 
     #[test]

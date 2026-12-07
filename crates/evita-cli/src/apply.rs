@@ -58,6 +58,9 @@ pub fn run(a: ApplyArgs) -> Result<()> {
     let ops = edit_list(a.preset.as_deref(), a.exposure)?;
     validate(&ops)?;
     let jobs = plan(&a.inputs, &a.out, format)?;
+    if a.out.exists() && !a.out.is_dir() {
+        bail!("--out {} is a file; it must be a folder", a.out.display());
+    }
     fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
     // Checked after the folder exists, so paths can be canonicalised.
     for (input, output) in &jobs {
@@ -128,8 +131,14 @@ fn plan(inputs: &[PathBuf], out: &Path, format: OutFormat) -> Result<Vec<(PathBu
     let mut seen: HashMap<PathBuf, &Path> = HashMap::new();
     let mut jobs = Vec::with_capacity(inputs.len());
     for input in inputs {
+        if !input.exists() {
+            bail!("{} does not exist", input.display());
+        }
         if !input.is_file() {
-            bail!("{} is not a file", input.display());
+            bail!(
+                "{} is a folder; list the image files instead",
+                input.display()
+            );
         }
         let stem = input
             .file_stem()
@@ -162,6 +171,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 fn open_gpu() -> Option<(GpuContext, Kernels)> {
     match GpuContext::new() {
+        // A software adapter (WARP, lavapipe) emulates the GPU on the CPU and is
+        // ~20x slower than the CPU kernels (#60); use it only when asked for.
+        Ok(ctx) if ctx.is_software() && !evita_gpu::software_forced() => {
+            eprintln!(
+                "note: rendering on the CPU; the only GPU adapter is a software one ({})",
+                ctx.adapter_info().name
+            );
+            None
+        }
         Ok(ctx) => {
             let k = Kernels::new(&ctx);
             Some((ctx, k))
@@ -183,6 +201,7 @@ fn process(
     overwrite: bool,
 ) -> Result<String> {
     let d = decode_file(input, &DecodeLimits::default())?;
+    let software = gpu.is_some_and(|g| g.ctx.is_software());
     let (img, rep) = render(ops, d.image, gpu)?;
     let opts = EncodeOptions {
         exif,
@@ -195,6 +214,9 @@ fn process(
         (0, _) => "cpu".to_owned(),
         _ => "gpu+cpu".to_owned(),
     };
+    if software && rep.gpu_ops > 0 {
+        note = note.replace("gpu", "gpu (software)");
+    }
     if let Some(f) = rep.gpu_failure {
         eprintln!(
             "warning: {}: GPU failed, finished on the CPU ({f})",

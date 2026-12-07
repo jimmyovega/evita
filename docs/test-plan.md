@@ -10,7 +10,7 @@
 | End-to-end CLI | `evita apply` every effect + presets over the fixture set | CI |
 | End-to-end UI | `egui_kittest` (AccessKit clicks + snapshots): open → analyze → slider → undo → export | CI (Linux), local |
 | Fuzzing | `cargo-fuzz` on decoders and project-file parser | local / nightly |
-| Security | `cargo deny` + `cargo audit`, decode limits, path confinement, model-pin checks, `forbid(unsafe_code)` + Miri; see §Security | CI (every PR + weekly), local fuzzing |
+| Security | `cargo deny` (RustSec advisories), decode limits, path confinement, model-pin checks, `forbid(unsafe_code)` + Miri; see §Security | CI (every PR + weekly), local fuzzing |
 | Model integration | per-model contract tests, backend parity, failure/fallback, lifecycle and cache; see §Model integration | CI (CPU backend), local GPU / self-hosted runner |
 | Soak | 500-photo batch export, VRAM/RAM sampling, `dhat` heap profile | local, before M8/M9 gates |
 | Concurrency | cancel mid-analysis, UI responsiveness, `loom` on the worker queue | CI |
@@ -21,12 +21,12 @@
 
 ## Security
 Threat model: `docs/security.md` (T1–T8). Required before the matching feature ships:
-- **Supply chain (T5):** `cargo deny check` (advisories, licences, bans, sources) and `cargo audit` in CI on every PR and on a weekly schedule. A new advisory fails the build until it's fixed or explicitly ignored with a reason in `deny.toml`.
+- **Supply chain (T5):** `cargo deny check` (RustSec advisories, the same database as `cargo audit`; licences; bans; sources) in the `security` workflow on every PR, on main, and weekly. A new advisory fails the build until it's fixed or explicitly ignored with a reason in `deny.toml`.
 - **Decoders (T1):** one `cargo-fuzz` target per decoder (JPEG, PNG, TIFF, RAW, EXIF, ICC). Runs locally and nightly on the self-hosted runner. Every crash input is minimised and committed as a regression test (crash inputs are synthetic, never photos).
 - **Decode limits (T1, T8):** files whose header declares more than the configured pixel or memory budget are rejected before allocation. Test with crafted headers (e.g. 100,000 × 100,000 px).
 - **Project, preset and cache files (T2):** fuzz the parsers; reject unknown versions cleanly; path-traversal tests (`../`, absolute paths, symlinks) on every path read from a file; the cache is invalidated when the image hash or model sha256 changes.
 - **Model files (T3):** a tampered (one byte flipped) or truncated model is refused before any native code parses it; error names the model and the remedy.
-- **Unsafe code (T4):** every crate except the FFI modules has `#![forbid(unsafe_code)]` (CI check). Pure-Rust `unsafe` runs under Miri in CI.
+- **Unsafe code (T4):** every crate except the FFI crates has `#![forbid(unsafe_code)]` (`cargo xtask check-unsafe` in CI). Crates containing `unsafe` run their unit tests under Miri in CI.
 - **Privacy (T7):** the app binary links no HTTP client and makes no network calls (CI check on the dependency tree); the report bundle and logs contain no photo pixels or private-folder paths; the "strip location (GPS)" option is tested on export.
 - **Panics:** `evita` CLI and decoders return errors, never panic, on any fuzz corpus input (`cargo test` runs the corpus).
 

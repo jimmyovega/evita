@@ -1,0 +1,26 @@
+name: security
+# Supply-chain checks (docs/security.md T5, #31): RustSec advisories (the same
+# database cargo-audit uses), licences, banned crates and sources.
+# Runs on every PR, on main, and weekly so new advisories surface even without commits.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features

@@ -30,6 +30,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 crc32fast = "1"
 # Pure-Rust ICC colour management (already used by `image`; same version, no duplicate).
 moxcms = "0.7"
+# Camera RAW (pure Rust). LGPL-2.1: the one licence exception in deny.toml (user decision 2026-12-06).
+rawler = { version = "0.7", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -14,6 +14,9 @@ path = "src/main.rs"
 [dependencies]
 evita-ml.workspace = true
 evita-gpu.workspace = true
+evita-core.workspace = true
+evita-io.workspace = true
+evita-effects.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 

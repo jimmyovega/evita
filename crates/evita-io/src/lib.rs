@@ -1,4 +1,5 @@
-//! Image decoding into Evita's linear-light buffers.
+//! Image decoding into Evita's linear-light buffers, and export back to sRGB files
+//! (`encode`).
 //!
 //! Supported now: JPEG, PNG and TIFF, via pure-Rust decoders (`image` with zune-jpeg,
 //! png and tiff). Embedded ICC profiles are applied with the pure-Rust `moxcms`
@@ -18,7 +19,13 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::{fmt, fs, io::Cursor, path::Path, sync::OnceLock};
 use thiserror::Error;
 
+pub mod encode;
+pub mod exif;
 mod raw;
+
+pub use encode::{
+    EncodeError, EncodeOptions, EncodeReport, ExifPolicy, OutFormat, encode, encode_file,
+};
 
 /// Size limits applied before decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,10 +295,51 @@ pub enum ColorHandling {
     AssumedSrgb,
     /// The embedded RGB or grey profile was converted to sRGB.
     Converted,
+    /// The embedded profile is sRGB (same primaries and tone curve), so the
+    /// pixels were used as-is, with no conversion error.
+    SrgbTagged,
     /// A profile was embedded but couldn't be used; pixels are treated as sRGB.
     ProfileIgnored { reason: String },
     /// Camera RAW developed with the camera's colour matrix into sRGB primaries.
     RawDeveloped,
+}
+
+/// True for matrix/TRC profiles whose primaries and tone curves match sRGB
+/// (e.g. the sRGB profiles cameras, Photoshop and Evita's own exports embed).
+/// LUT-based profiles never qualify: converting them is the safe choice.
+fn is_srgb_equivalent(p: &moxcms::ColorProfile) -> bool {
+    use moxcms::ToneReprCurve;
+    let srgb = moxcms::ColorProfile::new_srgb();
+    if p.lut_a_to_b_perceptual.is_some()
+        || p.lut_a_to_b_colorimetric.is_some()
+        || p.lut_a_to_b_saturation.is_some()
+    {
+        return false;
+    }
+    let close = |a: moxcms::Xyzd, b: moxcms::Xyzd| {
+        (a.x - b.x).abs() < 2e-3 && (a.y - b.y).abs() < 2e-3 && (a.z - b.z).abs() < 2e-3
+    };
+    let colorants = close(p.red_colorant, srgb.red_colorant)
+        && close(p.green_colorant, srgb.green_colorant)
+        && close(p.blue_colorant, srgb.blue_colorant);
+    let trc_ok = |t: &Option<ToneReprCurve>| match t {
+        Some(ToneReprCurve::Lut(v)) if v.len() >= 2 => (0..=32).all(|i| {
+            let x = i as f32 / 32.0;
+            let pos = x * (v.len() - 1) as f32;
+            let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+            let f = pos - lo as f32;
+            let got = (f32::from(v[lo]) * (1.0 - f) + f32::from(v[hi]) * f) / 65535.0;
+            (got - evita_core::color::srgb_to_linear(x)).abs() < 2e-3
+        }),
+        Some(ToneReprCurve::Parametric(a)) => match &srgb.red_trc {
+            Some(ToneReprCurve::Parametric(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    colorants && trc_ok(&p.red_trc) && trc_ok(&p.green_trc) && trc_ok(&p.blue_trc)
 }
 
 /// Pixels as sRGB-encoded RGBA u16, converting from the embedded profile if any.
@@ -309,6 +357,9 @@ fn to_srgb16(img: DynamicImage, icc: Option<&[u8]>) -> (Vec<u16>, ColorHandling)
             return (img.into_rgba16().into_raw(), ignored(why));
         }
     };
+    if src.color_space == DataColorSpace::Rgb && is_srgb_equivalent(&src) {
+        return (img.into_rgba16().into_raw(), ColorHandling::SrgbTagged);
+    }
     let (layout, pixels) = match src.color_space {
         DataColorSpace::Rgb => (Layout::Rgba, img.into_rgba16().into_raw()),
         DataColorSpace::Gray => (Layout::GrayAlpha, img.into_luma_alpha16().into_raw()),

@@ -667,7 +667,10 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "evita-core",
+ "evita-effects",
  "evita-gpu",
+ "evita-io",
  "evita-ml",
 ]
 
@@ -686,6 +689,8 @@ name = "evita-effects"
 version = "0.0.1"
 dependencies = [
  "evita-core",
+ "evita-gpu",
+ "thiserror",
 ]
 
 [[package]]

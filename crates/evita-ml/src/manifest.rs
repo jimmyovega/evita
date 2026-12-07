@@ -21,6 +21,10 @@ pub enum ManifestError {
     Duplicate(String),
     #[error("model `{0}` is marked ready but has no url or sha256")]
     Incomplete(String),
+    #[error("model `{0}`: sha256 must be 64 hex characters")]
+    BadChecksum(String),
+    #[error("model `{0}`: `file` must be a plain file name inside the model cache")]
+    BadFileName(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -74,6 +78,15 @@ impl Manifest {
             if e.status == ModelStatus::Ready && (e.url.is_none() || e.sha256.is_none()) {
                 return Err(ManifestError::Incomplete(e.name.clone()));
             }
+            if let Some(h) = &e.sha256
+                && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(ManifestError::BadChecksum(e.name.clone()));
+            }
+            // `name` doubles as the default file stem, so it is checked too.
+            if !is_plain_file_name(&e.file_name()) {
+                return Err(ManifestError::BadFileName(e.name.clone()));
+            }
         }
         Ok(m)
     }
@@ -91,6 +104,12 @@ impl Manifest {
             .iter()
             .filter(|m| m.status == ModelStatus::Ready)
     }
+}
+
+/// A single path component: no separators, no `..`, no drive prefix, not hidden.
+/// Keeps every cached model confined to the cache directory (T2/T3).
+fn is_plain_file_name(f: &str) -> bool {
+    !f.is_empty() && !f.starts_with('.') && !f.contains(['/', '\\', ':', '\0'])
 }
 
 /// Lowercase hex SHA-256 of a file, streamed.
@@ -122,7 +141,7 @@ source = "y"
 license = "MIT"
 status = "ready"
 url = "https://example.invalid/b.onnx"
-sha256 = "00"
+sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 "#;
 
     #[test]
@@ -151,6 +170,41 @@ sha256 = "00"
             Manifest::parse(bad),
             Err(ManifestError::Incomplete(_))
         ));
+    }
+
+    fn one(extra: &str) -> String {
+        format!(
+            "[[model]]\nname=\"c\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\n{extra}\n"
+        )
+    }
+
+    #[test]
+    fn rejects_malformed_checksum() {
+        let bad = one("status=\"ready\"\nurl=\"u\"\nsha256=\"abc\"");
+        assert!(matches!(
+            Manifest::parse(&bad),
+            Err(ManifestError::BadChecksum(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_file_names_that_escape_the_cache() {
+        for f in [
+            "../x.onnx",
+            "a/b.onnx",
+            r"a\b.onnx",
+            "C:x.onnx",
+            "..",
+            ".hidden",
+            "",
+        ] {
+            let bad = one(&format!("status=\"planned\"\nfile={f:?}"));
+            assert!(
+                matches!(Manifest::parse(&bad), Err(ManifestError::BadFileName(_))),
+                "{f:?} must be rejected"
+            );
+        }
+        assert!(Manifest::parse(&one("status=\"planned\"\nfile=\"ok.onnx\"")).is_ok());
     }
 
     #[test]

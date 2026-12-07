@@ -9,6 +9,10 @@ publish.workspace = true
 
 [dependencies]
 evita-core.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

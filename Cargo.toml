@@ -37,6 +37,11 @@ rawler = { version = "0.7", default-features = false }
 # time and checked against SHA-256 hashes shipped inside ort-sys. rustls, not
 # OpenSSL, for that download. No ndarray/tracing.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-17"] }
+# GPU compute (and later egui's renderer). wgpu 30 matches egui-wgpu 0.38, so the
+# app can share one device. D3D12 on Windows, Vulkan (RADV) on Linux; no GL/Metal/web.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
+pollster = "1"
+bytemuck = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

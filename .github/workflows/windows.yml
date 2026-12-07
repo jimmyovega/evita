@@ -31,4 +31,7 @@ jobs:
       - run: cargo test --workspace --all-targets --locked
         env:
           EVITA_BACKEND: cpu
+          # GPU kernel tests on WARP (D3D12 software adapter).
+          EVITA_REQUIRE_GPU: "1"
+          EVITA_GPU_SOFTWARE: "1"
       - run: cargo run -p evita-cli --locked -- info

@@ -67,6 +67,14 @@ fn main() -> Result<()> {
                 std::env::consts::ARCH,
                 std::env::consts::OS
             );
+            // Informational only: a missing GPU is reported, not an error.
+            match evita_gpu::GpuContext::new() {
+                Ok(ctx) => {
+                    let i = ctx.adapter_info();
+                    println!("gpu: {} ({:?}, {:?})", i.name, i.backend, i.device_type);
+                }
+                Err(e) => println!("gpu: none ({e})"),
+            }
         }
         Command::Models { manifest } => {
             let exe_dir = std::env::current_exe()

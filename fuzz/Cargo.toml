@@ -36,4 +36,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "exif"
+path = "fuzz_targets/exif.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

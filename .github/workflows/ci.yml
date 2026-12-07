@@ -55,7 +55,9 @@ jobs:
           EVITA_BACKEND: cpu
           EVITA_REQUIRE_GPU: "1"
           EVITA_GPU_SOFTWARE: "1"
-      - run: cargo run -p evita-cli --locked -- models
+      # The binary the test step built (a `cargo run -p` would re-resolve
+      # features for one package and rebuild dependencies).
+      - run: target/debug/evita models
       # Unsafe-code policy (docs/security.md T4, #35): forbid outside FFI crates,
       # then Miri on any crate that actually contains unsafe code.
       - run: cargo xtask check-unsafe

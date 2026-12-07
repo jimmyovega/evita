@@ -34,4 +34,8 @@ jobs:
           # GPU kernel tests on WARP (D3D12 software adapter).
           EVITA_REQUIRE_GPU: "1"
           EVITA_GPU_SOFTWARE: "1"
-      - run: cargo run -p evita-cli --locked -- info
+      # Use the binary the test step already built. `cargo run -p evita-cli`
+      # resolves features for one package instead of the workspace, which
+      # rebuilt most dependencies (~12 min) and pushed the job past its limit.
+      - run: target/debug/evita.exe info
+        shell: bash

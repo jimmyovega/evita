@@ -130,6 +130,19 @@ fn strip_inner(t: &mut Tiff<'_>) -> Option<bool> {
     }
     let table = n * 12;
     t.b.get(g + 2..g + 2 + table)?;
+    // Nothing we zero may overlap the TIFF header or IFD0 (which holds the GPS
+    // pointer): a crafted chunk could otherwise make the strip corrupt the
+    // structure around it. Well-formed EXIF never overlaps; treat it as
+    // malformed, so the caller drops EXIF entirely.
+    let protected = [(0, 8), (ifd0, 2 + n0 * 12 + 4)];
+    let overlaps = |(a, alen): (usize, usize)| {
+        protected
+            .iter()
+            .any(|&(b, blen)| a < b.saturating_add(blen) && b < a.saturating_add(alen))
+    };
+    if overlaps((g, 2 + table)) || wipes.iter().any(|&w| overlaps(w)) {
+        return None;
+    }
     for (off, size) in wipes {
         t.zero(off, size)?;
     }
@@ -212,6 +225,25 @@ pub(crate) mod tests {
         assert_eq!(strip_gps(&mut b), GpsStrip::NoGps);
         let mut p = [b"Exif\0\0".as_slice(), &sample()].concat();
         assert_eq!(strip_gps(&mut p), GpsStrip::Stripped);
+    }
+
+    #[test]
+    fn gps_data_overlapping_header_or_ifd0_is_malformed() {
+        // Found by the mutation test: an out-of-line GPS value pointing at the
+        // header (or IFD0) got zeroed, leaving a chunk with a broken structure.
+        let gps_at = 8 + 2 + 2 * 12 + 4;
+        let value_offset_field = gps_at + 2 + 12 + 8; // GPSLatitude's offset
+        for target in [0u32, 4, 10, 20] {
+            let mut b = sample();
+            b[value_offset_field..value_offset_field + 4].copy_from_slice(&target.to_le_bytes());
+            let before = b.clone();
+            assert_eq!(strip_gps(&mut b), GpsStrip::Malformed, "offset {target}");
+            assert_eq!(b, before);
+        }
+        // GPS IFD pointer aimed at IFD0 itself.
+        let mut b = sample();
+        b[8 + 2 + 12 + 8..8 + 2 + 12 + 12].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(strip_gps(&mut b), GpsStrip::Malformed);
     }
 
     #[test]

@@ -6,6 +6,7 @@ Fuzz targets for Evita's untrusted-input parsers (`docs/security.md`, T1). Needs
 ```bash
 cargo run -p evita-io --example fuzz_seeds -- fuzz/corpus/decode   # synthetic seeds
 cargo +nightly fuzz run decode fuzz/corpus/decode -- -max_total_time=600 -rss_limit_mb=2048
+cargo +nightly fuzz run icc -- -max_total_time=600      # ICC profile parsing + conversion
 ```
 
 `corpus/`, `artifacts/` and `target/` are git-ignored. Seeds are synthetic images
@@ -13,7 +14,7 @@ made by the example, never photos.
 
 ## When the fuzzer finds a crash
 1. Minimise it: `cargo +nightly fuzz tmin decode fuzz/artifacts/decode/crash-<hash>`.
-2. Copy the minimised file to `fuzz/regressions/decode/` **without a file extension**
+2. Copy the minimised file to `fuzz/regressions/<target>/` **without a file extension**
    (the pre-commit hook rejects photo extensions; these are synthetic byte strings).
 3. Fix the bug. `cargo test -p evita-io` replays every file in `regressions/` and
    requires a clean error or success, never a panic.

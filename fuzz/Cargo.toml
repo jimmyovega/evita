@@ -12,10 +12,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 evita-io = { path = "../crates/evita-io" }
+moxcms = "0.7"
 
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icc"
+path = "fuzz_targets/icc.rs"
 test = false
 doc = false
 bench = false

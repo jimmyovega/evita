@@ -1,7 +1,7 @@
 //! Decode tests (#32). Test images are generated in memory; nothing here is a photo.
 
 use evita_core::color::srgb_to_linear;
-use evita_io::{DecodeError, DecodeLimits, Format, decode_bytes, probe};
+use evita_io::{ColorHandling, DecodeError, DecodeLimits, Format, decode_bytes, probe};
 use image::{
     ExtendedColorType, ImageEncoder,
     codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
@@ -32,6 +32,7 @@ fn png_8bit_decodes_to_linear_light() {
     let q = d.image.get(1, 0);
     assert!(close(q[3], 128.0 / 255.0), "alpha stays unencoded: {q:?}");
     assert_eq!(d.orientation, 1);
+    assert_eq!(d.color, ColorHandling::AssumedSrgb);
 }
 
 #[test]
@@ -231,4 +232,81 @@ fn fixtures_decode_when_present() {
         }
     }
     eprintln!("decoded {n} fixtures");
+}
+
+// ---- ICC colour management ----
+
+fn png_with_icc(ty: ExtendedColorType, w: u32, h: u32, px: &[u8], icc: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = PngEncoder::new(&mut out);
+    enc.set_icc_profile(icc).unwrap();
+    enc.write_image(px, w, h, ty).unwrap();
+    out
+}
+
+fn decode(bytes: &[u8]) -> evita_io::Decoded {
+    decode_bytes(bytes, &DecodeLimits::default()).unwrap()
+}
+
+#[test]
+fn display_p3_profile_is_converted_to_srgb() {
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let px = [200u8, 100, 50, 255];
+    let d = decode(&png_with_icc(ExtendedColorType::Rgba8, 1, 1, &px, p3));
+    assert_eq!(d.color, ColorHandling::Converted);
+    assert!(d.icc.is_some(), "profile kept for export");
+    let got = d.image.get(0, 0);
+    let naive = srgb_to_linear(200.0 / 255.0);
+    // P3 red is more saturated than sRGB red, so the same code value means more red.
+    assert!(got[0] > naive + 0.02, "got {got:?}, naive red {naive}");
+    assert!(close(got[3], 1.0), "alpha untouched: {got:?}");
+}
+
+#[test]
+fn srgb_profile_is_close_to_identity() {
+    let srgb = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    let px = [200u8, 100, 50, 255];
+    let d = decode(&png_with_icc(ExtendedColorType::Rgba8, 1, 1, &px, srgb));
+    assert_eq!(d.color, ColorHandling::Converted);
+    let got = d.image.get(0, 0);
+    for (c, v) in [200u8, 100, 50].iter().enumerate() {
+        let want = srgb_to_linear(f32::from(*v) / 255.0);
+        assert!(
+            (got[c] - want).abs() < 0.005,
+            "channel {c}: {got:?} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn grey_profile_is_converted() {
+    let grey = moxcms::ColorProfile::new_gray_with_gamma(2.2)
+        .encode()
+        .unwrap();
+    let d = decode(&png_with_icc(ExtendedColorType::L8, 2, 1, &[60, 190], grey));
+    assert_eq!(d.color, ColorHandling::Converted);
+    let p = d.image.get(1, 0);
+    assert!(
+        close(p[0], p[1]) && close(p[1], p[2]),
+        "stays neutral: {p:?}"
+    );
+    assert!(d.image.get(0, 0)[0] < p[0], "order preserved");
+}
+
+#[test]
+fn garbage_profile_is_ignored_not_fatal() {
+    let px = [10u8, 20, 30, 255];
+    let d = decode(&png_with_icc(
+        ExtendedColorType::Rgba8,
+        1,
+        1,
+        &px,
+        b"definitely not an ICC profile".to_vec(),
+    ));
+    assert!(
+        matches!(d.color, ColorHandling::ProfileIgnored { .. }),
+        "{:?}",
+        d.color
+    );
+    assert!(close(d.image.get(0, 0)[2], srgb_to_linear(30.0 / 255.0)));
 }

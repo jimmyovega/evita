@@ -1,0 +1,48 @@
+# cargo-deny configuration (docs/security.md T5, issue #31).
+# Run locally: `cargo deny check`. CI: .github/workflows/security.yml.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec database (the same one cargo-audit uses). Any vulnerability, plus
+# unmaintained or unsound crates, fails the check. Yanked crates fail too.
+# To ignore one, add { id = "RUSTSEC-YYYY-NNNN", reason = "why it's safe for us" }.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licences only, so every build stays compatible with any later licence
+# choice. Copyleft (GPL/LGPL/AGPL) and unknown licences fail the check.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Keep a few common permissive licences pre-approved even if no current crate uses them.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own workspace crates are publish = false and personal-use; skip them.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io; no git or alternative registries without a review here first.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

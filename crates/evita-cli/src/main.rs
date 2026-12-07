@@ -1,4 +1,5 @@
 //! `evita` — headless command line. `apply`, `analyze` and `bench` land in M1–M3.
+#![forbid(unsafe_code)]
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};

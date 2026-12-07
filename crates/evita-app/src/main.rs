@@ -1,4 +1,5 @@
 //! Evita desktop editor (egui + wgpu). The UI shell lands in M2.
+#![forbid(unsafe_code)]
 
 // Link every pipeline crate now so the app's dependency graph is exercised in CI.
 use evita_effects as _;

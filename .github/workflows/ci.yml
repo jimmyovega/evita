@@ -35,6 +35,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-targets --locked
       - run: cargo run -p evita-cli --locked -- models
+      # Unsafe-code policy (docs/security.md T4, #35): forbid outside FFI crates,
+      # then Miri on any crate that actually contains unsafe code.
+      - run: cargo xtask check-unsafe
+      - name: Miri on crates with unsafe code
+        run: |
+          crates=$(cargo xtask unsafe-crates 2>/dev/null)
+          if [ -z "$crates" ]; then echo "no unsafe code yet; Miri skipped"; exit 0; fi
+          rustup toolchain install nightly --profile minimal --component miri
+          for c in $crates; do cargo +nightly miri test -p "$c" --lib; done
       # Type-check the Windows build on Linux minutes so the linux track can't
       # break Windows unnoticed (ADR-0003). No linking, so no MSVC needed.
       # xtask is excluded: its TLS stack compiles C code, which needs MSVC.

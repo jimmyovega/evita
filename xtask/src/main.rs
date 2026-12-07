@@ -2,6 +2,9 @@
 //!   fetch-models   download every `ready` model into models/cache/ and verify SHA-256
 //!   verify-models  re-hash cached models against the manifest
 //!   fetch-fixtures download test portraits into tests/fixtures/cache/; pins SHA-256 in fixtures.lock
+//!   check-unsafe   enforce the unsafe-code policy (forbid outside FFI crates)
+//!   unsafe-crates  list crates that contain unsafe code (CI runs Miri on them)
+#![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
 use evita_ml::{Manifest, manifest::sha256_file};
@@ -11,6 +14,7 @@ use std::{
 };
 
 mod fixtures;
+mod unsafe_policy;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -18,8 +22,16 @@ fn root() -> PathBuf {
 
 fn main() -> Result<()> {
     let cmd = std::env::args().nth(1).unwrap_or_default();
-    if cmd == "fetch-fixtures" {
-        return fixtures::fetch(&root().join("tests/fixtures"));
+    match cmd.as_str() {
+        "fetch-fixtures" => return fixtures::fetch(&root().join("tests/fixtures")),
+        "check-unsafe" => return unsafe_policy::check(&root()),
+        "unsafe-crates" => {
+            for c in unsafe_policy::unsafe_crates(&unsafe_policy::members(&root())?)? {
+                println!("{c}");
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     let manifest = Manifest::load(&root().join("models/manifest.toml"))?;
     let cache = root().join("models/cache");
@@ -27,7 +39,9 @@ fn main() -> Result<()> {
         "fetch-models" => fetch(&manifest, &cache),
         "verify-models" => verify(&manifest, &cache),
         _ => {
-            eprintln!("usage: cargo xtask <fetch-models|verify-models|fetch-fixtures>");
+            eprintln!(
+                "usage: cargo xtask <fetch-models|verify-models|fetch-fixtures|check-unsafe|unsafe-crates>"
+            );
             std::process::exit(2);
         }
     }

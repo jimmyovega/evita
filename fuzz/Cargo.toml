@@ -1,0 +1,23 @@
+# cargo-fuzz targets (docs/security.md T1, issue #33). Not a workspace member:
+# needs nightly + cargo-fuzz.  Run:  cargo +nightly fuzz run decode
+[package]
+name = "evita-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+evita-io = { path = "../crates/evita-io" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

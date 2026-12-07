@@ -111,6 +111,141 @@ impl AffineModel {
     }
 }
 
+/// A stack of 3×3 convolutions with ReLU, roughly the shape of a small image
+/// network's trunk, for backend benchmarks (ADR-0002 spikes). Weights are
+/// deterministic pseudo-random values scaled by 1/√fan_in so activations stay in
+/// a sane range at any depth. Input/output: float32 `[N, 3, H, W]`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConvStack {
+    /// Hidden channel count.
+    pub channels: i64,
+    /// Total conv layers (≥ 2: 3→C, C→C × (layers−2), C→3).
+    pub layers: usize,
+}
+
+impl ConvStack {
+    pub fn to_onnx(&self) -> Vec<u8> {
+        assert!(self.layers >= 2, "need at least two layers");
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut graph = Vec::new();
+        let mut prev = INPUT.to_string();
+        for l in 0..self.layers {
+            let cin = if l == 0 { 3 } else { self.channels };
+            let cout = if l + 1 == self.layers {
+                3
+            } else {
+                self.channels
+            };
+            let scale = 1.0 / ((cin * 9) as f32).sqrt();
+            let w: Vec<f32> = (0..cout * cin * 9).map(|_| next() * scale).collect();
+            let b: Vec<f32> = (0..cout).map(|_| next() * 0.01).collect();
+            let (wn, bn) = (format!("w{l}"), format!("b{l}"));
+            bytes(&mut graph, 5, &f32_tensor(&wn, &[cout, cin, 3, 3], &w));
+            bytes(&mut graph, 5, &f32_tensor(&bn, &[cout], &b));
+
+            let conv_out = if l + 1 == self.layers {
+                OUTPUT.to_string()
+            } else {
+                format!("c{l}")
+            };
+            let mut n = Vec::new();
+            for i in [prev.as_str(), &wn, &bn] {
+                bytes(&mut n, 1, i.as_bytes());
+            }
+            bytes(&mut n, 2, conv_out.as_bytes());
+            bytes(&mut n, 3, conv_out.as_bytes());
+            bytes(&mut n, 4, b"Conv");
+            bytes(&mut n, 5, &ints_attr("kernel_shape", &[3, 3]));
+            bytes(&mut n, 5, &ints_attr("pads", &[1, 1, 1, 1]));
+            bytes(&mut graph, 1, &n);
+            prev = conv_out;
+
+            if l + 1 < self.layers {
+                let relu_out = format!("r{l}");
+                let mut r = Vec::new();
+                bytes(&mut r, 1, prev.as_bytes());
+                bytes(&mut r, 2, relu_out.as_bytes());
+                bytes(&mut r, 3, relu_out.as_bytes());
+                bytes(&mut r, 4, b"Relu");
+                bytes(&mut graph, 1, &r);
+                prev = relu_out;
+            }
+        }
+        bytes(&mut graph, 2, b"evita_convstack_bench");
+        bytes(&mut graph, 11, &nchw_value_info(INPUT, 3));
+        bytes(&mut graph, 12, &nchw_value_info(OUTPUT, 3));
+        model_proto(&graph, 13)
+    }
+}
+
+fn f32_tensor(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
+    let mut t = Vec::new();
+    for &d in dims {
+        int(&mut t, 1, d as u64);
+    }
+    int(&mut t, 2, 1); // FLOAT
+    bytes(&mut t, 8, name.as_bytes());
+    let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    bytes(&mut t, 9, &raw);
+    t
+}
+
+/// AttributeProto of type INTS (7).
+fn ints_attr(name: &str, vals: &[i64]) -> Vec<u8> {
+    let mut a = Vec::new();
+    bytes(&mut a, 1, name.as_bytes());
+    for &v in vals {
+        int(&mut a, 8, v as u64);
+    }
+    int(&mut a, 20, 7);
+    a
+}
+
+/// ValueInfoProto for float32 `[n, channels, h, w]` with dynamic n/h/w.
+fn nchw_value_info(name: &str, channels: i64) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for d in [
+        Dim::Param("n"),
+        Dim::Value(channels),
+        Dim::Param("h"),
+        Dim::Param("w"),
+    ] {
+        let mut dim = Vec::new();
+        match d {
+            Dim::Value(v) => int(&mut dim, 1, v as u64),
+            Dim::Param(p) => bytes(&mut dim, 2, p.as_bytes()),
+        }
+        bytes(&mut shape, 1, &dim);
+    }
+    let mut tt = Vec::new();
+    int(&mut tt, 1, 1);
+    bytes(&mut tt, 2, &shape);
+    let mut ty = Vec::new();
+    bytes(&mut ty, 1, &tt);
+    let mut vi = Vec::new();
+    bytes(&mut vi, 1, name.as_bytes());
+    bytes(&mut vi, 2, &ty);
+    vi
+}
+
+fn model_proto(graph: &[u8], opset_version: i64) -> Vec<u8> {
+    let mut opset = Vec::new();
+    bytes(&mut opset, 1, b"");
+    int(&mut opset, 2, opset_version as u64);
+    let mut model = Vec::new();
+    int(&mut model, 1, 8);
+    bytes(&mut model, 2, b"evita-testmodel");
+    bytes(&mut model, 7, graph);
+    bytes(&mut model, 8, &opset);
+    model
+}
+
 /// A throwaway model cache in the temp dir with a manifest pinning each model's
 /// SHA-256, so tests go through the same [`ModelStore::load`] verification path
 /// as the app. Removed on drop.

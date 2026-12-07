@@ -1,5 +1,5 @@
-//! ONNX Runtime CPU backend: the reference backend on both machines (ADR-0002).
-//! GPU execution providers (DirectML on Windows) come with the M1 spikes.
+//! ONNX Runtime backends (ADR-0002): the CPU EP is the reference on both machines;
+//! the DirectML EP (Windows only, D3D12) is the Windows GPU path.
 //!
 //! The prebuilt ONNX Runtime library is fetched at build time by `ort-sys`, which
 //! checks it against SHA-256 hashes shipped in the crate (docs/security.md T5).
@@ -15,8 +15,6 @@ use ort::{
 };
 use std::sync::OnceLock;
 
-const NAME: &str = "cpu";
-
 /// One ONNX Runtime environment per process, created on first use.
 fn environment() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
@@ -30,27 +28,69 @@ fn environment() -> Result<&'static Environment, String> {
     .map_err(Clone::clone)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OrtCpu;
+/// Which ONNX Runtime execution provider a session uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrtEp {
+    Cpu,
+    /// Windows only. Registration fails (rather than silently falling back to
+    /// CPU) if no D3D12 GPU is usable.
+    #[cfg(windows)]
+    DirectMl,
+}
 
-impl InferenceBackend for OrtCpu {
+#[derive(Debug, Clone, Copy)]
+pub struct Ort(pub OrtEp);
+
+impl InferenceBackend for Ort {
     fn name(&self) -> &'static str {
-        NAME
+        match self.0 {
+            OrtEp::Cpu => "cpu",
+            #[cfg(windows)]
+            OrtEp::DirectMl => "directml",
+        }
     }
 
     fn load(&self, model: &VerifiedModel) -> Result<Box<dyn Session>, InferError> {
+        let backend = self.name();
         let load_err = |reason: String| InferError::Load {
-            backend: NAME,
+            backend,
             model: model.name().into(),
             reason,
         };
         let env = environment().map_err(load_err)?;
-        let session = OrtSession::builder(env)
-            .and_then(|mut b| b.commit_from_memory(model.bytes()))
+        let builder = OrtSession::builder(env).map_err(|e| load_err(e.to_string()))?;
+        let mut builder = match self.0 {
+            OrtEp::Cpu => builder,
+            #[cfg(windows)]
+            OrtEp::DirectMl => {
+                use ort::ep::{
+                    DirectML,
+                    directml::{DeviceFilter, PerformancePreference},
+                };
+                // DirectML needs memory-pattern optimisation off and sequential
+                // execution (ONNX Runtime DML EP requirements).
+                let ep = DirectML::default()
+                    .with_device_filter(DeviceFilter::Gpu)
+                    .with_performance_preference(PerformancePreference::HighPerformance)
+                    .build()
+                    .error_on_failure();
+                let e = |e: ort::Error<_>| load_err(e.to_string());
+                builder
+                    .with_memory_pattern(false)
+                    .map_err(e)?
+                    .with_parallel_execution(false)
+                    .map_err(e)?
+                    .with_execution_providers([ep])
+                    .map_err(e)?
+            }
+        };
+        let session = builder
+            .commit_from_memory(model.bytes())
             .map_err(|e| load_err(e.to_string()))?;
         let inputs = specs(session.inputs()).map_err(load_err)?;
         let outputs = specs(session.outputs()).map_err(load_err)?;
-        Ok(Box::new(OrtCpuSession {
+        Ok(Box::new(OrtSessionImpl {
+            backend,
             model: model.name().into(),
             session,
             inputs,
@@ -82,16 +122,18 @@ fn specs(outlets: &[Outlet]) -> Result<Vec<TensorSpec>, String> {
         .collect()
 }
 
-struct OrtCpuSession {
+struct OrtSessionImpl {
+    backend: &'static str,
     model: String,
     session: OrtSession,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
 }
 
-impl std::fmt::Debug for OrtCpuSession {
+impl std::fmt::Debug for OrtSessionImpl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OrtCpuSession")
+        f.debug_struct("OrtSession")
+            .field("backend", &self.backend)
             .field("model", &self.model)
             .field("inputs", &self.inputs)
             .field("outputs", &self.outputs)
@@ -99,7 +141,7 @@ impl std::fmt::Debug for OrtCpuSession {
     }
 }
 
-impl Session for OrtCpuSession {
+impl Session for OrtSessionImpl {
     fn model(&self) -> &str {
         &self.model
     }
@@ -113,7 +155,7 @@ impl Session for OrtCpuSession {
     fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>, InferError> {
         check_inputs(&self.model, &self.inputs, inputs)?;
         let run_err = |reason: String| InferError::Run {
-            backend: NAME,
+            backend: self.backend,
             model: self.model.clone(),
             reason,
         };

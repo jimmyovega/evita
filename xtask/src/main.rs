@@ -67,8 +67,15 @@ fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
         let resp = req
             .call()
             .with_context(|| format!("downloading {}", e.name))?;
+        // Stream into `<file>.part`, verify, then rename: a partial or tampered
+        // download never sits at the path the app loads from (issue #36).
         let tmp = dest.with_extension("part");
-        io::copy(&mut resp.into_reader(), &mut fs::File::create(&tmp)?)?;
+        let copied = fs::File::create(&tmp)
+            .and_then(|mut f| io::copy(&mut resp.into_reader(), &mut f).map(drop));
+        if let Err(err) = copied {
+            fs::remove_file(&tmp).ok();
+            return Err(err).with_context(|| format!("downloading {}", e.name));
+        }
         let got = sha256_file(&tmp)?;
         if got != want {
             fs::remove_file(&tmp).ok();

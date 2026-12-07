@@ -1,0 +1,12 @@
+#!/bin/sh
+# Blocks commits that would add the user's private photos (or any photo file) to the repo.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Fixtures are downloaded by `cargo xtask fetch-fixtures`; images are never committed.
+bad=$(git diff --cached --name-only --diff-filter=ACMR | grep -i -E \
+  '^tests/fixtures/private/|\.(jpe?g|png|tiff?|dng|cr2|cr3|nef|arw|raf|orf|rw2|psd|psb|heic|webp|xmp)$')
+if [ -n "$bad" ]; then
+  echo "pre-commit: refusing to commit photo files (private photos never go in the repo):" >&2
+  echo "$bad" | sed 's/^/  /' >&2
+  echo "Unstage them with: git restore --staged <file>" >&2
+  exit 1
+fi

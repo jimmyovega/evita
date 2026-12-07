@@ -19,6 +19,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      # Backstop for .githooks/pre-commit: no photo files (and nothing from the
+      # private fixtures folder) may ever be tracked.
+      - name: No photo files tracked
+        run: |
+          if git ls-files | grep -i -E '^tests/fixtures/private/|\.(jpe?g|png|tiff?|dng|cr2|cr3|nef|arw|raf|orf|rw2|psd|psb|heic|webp|xmp)$'; then
+            echo "::error::photo files are tracked; remove them from history"; exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

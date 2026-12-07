@@ -5,11 +5,14 @@
 //! the manifest, and load from memory, never from a path (docs/security.md T3).
 //!
 //! Selection: `EVITA_BACKEND` = `cpu` (default) | `directml` | `cuda` | `ncnn`.
-//! Only `cpu` (ONNX Runtime) is built so far; the others report a clear
-//! "not built" error until their M1 spikes land, so the same tests can be pointed
-//! at a GPU backend locally once it exists.
+//! Built: `cpu` everywhere (ONNX Runtime), `directml` on Windows. The others
+//! report a clear "not built" error, so the same tests run against any backend
+//! that exists on the machine.
 
-use crate::store::VerifiedModel;
+use crate::{
+    ort_backend::{Ort, OrtEp},
+    store::VerifiedModel,
+};
 use std::fmt;
 use thiserror::Error;
 
@@ -93,7 +96,9 @@ impl BackendKind {
     /// Construct the backend, or explain why it isn't available.
     pub fn create(self) -> Result<Box<dyn InferenceBackend>, InferError> {
         match self {
-            Self::Cpu => Ok(Box::new(crate::ort_backend::OrtCpu)),
+            Self::Cpu => Ok(Box::new(Ort(OrtEp::Cpu))),
+            #[cfg(windows)]
+            Self::DirectMl => Ok(Box::new(Ort(OrtEp::DirectMl))),
             other => Err(InferError::Unsupported(other.name())),
         }
     }

@@ -14,5 +14,9 @@ sha2.workspace = true
 thiserror.workspace = true
 ort.workspace = true
 
+# DirectML EP (Windows GPU path). The Windows ort-sys download already contains it.
+[target.'cfg(windows)'.dependencies]
+ort = { workspace = true, features = ["directml"] }
+
 [lints]
 workspace = true

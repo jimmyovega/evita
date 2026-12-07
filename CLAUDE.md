@@ -26,6 +26,7 @@ Rules:
 
 ## Ground rules
 - **Clean-room.** Nothing from Evoto's binaries, models, shaders, configs, or assets goes into this repo. Only its public feature set informs design (see `docs/research/evoto-feature-taxonomy.md`). Never decrypt `resources/pixcook` or `effect.json` files.
+- **Private photos never leave the machine.** The user's own photos live in `tests/fixtures/private/` (git-ignored) on each machine. Never commit, push, upload, attach, or send them (or crops, thumbnails, contact sheets or models trained on them) to GitHub, Releases, CI, Notion, artifacts or cloud sessions. Use them only in local runs, and report only aggregate numbers. No photo file of any kind is committed: the `.githooks/pre-commit` hook and CI both reject them.
 - **Models are not committed.** Add them to `models/manifest.toml` (license recorded), publish as Release assets (tag `models-v1`), pin `sha256`, fetch with `cargo xtask fetch-models`.
 - **Memory budgets.** Windows: 4 GB VRAM. Linux iGPU: VRAM is carved out of system RAM, so plan for about 1.5 GB of GPU memory. Load models one at a time, use fp16 where safe (Vega supports packed fp16), and tile large images.
 - **Architecture principle:** run AI analysis once per photo, cache it; every slider is a cheap GPU pass over cached masks/landmarks.
@@ -40,6 +41,7 @@ Rules:
 - Windows: build from **PowerShell**, not Git Bash (Git Bash's `/usr/bin/link` shadows MSVC `link.exe`).
 - `cargo fmt --all` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`
 - `cargo run -p evita-cli -- info` · `cargo xtask fetch-models`
+- Once per clone: `git config core.hooksPath .githooks` (blocks committing photo files)
 
 ## Process
 - Milestones M0–M9 are GitHub Milestones; each feature is an issue with acceptance criteria.

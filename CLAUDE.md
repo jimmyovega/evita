@@ -35,7 +35,7 @@ Rules:
 - `crates/evita-core` image buffers, color, edit graph/undo, project file
 - `crates/evita-gpu` wgpu + WGSL kernels · `evita-ml` inference + manifest · `evita-vision` scene analysis
 - `crates/evita-effects` effects · `evita-io` decode/encode · `evita-app` egui UI · `evita-cli` (`evita` binary)
-- `xtask/` repo automation · `docs/adr/` decisions · `docs/test-plan.md` · `docs/explore/` exploratory charters
+- `xtask/` repo automation · `docs/adr/` decisions · `docs/test-plan.md` · `docs/security.md` threat model · `docs/explore/` exploratory charters
 
 ## Commands
 - Windows: build from **PowerShell**, not Git Bash (Git Bash's `/usr/bin/link` shadows MSVC `link.exe`).

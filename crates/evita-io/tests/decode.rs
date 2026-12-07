@@ -311,3 +311,43 @@ fn garbage_profile_is_ignored_not_fatal() {
     );
     assert!(close(d.image.get(0, 0)[2], srgb_to_linear(30.0 / 255.0)));
 }
+
+#[test]
+fn truncated_files_are_errors_not_grey_images() {
+    // #57: a half-downloaded file must fail, in every container we decode.
+    let (w, h) = (48u32, 32u32);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut tiff = Cursor::new(Vec::new());
+    TiffEncoder::new(&mut tiff)
+        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+        .unwrap();
+    let tiff = tiff.into_inner();
+    for (name, full) in [("jpeg", &jpeg), ("png", &png), ("tiff", &tiff)] {
+        assert!(
+            decode_bytes(full, &DecodeLimits::default()).is_ok(),
+            "{name}"
+        );
+        for frac in [0.3, 0.5, 0.8, 0.95] {
+            let cut = (full.len() as f64 * frac) as usize;
+            assert!(
+                decode_bytes(&full[..cut], &DecodeLimits::default()).is_err(),
+                "{name} cut at {frac}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_file_says_so() {
+    let e = decode_bytes(&[], &DecodeLimits::default()).unwrap_err();
+    assert!(matches!(e, DecodeError::EmptyFile));
+    assert!(e.to_string().contains("empty"));
+}

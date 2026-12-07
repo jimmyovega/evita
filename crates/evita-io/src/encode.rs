@@ -1,6 +1,10 @@
-//! Export: linear-light RGBA f32 → sRGB-encoded JPEG / PNG / TIFF, with an
-//! embedded sRGB ICC profile in JPEG and PNG (TIFF is untagged sRGB for now). Files are written to `<name>.part` and renamed, so a crash
-//! never leaves a half-written image at the destination.
+//! Export: linear-light RGBA f32 â†’ sRGB-encoded JPEG / PNG / TIFF, with an
+//! embedded sRGB ICC profile in JPEG and PNG (TIFF is untagged sRGB for now).
+//!
+//! Files are written to a temporary `<name>.<pid>-<n>.part` beside the target and
+//! then moved into place, so a crash never leaves a half-written image at the
+//! destination. Without `overwrite` the move refuses to replace a file that
+//! appeared in the meantime, e.g. from another Evita process (#58).
 
 use crate::exif::{self, GpsStrip};
 use evita_core::{ImageF32, color::linear_to_srgb};
@@ -12,12 +16,13 @@ use std::{
     fs,
     io::{self, Cursor},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutFormat {
-    /// 8-bit, quality 1–100. No alpha.
+    /// 8-bit, quality 1â€“100. No alpha.
     Jpeg { quality: u8 },
     /// 8-bit PNG.
     Png8,
@@ -71,11 +76,11 @@ pub struct EncodeOptions {
 pub enum EncodeError {
     #[error("encoding {format:?}: {reason}")]
     Encode { format: OutFormat, reason: String },
-    #[error("JPEG quality must be 1–100, got {0}")]
+    #[error("JPEG quality must be 1â€“100, got {0}")]
     Quality(u8),
     #[error("writing {path}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("{0} already exists (pass overwrite to replace it)")]
+    #[error("{0} already exists; pass --overwrite to replace it")]
     Exists(PathBuf),
 }
 
@@ -178,18 +183,58 @@ pub fn encode_file(
         path: path.to_owned(),
         source,
     };
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
+    let tmp = temp_path(path);
     fs::write(&tmp, &bytes).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         io_err(e)
     })?;
-    fs::rename(&tmp, path).map_err(|e| {
+    let committed = if overwrite {
+        fs::rename(&tmp, path)
+    } else {
+        commit_new(&tmp, path)
+    };
+    committed.map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        io_err(e)
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            EncodeError::Exists(path.to_owned())
+        } else {
+            io_err(e)
+        }
     })?;
     Ok(report)
+}
+
+/// A temporary name beside `path`, unique per process and per call, so two
+/// writers never share one.
+fn temp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.part", std::process::id()));
+    PathBuf::from(tmp)
+}
+
+/// Move `tmp` to `path` only if `path` doesn't exist yet, atomically.
+///
+/// A hard link fails with `AlreadyExists` if the target exists, with no window
+/// between the check and the write. File systems without hard links (FAT, exFAT,
+/// some network shares) fall back to reserving the name with `create_new` and
+/// renaming over that reservation.
+pub(crate) fn commit_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    match fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            fs::rename(tmp, path)
+        }
+    }
 }
 
 fn attach(enc: &mut impl ImageEncoder, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>) {
@@ -246,7 +291,7 @@ fn prepare_exif(opts: &EncodeOptions) -> (Option<Vec<u8>>, EncodeReport) {
     }
 }
 
-/// Linear RGBA f32 → interleaved samples scaled to `0..=max`: RGB through the
+/// Linear RGBA f32 â†’ interleaved samples scaled to `0..=max`: RGB through the
 /// sRGB curve, alpha stored as-is (it's coverage, not colour). Clamped to [0, 1].
 fn quantize(img: &ImageF32, ch: usize, max: f32) -> impl Iterator<Item = f32> + '_ {
     img.pixels().as_chunks::<4>().0.iter().flat_map(move |p| {

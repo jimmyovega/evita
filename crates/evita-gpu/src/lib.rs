@@ -53,7 +53,7 @@ impl GpuContext {
             desc.backends = default_backends();
         }
         let instance = wgpu::Instance::new(desc);
-        let software = std::env::var("EVITA_GPU_SOFTWARE").is_ok_and(|v| v == "1");
+        let software = software_forced();
         let mut opts = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: software,
@@ -108,6 +108,13 @@ impl GpuContext {
     }
 }
 
+/// True when `EVITA_GPU_SOFTWARE=1` asks for the software adapter (CI, tests).
+/// Otherwise callers should render on the CPU rather than on a software adapter,
+/// which is much slower than the CPU kernels.
+pub fn software_forced() -> bool {
+    std::env::var("EVITA_GPU_SOFTWARE").is_ok_and(|v| v == "1")
+}
+
 /// D3D12 on Windows (the native API; also what DirectML uses), Vulkan elsewhere.
 fn default_backends() -> wgpu::Backends {
     if cfg!(windows) {
@@ -121,7 +128,8 @@ fn default_backends() -> wgpu::Backends {
 #[derive(Debug)]
 pub struct Kernels {
     exposure: wgpu::ComputePipeline,
-    box_blur: wgpu::ComputePipeline,
+    box_blur_h: wgpu::ComputePipeline,
+    box_blur_v: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -142,7 +150,8 @@ impl Kernels {
         };
         Self {
             exposure: pipeline("exposure"),
-            box_blur: pipeline("box_blur"),
+            box_blur_h: pipeline("box_blur_h"),
+            box_blur_v: pipeline("box_blur_v"),
         }
     }
 
@@ -153,7 +162,13 @@ impl Kernels {
         img: &ImageF32,
         ev: f32,
     ) -> Result<ImageF32, GpuError> {
-        run_tiled(ctx, &self.exposure, img, 0, 0, ev.exp2(), ctx.max_tile(0))
+        let k = ev.exp2();
+        run_tiled(ctx, img, 0, ctx.max_tile(0), |t| {
+            vec![Pass {
+                pipeline: &self.exposure,
+                params: Params::core(t, 0, k),
+            }]
+        })
     }
 
     /// Box blur, clamp-to-edge. Matches [`cpu::box_blur`].
@@ -174,24 +189,109 @@ impl Kernels {
         radius: u32,
         tile: u32,
     ) -> Result<ImageF32, GpuError> {
-        run_tiled(ctx, &self.box_blur, img, radius, radius, 0.0, tile)
+        if radius == 0 {
+            return Ok(img.clone());
+        }
+        run_tiled(ctx, img, radius, tile, |t| {
+            let (in_w, in_h) = (t.input.w, t.input.h);
+            let (core_x, core_y) = (t.core.x - t.input.x, t.core.y - t.input.y);
+            vec![
+                // Along x, for every input row but only the core's columns.
+                Pass {
+                    pipeline: &self.box_blur_h,
+                    params: Params {
+                        in_w,
+                        in_h,
+                        core_x,
+                        core_y: 0,
+                        core_w: t.core.w,
+                        core_h: in_h,
+                        radius,
+                        value: 0.0,
+                    },
+                },
+                // Along y over that (core_w × in_h) result, keeping the core rows.
+                Pass {
+                    pipeline: &self.box_blur_v,
+                    params: Params {
+                        in_w: t.core.w,
+                        in_h,
+                        core_x: 0,
+                        core_y,
+                        core_w: t.core.w,
+                        core_h: t.core.h,
+                        radius,
+                        value: 0.0,
+                    },
+                },
+            ]
+        })
     }
 }
 
-/// Run `pipeline` over `img` tile by tile and stitch the cores together.
-fn run_tiled(
-    ctx: &GpuContext,
-    pipeline: &wgpu::ComputePipeline,
-    img: &ImageF32,
-    halo: u32,
+/// Mirrors `Params` in kernels.wgsl. Each pass reads an `in_w × in_h` buffer and
+/// writes a `core_w × core_h` one starting at (`core_x`, `core_y`) of its input.
+#[derive(Debug, Clone, Copy)]
+struct Params {
+    in_w: u32,
+    in_h: u32,
+    core_x: u32,
+    core_y: u32,
+    core_w: u32,
+    core_h: u32,
     radius: u32,
     value: f32,
+}
+
+impl Params {
+    /// A single pass from the tile's input region to its core.
+    fn core(t: &Tile, radius: u32, value: f32) -> Self {
+        Self {
+            in_w: t.input.w,
+            in_h: t.input.h,
+            core_x: t.core.x - t.input.x,
+            core_y: t.core.y - t.input.y,
+            core_w: t.core.w,
+            core_h: t.core.h,
+            radius,
+            value,
+        }
+    }
+
+    fn words(&self) -> [u32; 8] {
+        [
+            self.in_w,
+            self.in_h,
+            self.core_x,
+            self.core_y,
+            self.core_w,
+            self.core_h,
+            self.radius,
+            self.value.to_bits(),
+        ]
+    }
+}
+
+/// One dispatch. A tile runs its passes in order, each reading the previous
+/// pass's output (the first reads the tile's input region).
+struct Pass<'a> {
+    pipeline: &'a wgpu::ComputePipeline,
+    params: Params,
+}
+
+/// Run the passes from `passes` over `img` tile by tile and stitch the cores
+/// together. The last pass must output exactly the tile's core.
+fn run_tiled<'a>(
+    ctx: &GpuContext,
+    img: &ImageF32,
+    halo: u32,
     tile: u32,
+    passes: impl Fn(&Tile) -> Vec<Pass<'a>>,
 ) -> Result<ImageF32, GpuError> {
     let (w, h) = (img.width(), img.height());
     let mut out = ImageF32::new(w, h).expect("non-zero size: same as input");
     for t in tiles(w, h, tile, halo) {
-        let core = run_tile(ctx, pipeline, img, &t, radius, value)?;
+        let core = run_tile(ctx, img, &t, &passes(&t))?;
         let dst = out.pixels_mut();
         for row in 0..t.core.h {
             let d = (((t.core.y + row) * w + t.core.x) * 4) as usize;
@@ -205,11 +305,9 @@ fn run_tiled(
 
 fn run_tile(
     ctx: &GpuContext,
-    pipeline: &wgpu::ComputePipeline,
     img: &ImageF32,
     t: &Tile,
-    radius: u32,
-    value: f32,
+    passes: &[Pass<'_>],
 ) -> Result<Vec<f32>, GpuError> {
     let dev = &ctx.device;
     let (iw, src) = (img.width(), img.pixels());
@@ -219,67 +317,62 @@ fn run_tile(
         let s = (((t.input.y + row) * iw + t.input.x) * 4) as usize;
         input.extend_from_slice(&src[s..s + (t.input.w * 4) as usize]);
     }
-    let params: [u32; 8] = [
-        t.input.w,
-        t.input.h,
-        t.core.x - t.input.x,
-        t.core.y - t.input.y,
-        t.core.w,
-        t.core.h,
-        radius,
-        value.to_bits(),
-    ];
+    let last = passes.last().expect("at least one pass").params;
+    debug_assert_eq!((last.core_w, last.core_h), (t.core.w, t.core.h));
     let out_bytes = t.core.area() * 16;
 
-    let src_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let mut src_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("tile-in"),
         contents: bytemuck::cast_slice(&input),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let dst_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("tile-out"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let param_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("tile-params"),
-        contents: bytemuck::cast_slice(&params),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    let mut enc = dev.create_command_encoder(&Default::default());
+    for p in passes {
+        let dst_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile-out"),
+            size: u64::from(p.params.core_w) * u64::from(p.params.core_h) * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let param_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile-params"),
+            contents: bytemuck::cast_slice(&p.params.words()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile"),
+            layout: &p.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(p.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(p.params.core_w.div_ceil(8), p.params.core_h.div_ceil(8), 1);
+        }
+        // The next pass reads this one's output.
+        src_buf = dst_buf;
+    }
     let read_buf = dev.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tile-readback"),
         size: out_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("tile"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: src_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: dst_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: param_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    let mut enc = dev.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(t.core.w.div_ceil(8), t.core.h.div_ceil(8), 1);
-    }
-    enc.copy_buffer_to_buffer(&dst_buf, 0, &read_buf, 0, out_bytes);
+    enc.copy_buffer_to_buffer(&src_buf, 0, &read_buf, 0, out_bytes);
     ctx.queue.submit([enc.finish()]);
 
     let slice = read_buf.slice(..);

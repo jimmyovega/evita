@@ -27,27 +27,43 @@ fn exposure(@builtin(global_invocation_id) id: vec3<u32>) {
     dst[id.y * p.core_w + id.x] = vec4<f32>(s.rgb * p.value, s.a);
 }
 
-// Box blur of `radius`, all four channels, clamp-to-edge. The halo equals the
-// radius except at image borders, where the input region is clamped, so clamping
-// to the region here is the same as clamping to the image.
+// Box blur of `radius`, all four channels, clamp-to-edge, as two 1D passes, so
+// each pixel reads 2(2r+1) values instead of (2r+1)². The halo equals the radius
+// except at image borders, where the input region is clamped, so clamping to the
+// region here is the same as clamping to the image.
+//
+// Horizontal pass: blurs along x for every row of the input region, but only for
+// the core's columns. Output is core_w × core_h (the host sets core_y = 0 and
+// core_h = in_h).
 @compute @workgroup_size(8, 8)
-fn box_blur(@builtin(global_invocation_id) id: vec3<u32>) {
+fn box_blur_h(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.core_w || id.y >= p.core_h) {
         return;
     }
     let r = i32(p.radius);
     let cx = i32(id.x + p.core_x);
-    let cy = i32(id.y + p.core_y);
     let max_x = i32(p.in_w) - 1;
+    let row = (id.y + p.core_y) * p.in_w;
+    var acc = vec4<f32>(0.0);
+    for (var dx = -r; dx <= r; dx++) {
+        acc += src[row + u32(clamp(cx + dx, 0, max_x))];
+    }
+    dst[id.y * p.core_w + id.x] = acc / f32(2 * r + 1);
+}
+
+// Vertical pass over the horizontal pass's output (in_w = core_w, so core_x = 0).
+@compute @workgroup_size(8, 8)
+fn box_blur_v(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let r = i32(p.radius);
+    let cy = i32(id.y + p.core_y);
     let max_y = i32(p.in_h) - 1;
+    let col = id.x + p.core_x;
     var acc = vec4<f32>(0.0);
     for (var dy = -r; dy <= r; dy++) {
-        let y = clamp(cy + dy, 0, max_y);
-        for (var dx = -r; dx <= r; dx++) {
-            let x = clamp(cx + dx, 0, max_x);
-            acc += src[u32(y) * p.in_w + u32(x)];
-        }
+        acc += src[u32(clamp(cy + dy, 0, max_y)) * p.in_w + col];
     }
-    let n = f32((2 * r + 1) * (2 * r + 1));
-    dst[id.y * p.core_w + id.x] = acc / n;
+    dst[id.y * p.core_w + id.x] = acc / f32(2 * r + 1);
 }

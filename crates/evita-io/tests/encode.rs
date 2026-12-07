@@ -212,7 +212,14 @@ fn encode_file_is_atomic_and_refuses_to_overwrite() {
         false,
     )
     .unwrap();
-    assert!(!dir.join("out.png.part").exists());
+    let leftovers = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .count()
+    };
+    assert_eq!(leftovers(&dir), 0);
     let d = evita_io::decode_file(&path, &DecodeLimits::default()).unwrap();
     assert_eq!(d.format, Format::Png);
     assert!(matches!(
@@ -233,5 +240,52 @@ fn encode_file_is_atomic_and_refuses_to_overwrite() {
         true,
     )
     .unwrap();
+    assert_eq!(leftovers(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn concurrent_writers_never_replace_each_other() {
+    // #58: two `evita apply` runs into one folder both passed the "exists" check
+    // and the second rename silently replaced the first file. Without
+    // `overwrite`, exactly one writer may win; the rest get `Exists`.
+    let dir = std::env::temp_dir().join(format!("evita-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for round in 0..20 {
+        let path = dir.join(format!("out{round}.png"));
+        let start = std::sync::Barrier::new(8);
+        let wins: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let (path, start) = (&path, &start);
+                    s.spawn(move || {
+                        // Different content per writer, to tell them apart.
+                        let img = gradient(8 + i, 8, false);
+                        start.wait();
+                        match encode_file(
+                            &img,
+                            path,
+                            OutFormat::Png8,
+                            &EncodeOptions::default(),
+                            false,
+                        ) {
+                            Ok(_) => 1,
+                            Err(EncodeError::Exists(_)) => 0,
+                            Err(e) => panic!("{e}"),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(wins, 1, "round {round}");
+    }
+    let parts = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .count();
+    assert_eq!(parts, 0);
     std::fs::remove_dir_all(&dir).ok();
 }

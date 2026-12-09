@@ -12,12 +12,21 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # No debug info in CI builds: the egui/wgpu test binaries otherwise fill the
+  # runner's disk (M2, #80). Backtraces still show function names.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # The runner image ships ~25 GB of SDKs we never use; the GUI build needs the room.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@v5
       # Backstop for .githooks/pre-commit: no photo files (and nothing from the
       # private fixtures folder) may ever be tracked.
@@ -61,6 +70,8 @@ jobs:
       # Unsafe-code policy (docs/security.md T4, #35): forbid outside FFI crates,
       # then Miri on any crate that actually contains unsafe code.
       - run: cargo xtask check-unsafe
+      # No network stack in the shipped binaries (#41, docs/security.md T7).
+      - run: cargo xtask check-offline
       # Fuzz targets live outside the workspace (nightly to run); make sure they still build.
       - run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Miri on crates with unsafe code

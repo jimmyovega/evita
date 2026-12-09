@@ -22,6 +22,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",         # Boost; permissive (clipboard-win, error-code via egui's clipboard)
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
@@ -40,6 +41,12 @@ unused-allowed-license = "allow"
 [[licenses.exceptions]]
 crate = "rawler"
 allow = ["LGPL-2.1"]
+
+# egui's bundled UI fonts. Font licences apply to the font files only, not to
+# our code; OFL-1.1 and the Ubuntu Font Licence both allow embedding.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
 [licenses.private]
 # Our own workspace crates are publish = false and personal-use; skip them.

@@ -13,6 +13,12 @@ evita-gpu.workspace = true
 evita-io.workspace = true
 evita-vision.workspace = true
 evita-effects.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+rfd.workspace = true
+winit.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

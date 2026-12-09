@@ -9,6 +9,7 @@ Build: `v0.<n>.0-explore` · Machines: Windows laptop (RTX 3050 Ti) / Omarchy (A
 - …
 
 ## Missions
+0. **Smoke run (both machines, ~5 min):** `git pull`, then `cargo xtask gate-smoke`. Paste the table into Session notes, and file any failure or bad output. Never paste the "local only" list of file names. The checks it automates (colour handling, export headers, GPU vs CPU) don't need repeating by hand; spend the session on what only eyes can judge.
 1. Explore <feature> with <resources> to discover <risk>.
 2. …
 

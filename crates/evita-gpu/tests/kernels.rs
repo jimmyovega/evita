@@ -129,3 +129,149 @@ fn max_tile_is_sane() {
         assert!((64..=2048).contains(&t), "{t}");
     }
 }
+
+// ---- resident API (M2) -----------------------------------------------------
+
+#[test]
+fn resident_chain_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let img = pattern(53, 41);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    let src = k.upload(ctx, &img);
+    let a = k.exposure_into(ctx, &mut enc, &src, 0.75);
+    let b = k.box_blur_into(ctx, &mut enc, &a, 3);
+    let c = k.gaussian_into(ctx, &mut enc, &b, 2.0);
+    let got = k.download(ctx, enc, &c).unwrap();
+    let want = cpu::gaussian(&cpu::box_blur(&cpu::exposure(&img, 0.75), 3), 2.0);
+    let d = max_diff(&got, &want);
+    assert!(d <= 1e-4, "{d}");
+}
+
+#[test]
+fn resident_skin_smooth_matches_cpu_with_and_without_mask() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (w, h) = (70u32, 48u32);
+    let img = pattern(w, h);
+    let mask: Vec<f32> = (0..w * h)
+        .map(|i| ((i % w) as f32 / w as f32 * 1.4 - 0.2).clamp(0.0, 1.0))
+        .collect();
+    let sp = evita_gpu::SkinParams {
+        amount: 0.8,
+        texture: 0.6,
+        sigma_fine: 1.5,
+        sigma_coarse: 7.0,
+    };
+    for m in [None, Some(&mask[..])] {
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        let src = k.upload(ctx, &img);
+        let gm = m.map(|m| k.upload_mask(ctx, w, h, m));
+        let out = k.skin_smooth_into(ctx, &mut enc, &src, gm.as_ref(), sp);
+        let got = k.download(ctx, enc, &out).unwrap();
+        let d = max_diff(&got, &cpu::skin_smooth(&img, m, sp));
+        assert!(d <= 2e-4, "mask {}: {d}", m.is_some());
+    }
+}
+
+#[test]
+fn read_back_returns_the_requested_rectangle() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let img = pattern(20, 10);
+    let src = k.upload(ctx, &img);
+    let enc = ctx.device.create_command_encoder(&Default::default());
+    let r = evita_gpu::tile::Rect {
+        x: 3,
+        y: 2,
+        w: 5,
+        h: 4,
+    };
+    let got = k.read_back(ctx, enc, &src, r).unwrap();
+    for y in 0..4 {
+        for x in 0..5 {
+            let want = img.get(3 + x, 2 + y);
+            let i = ((y * 5 + x) * 4) as usize;
+            assert_eq!(&got[i..i + 4], &want, "({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn display_pass_writes_srgb_bytes() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (w, h) = (4u32, 2u32);
+    let vals = [0.0f32, 0.0031308, 0.214, 0.5, 1.0, 2.0, 0.05, 0.9];
+    let data: Vec<f32> = vals.iter().flat_map(|&v| [v, v, v, 0.3]).collect();
+    let src = k.upload_raw(ctx, w, h, &data);
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    k.display_into(ctx, &mut enc, &src, &view);
+    let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * u64::from(h),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    ctx.queue.submit([enc.finish()]);
+    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let bytes = read.slice(..).get_mapped_range().unwrap().to_vec();
+    for (i, &v) in vals.iter().enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let px = &bytes[(y * 256 + x * 4) as usize..][..4];
+        let want = (evita_core::color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        assert!(px[0].abs_diff(want) <= 1, "{v}: {} vs {want}", px[0]);
+        assert_eq!(px[3], 255, "opaque");
+    }
+}
+
+#[test]
+fn mask_blend_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (a, b) = (pattern(31, 17), cpu::exposure(&pattern(31, 17), 1.3));
+    let mask: Vec<f32> = (0..31 * 17).map(|i| (i % 5) as f32 / 4.0).collect();
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    let (ga, gb) = (k.upload(ctx, &a), k.upload(ctx, &b));
+    let gm = k.upload_mask(ctx, 31, 17, &mask);
+    let out = k.blend_into(ctx, &mut enc, &ga, &gb, &gm);
+    let d = max_diff(
+        &k.download(ctx, enc, &out).unwrap(),
+        &cpu::mask_blend(&a, &b, &mask),
+    );
+    assert!(d <= 1e-6, "{d}");
+}

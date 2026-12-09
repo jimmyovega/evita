@@ -1,8 +1,8 @@
 //! Image decoding into Evita's linear-light buffers, and export back to sRGB files
 //! (`encode`).
 //!
-//! Supported now: JPEG, PNG and TIFF, via pure-Rust decoders (`image` with zune-jpeg,
-//! png and tiff). Embedded ICC profiles are applied with the pure-Rust `moxcms`
+//! Supported now: JPEG, PNG, TIFF and WebP, via pure-Rust decoders (`image` with
+//! zune-jpeg, png, tiff and image-webp; animated WebP gives its first frame). Embedded ICC profiles are applied with the pure-Rust `moxcms`
 //! colour engine. Camera RAW (incl. DNG) is developed by `rawler` (see `raw`).
 //!
 //! Working space: linear light with sRGB (Rec. 709) primaries. Colours from wider
@@ -66,6 +66,7 @@ pub enum Format {
     Jpeg,
     Png,
     Tiff,
+    WebP,
     /// Camera RAW or DNG, developed by rawler.
     Raw,
 }
@@ -76,6 +77,7 @@ impl fmt::Display for Format {
             Format::Jpeg => "JPEG",
             Format::Png => "PNG",
             Format::Tiff => "TIFF",
+            Format::WebP => "WebP",
             Format::Raw => "camera RAW",
         })
     }
@@ -83,7 +85,9 @@ impl fmt::Display for Format {
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
-    #[error("not a supported image format (JPEG, PNG, TIFF or camera RAW)")]
+    #[error(
+        "not a supported image format (JPEG, PNG, TIFF, WebP or camera RAW; HEIC isn't supported yet)"
+    )]
     Unsupported,
     #[error(
         "image is too large: {width}x{height} ({pixels} px); the limit is \
@@ -139,6 +143,7 @@ fn format_of(bytes: &[u8]) -> Result<Format, DecodeError> {
     match image::guess_format(bytes) {
         Ok(ImageFormat::Jpeg) => Ok(Format::Jpeg),
         Ok(ImageFormat::Png) => Ok(Format::Png),
+        Ok(ImageFormat::WebP) => Ok(Format::WebP),
         // Most RAW formats (NEF, CR2, ARW, DNG, PEF) are TIFF containers.
         Ok(ImageFormat::Tiff) if raw::is_raw(bytes) => Ok(Format::Raw),
         Ok(ImageFormat::Tiff) => Ok(Format::Tiff),
@@ -152,6 +157,7 @@ fn image_format(f: Format) -> ImageFormat {
     match f {
         Format::Jpeg => ImageFormat::Jpeg,
         Format::Png => ImageFormat::Png,
+        Format::WebP => ImageFormat::WebP,
         // RAW never reaches the `image` decoders; TIFF is the closest container.
         Format::Tiff | Format::Raw => ImageFormat::Tiff,
     }
@@ -582,6 +588,48 @@ mod tests {
             decode_bytes(&[], &DecodeLimits::default()),
             Err(DecodeError::EmptyFile)
         ));
+    }
+
+    #[test]
+    fn lossless_webp_round_trips_exactly() {
+        // #62: WebP input. 8-bit sRGB in, so decode must give back the same codes.
+        let (w, h) = (13u32, 7u32);
+        let rgba: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * 37 % 251) as u8
+                }
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(probe(&bytes).unwrap().format, Format::WebP);
+        let d = decode_bytes(&bytes, &DecodeLimits::default()).unwrap();
+        assert_eq!((d.image.width(), d.image.height()), (w, h));
+        for (i, px) in d.image.pixels().as_chunks::<4>().0.iter().enumerate() {
+            for c in 0..3 {
+                let back = (evita_core::color::linear_to_srgb(px[c]) * 255.0).round() as u8;
+                assert_eq!(back, rgba[i * 4 + c], "pixel {i} channel {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_webp_is_an_error_not_a_panic() {
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&[9u8; 64 * 64 * 3], 64, 64, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        for cut in [12, 20, 30, bytes.len() / 2, bytes.len() - 1] {
+            assert!(
+                decode_bytes(&bytes[..cut], &DecodeLimits::default()).is_err(),
+                "cut {cut}"
+            );
+        }
     }
 
     /// Minimal JPEG marker skeleton: SOI, SOFn with `comps` components, SOS,

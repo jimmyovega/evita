@@ -85,7 +85,9 @@ impl fmt::Display for Format {
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
-    #[error("not a supported image format (JPEG, PNG, TIFF, WebP or camera RAW; HEIC isn't supported yet)")]
+    #[error(
+        "not a supported image format (JPEG, PNG, TIFF, WebP or camera RAW; HEIC isn't supported yet)"
+    )]
     Unsupported,
     #[error(
         "image is too large: {width}x{height} ({pixels} px); the limit is \
@@ -593,7 +595,13 @@ mod tests {
         // #62: WebP input. 8-bit sRGB in, so decode must give back the same codes.
         let (w, h) = (13u32, 7u32);
         let rgba: Vec<u8> = (0..w * h * 4)
-            .map(|i| if i % 4 == 3 { 255 } else { (i * 37 % 251) as u8 })
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * 37 % 251) as u8
+                }
+            })
             .collect();
         let mut bytes = Vec::new();
         image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
@@ -617,7 +625,10 @@ mod tests {
             .encode(&[9u8; 64 * 64 * 3], 64, 64, image::ExtendedColorType::Rgb8)
             .unwrap();
         for cut in [12, 20, 30, bytes.len() / 2, bytes.len() - 1] {
-            assert!(decode_bytes(&bytes[..cut], &DecodeLimits::default()).is_err(), "cut {cut}");
+            assert!(
+                decode_bytes(&bytes[..cut], &DecodeLimits::default()).is_err(),
+                "cut {cut}"
+            );
         }
     }
 

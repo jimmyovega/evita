@@ -32,7 +32,7 @@ pub fn suggested_name(source: &Path) -> String {
     format!("{stem}-edit.jpg")
 }
 
-/// GPS is removed unless the user ticks "Keep location" (#41).
+/// GPS is removed unless the user ticks "Keep GPS location in exports" (#41).
 pub fn exif_policy(keep_gps: bool) -> ExifPolicy {
     if keep_gps {
         ExifPolicy::KeepAll

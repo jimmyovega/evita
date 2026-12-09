@@ -123,6 +123,7 @@ fn skin_combine(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // ---- display -------------------------------------------------------------
 // Linear light -> sRGB-encoded rgba8 texture for the canvas. Alpha forced to 1.
+// With an overlay mask bound (flags bit 1), the mask is tinted red on top.
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -136,8 +137,14 @@ fn to_display(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.core_w || id.y >= p.core_h) {
         return;
     }
-    let s = src[id.y * p.in_w + id.x];
-    textureStore(display, vec2<i32>(id.xy), vec4<f32>(srgb_encode(s.rgb), 1.0));
+    let i = id.y * p.in_w + id.x;
+    var c = srgb_encode(src[i].rgb);
+    // Bit 1: tint the brush mask red (value = overlay strength).
+    if ((p.flags & 2u) != 0u) {
+        let m = clamp(mask[i], 0.0, 1.0) * p.value;
+        c = mix(c, vec3<f32>(1.0, 0.1, 0.1), m);
+    }
+    textureStore(display, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
 }
 
 // ---- masked blend --------------------------------------------------------

@@ -6,7 +6,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "LicenseRef-Personal-Use"
 publish = false
 
@@ -44,6 +44,17 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # app can share one device. D3D12 on Windows, Vulkan (RADV) on Linux; no GL/Metal/web.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
 pollster = "1"
+# Editor UI (ADR-0001): eframe on wgpu only (no glow), sharing its wgpu device
+# with the image pipeline. Wayland + X11 on Linux. No accesskit/persistence yet.
+# `wgpu_no_default_features` so wgpu keeps only the backends chosen above.
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features", "default_fonts", "clipboard", "wayland", "x11"] }
+egui = "0.38"
+egui-wgpu = { version = "0.38", default-features = false }
+# Only to pick winit's features (eframe's default would add CSD and more):
+# dlopen libwayland at run time, so building needs no Wayland dev packages.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+# Native open/save dialogs (Win32 / xdg-desktop-portal). No network.
+rfd = "0.18"
 bytemuck = "1"
 
 [workspace.lints.rust]

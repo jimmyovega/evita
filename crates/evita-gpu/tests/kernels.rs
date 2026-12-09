@@ -221,7 +221,7 @@ fn display_pass_writes_srgb_bytes() {
     });
     let view = tex.create_view(&Default::default());
     let mut enc = ctx.device.create_command_encoder(&Default::default());
-    k.display_into(ctx, &mut enc, &src, &view);
+    k.display_into(ctx, &mut enc, &src, &view, None);
     let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 256 * u64::from(h),

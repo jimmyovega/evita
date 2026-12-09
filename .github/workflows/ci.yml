@@ -61,6 +61,8 @@ jobs:
       # Unsafe-code policy (docs/security.md T4, #35): forbid outside FFI crates,
       # then Miri on any crate that actually contains unsafe code.
       - run: cargo xtask check-unsafe
+      # No network stack in the shipped binaries (#41, docs/security.md T7).
+      - run: cargo xtask check-offline
       # Fuzz targets live outside the workspace (nightly to run); make sure they still build.
       - run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Miri on crates with unsafe code

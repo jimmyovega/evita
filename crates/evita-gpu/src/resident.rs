@@ -233,6 +233,54 @@ impl Kernels {
         self.simple(ctx, enc, &self.exposure, src, p)
     }
 
+    /// One dispatch from `src` into an existing `dst` of the same size.
+    fn pass(
+        &self,
+        ctx: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        src: &GpuImage,
+        dst: &GpuImage,
+        params: Params,
+    ) {
+        self.dispatch(
+            ctx,
+            enc,
+            pipeline,
+            params,
+            &[(0, Res::Buf(&src.buf)), (1, Res::Buf(&dst.buf))],
+        );
+    }
+
+    /// `passes` box blurs of `radius` from `src` into `out`, ping-ponging
+    /// through `tmp`, so a Gaussian needs two buffers instead of six (VRAM:
+    /// 4 GB on Windows, ~1.5 GB on the Vega 10).
+    #[allow(clippy::too_many_arguments)]
+    fn box_passes(
+        &self,
+        ctx: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        src: &GpuImage,
+        tmp: &GpuImage,
+        out: &GpuImage,
+        radius: u32,
+        passes: u32,
+    ) {
+        if radius == 0 {
+            enc.copy_buffer_to_buffer(&src.buf, 0, &out.buf, 0, src.bytes());
+            return;
+        }
+        let p = Params {
+            radius,
+            ..Params::whole(src.width, src.height)
+        };
+        for i in 0..passes {
+            let from = if i == 0 { src } else { out };
+            self.pass(ctx, enc, &self.box_blur_h, from, tmp, p);
+            self.pass(ctx, enc, &self.box_blur_v, tmp, out, p);
+        }
+    }
+
     /// Box blur, clamp-to-edge. Matches [`crate::cpu::box_blur`].
     pub fn box_blur_into(
         &self,
@@ -241,18 +289,10 @@ impl Kernels {
         src: &GpuImage,
         radius: u32,
     ) -> GpuImage {
-        let p = Params {
-            radius,
-            ..Params::whole(src.width, src.height)
-        };
-        if radius == 0 {
-            // Still a new buffer, so callers can treat every result the same.
-            let dst = self.new_image(ctx, src.width, src.height);
-            enc.copy_buffer_to_buffer(&src.buf, 0, &dst.buf, 0, src.bytes());
-            return dst;
-        }
-        let h = self.simple(ctx, enc, &self.box_blur_h, src, p);
-        self.simple(ctx, enc, &self.box_blur_v, &h, p)
+        let tmp = self.new_image(ctx, src.width, src.height);
+        let out = self.new_image(ctx, src.width, src.height);
+        self.box_passes(ctx, enc, src, &tmp, &out, radius, 1);
+        out
     }
 
     /// Three box blurs approximating a Gaussian. Matches [`crate::cpu::gaussian`].
@@ -263,10 +303,10 @@ impl Kernels {
         src: &GpuImage,
         sigma: f32,
     ) -> GpuImage {
-        let r = box_radius(sigma);
-        let a = self.box_blur_into(ctx, enc, src, r);
-        let b = self.box_blur_into(ctx, enc, &a, r);
-        self.box_blur_into(ctx, enc, &b, r)
+        let tmp = self.new_image(ctx, src.width, src.height);
+        let out = self.new_image(ctx, src.width, src.height);
+        self.box_passes(ctx, enc, src, &tmp, &out, box_radius(sigma), 3);
+        out
     }
 
     /// Frequency-separation skin smoothing. Matches [`crate::cpu::skin_smooth`].
@@ -301,8 +341,15 @@ impl Kernels {
                 (3, Res::Buf(mask_buf)),
             ],
         );
-        let gf = self.gaussian_into(ctx, enc, &packed, sp.sigma_fine);
-        let gc = self.gaussian_into(ctx, enc, &packed, sp.sigma_coarse);
+        // Five buffers in all: packed, one shared scratch, the two blurs, out.
+        let tmp = self.new_image(ctx, w, h);
+        let gf = self.new_image(ctx, w, h);
+        let gc = self.new_image(ctx, w, h);
+        let rf = box_radius(sp.sigma_fine);
+        let rc = box_radius(sp.sigma_coarse);
+        self.box_passes(ctx, enc, &packed, &tmp, &gf, rf, 3);
+        self.box_passes(ctx, enc, &packed, &tmp, &gc, rc, 3);
+        drop(tmp);
         let dst = self.new_image(ctx, w, h);
         self.dispatch(
             ctx,
@@ -354,20 +401,35 @@ impl Kernels {
     }
 
     /// Write `src` (linear) into an `Rgba8Unorm` storage texture of the same
-    /// size, sRGB-encoded, for display.
+    /// size, sRGB-encoded, for display. With `overlay`, that mask is tinted red
+    /// at `strength` (0..1) on top.
     pub fn display_into(
         &self,
         ctx: &GpuContext,
         enc: &mut wgpu::CommandEncoder,
         src: &GpuImage,
         target: &wgpu::TextureView,
+        overlay: Option<(&GpuMask, f32)>,
     ) {
+        if let Some((m, _)) = overlay {
+            assert_eq!((m.width, m.height), (src.width, src.height));
+        }
+        let p = Params {
+            value: overlay.map_or(0.0, |(_, s)| s),
+            flags: if overlay.is_some() { 2 } else { 0 },
+            ..Params::whole(src.width, src.height)
+        };
+        let mask = overlay.map_or(&self.no_mask, |(m, _)| &m.buf);
         self.dispatch(
             ctx,
             enc,
             &self.to_display,
-            Params::whole(src.width, src.height),
-            &[(0, Res::Buf(&src.buf)), (6, Res::View(target))],
+            p,
+            &[
+                (0, Res::Buf(&src.buf)),
+                (3, Res::Buf(mask)),
+                (6, Res::View(target)),
+            ],
         );
     }
 

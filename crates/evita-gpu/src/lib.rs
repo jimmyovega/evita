@@ -95,6 +95,22 @@ impl GpuContext {
         })
     }
 
+    /// Wrap a device someone else opened (the editor shares eframe's device,
+    /// one device per process). `limits` must be what the device was created with.
+    pub fn from_parts(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        info: wgpu::AdapterInfo,
+        limits: wgpu::Limits,
+    ) -> Self {
+        Self {
+            device,
+            queue,
+            info,
+            limits,
+        }
+    }
+
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.info
     }

@@ -1,0 +1,167 @@
+//! Export of the current photo at full size, on a background thread.
+
+use crate::{preview::Shared, privacy};
+use evita_core::{EditOp, ImageF32};
+use evita_effects::render;
+use evita_io::{EncodeOptions, ExifPolicy, OutFormat, encode_file};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+
+/// Output format for a file name's extension (JPEG when unknown).
+pub fn format_for(path: &Path) -> OutFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => OutFormat::Png16,
+        Some("tif" | "tiff") => OutFormat::Tiff16,
+        _ => OutFormat::Jpeg { quality: 92 },
+    }
+}
+
+/// Suggested output name: `<stem>-edit.jpg` next to the source.
+pub fn suggested_name(source: &Path) -> String {
+    let stem = source
+        .file_stem()
+        .map_or_else(|| "photo".into(), |s| s.to_string_lossy().into_owned());
+    format!("{stem}-edit.jpg")
+}
+
+/// GPS is removed unless the user ticks "Keep location" (#41).
+pub fn exif_policy(keep_gps: bool) -> ExifPolicy {
+    if keep_gps {
+        ExifPolicy::KeepAll
+    } else {
+        ExifPolicy::KeepWithoutLocation
+    }
+}
+
+#[derive(Debug)]
+pub struct Request {
+    pub source: PathBuf,
+    pub out: PathBuf,
+    pub full: Arc<ImageF32>,
+    pub exif: Option<Vec<u8>>,
+    pub ops: Vec<EditOp>,
+    pub keep_gps: bool,
+    pub id: String,
+}
+
+#[derive(Debug)]
+pub struct Finished {
+    pub out: PathBuf,
+    pub result: Result<String, String>,
+    pub seconds: f32,
+}
+
+/// Render and write on a worker thread. The OS save dialog has already asked
+/// about replacing an existing file.
+pub fn spawn(
+    req: Request,
+    gpu: Option<Arc<Shared>>,
+    repaint: egui::Context,
+) -> mpsc::Receiver<Finished> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        let result = run(&req, gpu.as_deref());
+        let seconds = t.elapsed().as_secs_f32();
+        match &result {
+            Ok(note) => privacy::log(&format!("export {}: {note}, {seconds:.2}s", req.id)),
+            Err(e) => privacy::log(&format!("export {} failed: {e}", req.id)),
+        }
+        let _ = tx.send(Finished {
+            out: req.out.clone(),
+            result,
+            seconds,
+        });
+        repaint.request_repaint();
+    });
+    rx
+}
+
+fn run(req: &Request, gpu: Option<&Shared>) -> Result<String, String> {
+    if same_file(&req.source, &req.out) {
+        return Err("that is the original photo; choose another name".into());
+    }
+    let (img, rep) =
+        render(&req.ops, (*req.full).clone(), gpu.map(Shared::gpu)).map_err(|e| e.to_string())?;
+    let opts = EncodeOptions {
+        exif: exif_policy(req.keep_gps),
+        source_exif: req.exif.clone(),
+    };
+    let enc = encode_file(&img, &req.out, format_for(&req.out), &opts, true)
+        .map_err(|e| e.to_string())?;
+    let mut note = if rep.gpu_ops > 0 { "gpu" } else { "cpu" }.to_owned();
+    if let Some(f) = rep.gpu_failure {
+        note = format!("cpu (GPU failed: {f})");
+    }
+    if enc.gps_removed {
+        note.push_str(", GPS removed");
+    }
+    Ok(note)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_follows_the_extension() {
+        assert_eq!(format_for(Path::new("a.PNG")), OutFormat::Png16);
+        assert_eq!(format_for(Path::new("a.tiff")), OutFormat::Tiff16);
+        assert_eq!(
+            format_for(Path::new("a.jpeg")),
+            OutFormat::Jpeg { quality: 92 }
+        );
+        assert_eq!(format_for(Path::new("a")), OutFormat::Jpeg { quality: 92 });
+    }
+
+    #[test]
+    fn gps_is_stripped_unless_asked() {
+        assert_eq!(exif_policy(false), ExifPolicy::KeepWithoutLocation);
+        assert_eq!(exif_policy(true), ExifPolicy::KeepAll);
+    }
+
+    #[test]
+    fn suggested_name_never_matches_the_source() {
+        assert_eq!(suggested_name(Path::new("x/IMG_1.jpg")), "IMG_1-edit.jpg");
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_the_source_and_writes_edits() {
+        let d = std::env::temp_dir().join(format!("evita-app-export-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("in.png");
+        std::fs::write(&src, b"original").unwrap();
+        let img = ImageF32::from_raw(4, 2, [0.2f32, 0.3, 0.4, 1.0].repeat(8)).unwrap();
+        let mut req = Request {
+            source: src.clone(),
+            out: src.clone(),
+            full: Arc::new(img),
+            exif: None,
+            ops: vec![EditOp::new("exposure").with("ev", 1.0)],
+            keep_gps: false,
+            id: "photo-test".into(),
+        };
+        assert!(run(&req, None).unwrap_err().contains("original"));
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        req.out = d.join("out.png");
+        run(&req, None).unwrap();
+        let back = evita_io::decode_file(&req.out, &Default::default()).unwrap();
+        assert!((back.image.get(0, 0)[0] - 0.4).abs() < 1e-3);
+        std::fs::remove_dir_all(&d).ok();
+    }
+}

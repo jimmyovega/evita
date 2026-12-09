@@ -46,7 +46,7 @@ Quality metrics are reported **per group** to catch bias. Private/personal photo
 
 ## Milestone exit gate (after every milestone)
 1. **Demo build** — CI publishes pre-release `v0.<M>.0-explore` (Windows zip + Linux tarball) with a "What to try" note.
-2. **Charter-based exploratory session** — follow `docs/explore/M<n>.md` (from `TEMPLATE.md`) on Windows and Omarchy; include a side-by-side visual comparison with Evoto (licensed copy; nothing copied).
+2. **Charter-based exploratory session** — first run `cargo xtask gate-smoke` on each machine and paste its table into the charter's session notes; then follow `docs/explore/M<n>.md` (from `TEMPLATE.md`) on Windows and Omarchy, including a side-by-side visual comparison with Evoto (licensed copy; nothing copied).
 3. **Capture findings** — GitHub issues labelled `exploratory` (template provided) with severity, steps, crops, and the in-app report bundle.
 4. **Test-gap review** — each exploratory bug gets a regression test; new edge cases appended below under "Added after M<n>".
 5. **Retro & sign-off** — perf vs targets, reprioritise next milestone, update ADRs/CLAUDE.md, user signs off.

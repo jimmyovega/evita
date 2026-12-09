@@ -40,7 +40,8 @@ Rules:
 ## Commands
 - Windows: build from **PowerShell**, not Git Bash (Git Bash's `/usr/bin/link` shadows MSVC `link.exe`).
 - `cargo fmt --all` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`
-- `cargo run -p evita-cli -- info` · `cargo xtask fetch-models`
+- `cargo run -p evita-cli -- info` · `cargo xtask fetch-models` · `cargo xtask fetch-fixtures`
+- `cargo xtask gate-smoke`: run first at every milestone gate, on each machine. It prints an aggregate table (types, sizes, timings, GPU vs CPU) to paste into the charter's session notes. The "local only" file-name list it prints to stderr must never be pasted or committed.
 - Once per clone: `git config core.hooksPath .githooks` (blocks committing photo files)
 
 ## Process

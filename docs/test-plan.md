@@ -57,7 +57,7 @@ _(append "### Added after M<n>" sections here)_
 ### Added after M1
 From the Windows M1 exploratory session (`docs/explore/M1.md`). Regression tests for #57–#61 landed in #63. The rest turns the session's manual checks into automated ones, so later gates spend their time on what only eyes can judge.
 
-**CI, synthetic images only:**
+**CI, synthetic images only** (implemented in `crates/evita-io/tests/colour_oracle.rs` and `crates/evita-cli/tests/gate_checks.rs`):
 - **Colour oracle:** decode synthetic Adobe RGB (1998) and Display P3 images, including out-of-gamut colours, and compare with a reference computed independently in the test from each space's published primaries, white point and tone curve (no CMS library). Tolerance: ≤ 1/255 on 16-bit output, with no per-channel bias.
 - **Export headers:** `--format png` writes 16-bit RGB with an sRGB `iCCP` chunk; `--format png8` writes 8-bit; `--format tiff` writes 16 bits per sample. Read from the file bytes, not through a decoder that may convert.
 - **Exposure extremes:** `--exposure 10` and `-10` match the analytic ×2^EV result per pixel; true black stays black; no wrap-around.
@@ -65,7 +65,7 @@ From the Windows M1 exploratory session (`docs/explore/M1.md`). Regression tests
 - **Render-path parity end to end:** the CLI's GPU, `--cpu` and forced-software outputs for the same input agree within 1/255.
 - **Radius independence:** every neighbourhood kernel gets a cost check like `blur_cost_does_not_grow_with_radius`.
 
-**Local only, real photos (`cargo xtask gate-smoke`):**
+**Local only, real photos (`cargo xtask gate-smoke`, in `xtask/src/gate_smoke.rs`; add `--keep` to keep the outputs for viewing):**
 - Runs `evita apply` over `tests/fixtures/cache/` and `tests/fixtures/private/` with GPU and `--cpu`.
 - Prints an aggregate table: file types and sizes, colour profile names, timings per path, adapter name, failures, and output header checks.
 - Writes outputs outside the repo and records nothing about image content. Never runs in CI.

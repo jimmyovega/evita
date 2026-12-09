@@ -3309,6 +3309,8 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "evita-core",
+ "evita-io",
  "evita-ml",
  "serde",
  "sha2",

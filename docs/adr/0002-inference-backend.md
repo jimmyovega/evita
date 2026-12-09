@@ -1,6 +1,6 @@
 # ADR-0002: Inference backend
 
-Status: proposed. Decided at the end of the M1 spikes.
+Status: accepted 2026-12-08, provisionally per platform: DirectML on Windows, ONNX Runtime WebGPU (tiled) on Linux, ONNX Runtime CPU as the fallback on both. Re-checked with real models in M3.
 
 ## Hardware
 - **Windows:** RTX 3050 Ti Laptop, 4 GB VRAM, D3D12 / CUDA.
@@ -75,3 +75,5 @@ Findings:
 - **CPU fallback:** the ORT CPU EP is faster than ncnn's CPU path on this machine (1230 vs 1741 ms at 1024²), so CPU stays on ONNX Runtime. ORT CPU timings varied between sessions on this laptop (1230 and 1798 ms at 1024²; 3700U boost and thermals), so treat the CPU column as ±30%.
 
 **Provisional Linux default: ONNX Runtime WebGPU EP, tiled** (pending real models in M3; not on by default in the build yet). ncnn Vulkan fp16 stays the fallback candidate if real models need the extra ~1.5× and pass a drift check; that would mean writing the pnnx conversion and FFI layer then. This reverses the Candidates table's "ncnn primary" for Linux: the measured gap is small, and the integration cost isn't.
+
+**Decision (user, 2026-12-08): accepted.** Linux uses the ONNX Runtime WebGPU EP, tiled so each GPU run stays well under the gfx timeout. Still to do before it's the shipped default: enable the `webgpu` feature in Linux builds (CI and release), add the tiling, and treat a lost device as a per-photo fallback to CPU (M3).

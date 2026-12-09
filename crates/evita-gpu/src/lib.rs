@@ -5,12 +5,20 @@
 //! hardware GPU, the system's software adapter (WARP / lavapipe) is used if
 //! present; `EVITA_GPU_SOFTWARE=1` forces it (CI).
 //!
-//! M1 keeps images on the CPU and streams tiles through the GPU; GPU-resident
-//! textures shared with the egui canvas come with M2.
+//! Two ways to run kernels:
+//! - **tiled** (`exposure`, `box_blur`): the image stays on the CPU and tiles
+//!   stream through the GPU, one op at a time (M1);
+//! - **resident** ([`GpuImage`], the `*_into` methods in [`resident`]): buffers
+//!   stay on the GPU and passes are recorded into one command encoder. The
+//!   editor preview runs whole edit chains this way, and export runs the chain
+//!   per tile with a halo.
 #![forbid(unsafe_code)]
 
 pub mod cpu;
+pub mod resident;
 pub mod tile;
+
+pub use resident::{GpuImage, GpuMask, SkinParams, box_radius};
 
 use evita_core::ImageF32;
 use std::sync::mpsc;
@@ -130,6 +138,12 @@ pub struct Kernels {
     exposure: wgpu::ComputePipeline,
     box_blur_h: wgpu::ComputePipeline,
     box_blur_v: wgpu::ComputePipeline,
+    skin_pack: wgpu::ComputePipeline,
+    skin_combine: wgpu::ComputePipeline,
+    to_display: wgpu::ComputePipeline,
+    mask_blend: wgpu::ComputePipeline,
+    /// Bound in place of an absent mask.
+    no_mask: wgpu::Buffer,
 }
 
 impl Kernels {
@@ -152,6 +166,16 @@ impl Kernels {
             exposure: pipeline("exposure"),
             box_blur_h: pipeline("box_blur_h"),
             box_blur_v: pipeline("box_blur_v"),
+            skin_pack: pipeline("skin_pack"),
+            skin_combine: pipeline("skin_combine"),
+            to_display: pipeline("to_display"),
+            mask_blend: pipeline("mask_blend"),
+            no_mask: ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("no-mask"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
         }
     }
 
@@ -207,7 +231,7 @@ impl Kernels {
                         core_w: t.core.w,
                         core_h: in_h,
                         radius,
-                        value: 0.0,
+                        ..Params::default()
                     },
                 },
                 // Along y over that (core_w × in_h) result, keeping the core rows.
@@ -221,7 +245,7 @@ impl Kernels {
                         core_w: t.core.w,
                         core_h: t.core.h,
                         radius,
-                        value: 0.0,
+                        ..Params::default()
                     },
                 },
             ]
@@ -231,7 +255,7 @@ impl Kernels {
 
 /// Mirrors `Params` in kernels.wgsl. Each pass reads an `in_w × in_h` buffer and
 /// writes a `core_w × core_h` one starting at (`core_x`, `core_y`) of its input.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Params {
     in_w: u32,
     in_h: u32,
@@ -241,6 +265,8 @@ struct Params {
     core_h: u32,
     radius: u32,
     value: f32,
+    value2: f32,
+    flags: u32,
 }
 
 impl Params {
@@ -255,10 +281,22 @@ impl Params {
             core_h: t.core.h,
             radius,
             value,
+            ..Self::default()
         }
     }
 
-    fn words(&self) -> [u32; 8] {
+    /// A pass over a whole `w × h` buffer (core = input).
+    fn whole(w: u32, h: u32) -> Self {
+        Self {
+            in_w: w,
+            in_h: h,
+            core_w: w,
+            core_h: h,
+            ..Self::default()
+        }
+    }
+
+    fn words(&self) -> [u32; 12] {
         [
             self.in_w,
             self.in_h,
@@ -268,6 +306,10 @@ impl Params {
             self.core_h,
             self.radius,
             self.value.to_bits(),
+            self.value2.to_bits(),
+            self.flags,
+            0,
+            0,
         ]
     }
 }
@@ -375,6 +417,12 @@ fn run_tile(
     enc.copy_buffer_to_buffer(&src_buf, 0, &read_buf, 0, out_bytes);
     ctx.queue.submit([enc.finish()]);
 
+    map_read(ctx, &read_buf)
+}
+
+/// Wait for the queue, then copy a MAP_READ buffer out as f32s.
+fn map_read(ctx: &GpuContext, read_buf: &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
+    let dev = &ctx.device;
     let slice = read_buf.slice(..);
     let (tx, rx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {

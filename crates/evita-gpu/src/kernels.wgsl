@@ -11,11 +11,21 @@ struct Params {
     core_h: u32,
     radius: u32,
     value: f32,
+    value2: f32,
+    flags: u32,     // bit 0: a mask is bound
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> p: Params;
+// Extra inputs for the skin-smoothing passes and the display pass. Each entry
+// point's pipeline layout only includes the bindings it uses.
+@group(0) @binding(3) var<storage, read> mask: array<f32>;
+@group(0) @binding(4) var<storage, read> gf: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> gc: array<vec4<f32>>;
+@group(0) @binding(6) var display: texture_storage_2d<rgba8unorm, write>;
 
 // Multiply RGB by `value` (= 2^EV); alpha unchanged.
 @compute @workgroup_size(8, 8)
@@ -66,4 +76,78 @@ fn box_blur_v(@builtin(global_invocation_id) id: vec3<u32>) {
         acc += src[u32(clamp(cy + dy, 0, max_y)) * p.in_w + col];
     }
     dst[id.y * p.core_w + id.x] = acc / f32(2 * r + 1);
+}
+
+// ---- skin smoothing (frequency separation, texture kept) -----------------
+// These run over whole buffers (core == input region); tiling for export adds a
+// halo on the host side. The mask, when bound, has one f32 per input pixel.
+
+fn mask_at(i: u32) -> f32 {
+    if ((p.flags & 1u) != 0u) {
+        return clamp(mask[i], 0.0, 1.0);
+    }
+    return 1.0;
+}
+
+// Pack for normalised convolution: (rgb × w, w). Blurring this and dividing rgb
+// by alpha averages only masked pixels, so hair or background outside the mask
+// doesn't bleed into the skin.
+@compute @workgroup_size(8, 8)
+fn skin_pack(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
+    let w = mask_at(i);
+    dst[i] = vec4<f32>(src[i].rgb * w, w);
+}
+
+// out = I - amount × w × (mid + (1 - texture) × fine), where
+// mid = low_f - low_c (blemishes, unevenness) and fine = I - low_f (pores, grain).
+// value = amount, value2 = texture.
+@compute @workgroup_size(8, 8)
+fn skin_combine(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
+    let s = src[i];
+    let w = mask_at(i);
+    let f = gf[i];
+    let c = gc[i];
+    let lf = f.rgb / max(f.a, 1e-4);
+    let lc = c.rgb / max(c.a, 1e-4);
+    let band = (lf - lc) + (1.0 - p.value2) * (s.rgb - lf);
+    dst[i] = vec4<f32>(max(s.rgb - p.value * w * band, vec3<f32>(0.0)), s.a);
+}
+
+// ---- display -------------------------------------------------------------
+// Linear light -> sRGB-encoded rgba8 texture for the canvas. Alpha forced to 1.
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+@compute @workgroup_size(8, 8)
+fn to_display(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let s = src[id.y * p.in_w + id.x];
+    textureStore(display, vec2<i32>(id.xy), vec4<f32>(srgb_encode(s.rgb), 1.0));
+}
+
+// ---- masked blend --------------------------------------------------------
+// dst = mix(src, effect, mask): limits any effect to a brush mask. The effect's
+// output is bound at `gf`.
+@compute @workgroup_size(8, 8)
+fn mask_blend(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
+    dst[i] = mix(src[i], gf[i], mask_at(i));
 }

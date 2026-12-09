@@ -1,8 +1,10 @@
 //! Non-destructive edit graph with linear undo/redo.
 //!
-//! An edit is an effect id plus named scalar parameters. Rendering replays the
-//! ops in order; pixels are never stored in history.
+//! An edit is an effect id plus named scalar parameters, and optionally a brush
+//! mask (strokes, see [`crate::mask`]) limiting where it applies. Rendering
+//! replays the ops in order; pixels are never stored in history.
 
+use crate::mask::Mask;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -25,6 +27,9 @@ pub struct EditOp {
     pub params: BTreeMap<String, f32>,
     #[serde(default = "enabled_default")]
     pub enabled: bool,
+    /// Where the op applies. `None` is the whole image; an empty mask is nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
 }
 
 /// Parameters must be finite `f32`s. JSON numbers too large for `f32` (e.g.
@@ -52,11 +57,17 @@ impl EditOp {
             effect: effect.into(),
             params: BTreeMap::new(),
             enabled: true,
+            mask: None,
         }
     }
 
     pub fn with(mut self, name: &str, value: f32) -> Self {
         self.params.insert(name.to_owned(), value);
+        self
+    }
+
+    pub fn with_mask(mut self, mask: Mask) -> Self {
+        self.mask = Some(mask);
         self
     }
 }
@@ -168,5 +179,23 @@ mod tests {
         let back = EditGraph::from_json(&g.to_json().unwrap()).unwrap();
         assert_eq!(back.ops(), g.ops());
         assert!(!back.can_undo());
+    }
+
+    #[test]
+    fn mask_round_trips_and_is_omitted_when_absent() {
+        use crate::mask::Stroke;
+        let plain = EditOp::new("exposure").with("ev", 1.0);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("mask"));
+        let masked = EditOp::new("skin.smooth").with_mask(Mask {
+            strokes: vec![Stroke {
+                erase: false,
+                radius: 0.05,
+                hardness: 0.3,
+                opacity: 1.0,
+                points: vec![[0.25, 0.5], [0.3, 0.5]],
+            }],
+        });
+        let json = serde_json::to_string(&masked).unwrap();
+        assert_eq!(serde_json::from_str::<EditOp>(&json).unwrap(), masked);
     }
 }

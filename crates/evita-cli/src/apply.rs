@@ -14,7 +14,7 @@ use std::{
 
 #[derive(Debug, clap::Args)]
 pub struct ApplyArgs {
-    /// Images to process (JPEG, PNG, TIFF or camera RAW).
+    /// Images to process (JPEG, PNG, TIFF, WebP or camera RAW).
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
     /// Output folder (created if missing). Files are named <stem>.<ext>.

@@ -25,8 +25,8 @@ toml = "0.8"
 sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
-# Pure-Rust decoders only (docs/security.md T1): zune-jpeg, png, tiff.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+# Pure-Rust decoders only (docs/security.md T1): zune-jpeg, png, tiff, image-webp.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 # zune-jpeg directly (the version `image` uses) to decode JPEGs in strict mode (#72).
 zune-jpeg = "0.5.15"
 zune-core = "0.5.4"

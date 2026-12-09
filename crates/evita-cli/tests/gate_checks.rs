@@ -223,8 +223,8 @@ fn exposure_extremes_match_the_analytic_result() {
 // ---- unsupported formats --------------------------------------------------
 
 #[test]
-fn webp_is_refused_with_a_clear_message() {
-    // #62: a minimal RIFF/WEBP header is enough to be recognised as WebP.
+fn webp_is_decoded() {
+    // #62: WebP is supported since M2. The smallest lossless WebP (1x1).
     let d = temp("webp");
     let mut webp = Vec::new();
     webp.extend_from_slice(b"RIFF");
@@ -236,11 +236,20 @@ fn webp_is_refused_with_a_clear_message() {
     ]);
     fs::write(d.join("tiny.webp"), &webp).unwrap();
     let out = evita(&d, &["tiny.webp", "-o", "out", "--cpu"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(d.join("out/tiny.jpg").is_file());
+}
+
+#[test]
+fn unsupported_format_is_refused_with_a_clear_message() {
+    let d = temp("gif");
+    fs::write(d.join("anim.gif"), b"GIF89a     ;").unwrap();
+    let out = evita(&d, &["anim.gif", "-o", "out", "--cpu"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(err.contains("not a supported image format"), "{err}");
     assert!(
-        err.contains("JPEG, PNG, TIFF or camera RAW"),
+        err.contains("JPEG, PNG, TIFF, WebP or camera RAW"),
         "names what is supported: {err}"
     );
     let written = fs::read_dir(d.join("out")).map(|r| r.count()).unwrap_or(0);

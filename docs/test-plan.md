@@ -61,7 +61,7 @@ From the Windows M1 exploratory session (`docs/explore/M1.md`). Regression tests
 - **Colour oracle:** decode synthetic Adobe RGB (1998) and Display P3 images, including out-of-gamut colours, and compare with a reference computed independently in the test from each space's published primaries, white point and tone curve (no CMS library). Tolerance: ≤ 1/255 on 16-bit output, with no per-channel bias.
 - **Export headers:** `--format png` writes 16-bit RGB with an sRGB `iCCP` chunk; `--format png8` writes 8-bit; `--format tiff` writes 16 bits per sample. Read from the file bytes, not through a decoder that may convert.
 - **Exposure extremes:** `--exposure 10` and `-10` match the analytic ×2^EV result per pixel; true black stays black; no wrap-around.
-- **Unsupported formats:** a tiny synthetic WebP fails with "not a supported image format", exit 1, and writes nothing.
+- **Formats:** a tiny synthetic WebP decodes and exports (#62); an unsupported format (GIF) fails with "not a supported image format", names the supported ones, exits 1 and writes nothing.
 - **Render-path parity end to end:** the CLI's GPU, `--cpu` and forced-software outputs for the same input agree within 1/255.
 - **Radius independence:** every neighbourhood kernel gets a cost check like `blur_cost_does_not_grow_with_radius`.
 

@@ -27,6 +27,9 @@ clap = { version = "4", features = ["derive"] }
 proptest = "1"
 # Pure-Rust decoders only (docs/security.md T1): zune-jpeg, png, tiff.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+# zune-jpeg directly (the version `image` uses) to decode JPEGs in strict mode (#72).
+zune-jpeg = "0.5.15"
+zune-core = "0.5.4"
 crc32fast = "1"
 # Pure-Rust ICC colour management (already used by `image`; same version, no duplicate).
 moxcms = "0.7"

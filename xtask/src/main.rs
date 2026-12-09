@@ -5,6 +5,7 @@
 //!   check-unsafe   enforce the unsafe-code policy (forbid outside FFI crates)
 //!   unsafe-crates  list crates that contain unsafe code (CI runs Miri on them)
 //!   gate-smoke     run the real-photo gate checks locally and print a summary table ([--keep])
+//!   fuzz           run every cargo-fuzz target in parallel, keep minimised crashes ([--secs N] [--targets a,b])
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,7 @@ use std::{
 };
 
 mod fixtures;
+mod fuzz;
 mod gate_smoke;
 mod unsafe_policy;
 
@@ -31,6 +33,10 @@ fn main() -> Result<()> {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return gate_smoke::run(&root(), &rest);
         }
+        "fuzz" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return fuzz::run(&root(), &rest);
+        }
         "unsafe-crates" => {
             for c in unsafe_policy::unsafe_crates(&unsafe_policy::members(&root())?)? {
                 println!("{c}");
@@ -46,7 +52,7 @@ fn main() -> Result<()> {
         "verify-models" => verify(&manifest, &cache),
         _ => {
             eprintln!(
-                "usage: cargo xtask <fetch-models|verify-models|fetch-fixtures|check-unsafe|unsafe-crates|gate-smoke>"
+                "usage: cargo xtask <fetch-models|verify-models|fetch-fixtures|check-unsafe|unsafe-crates|gate-smoke|fuzz>"
             );
             std::process::exit(2);
         }

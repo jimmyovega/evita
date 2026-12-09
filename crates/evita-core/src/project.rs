@@ -469,6 +469,25 @@ mod tests {
         assert_eq!(Preset::from_json(pr.to_json().as_bytes()).unwrap(), pr);
     }
 
+    /// Fuzz finding (#74): `1e40` overflowed f32 to infinity, which saved as
+    /// `null` and made the project unreadable. Such files are now refused.
+    #[test]
+    fn out_of_range_numbers_are_refused_not_saved_as_null() {
+        let huge = br#"{"version":1,"images":[{"source":"a.jpg","ops":[{"effect":"exposure","params":{"ev":6666666666666666666666666666666666666666666666}}]}]}"#;
+        let e = Project::from_json(huge).unwrap_err().to_string();
+        assert!(e.contains("not a finite number"), "{e}");
+        let e = Preset::from_json(
+            br#"{"version":1,"name":"x","ops":[{"effect":"exposure","params":{"ev":-1e39}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not a finite number"), "{e}");
+        // The largest f32 is still fine and round-trips.
+        let ok = br#"{"version":1,"images":[{"source":"a.jpg","ops":[{"effect":"exposure","params":{"ev":3.4028235e38}}]}]}"#;
+        let p = Project::from_json(ok).unwrap();
+        assert_eq!(Project::from_json(p.to_json().as_bytes()).unwrap(), p);
+    }
+
     #[test]
     fn utf8_bom_is_ignored() {
         // #61: Windows PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM.

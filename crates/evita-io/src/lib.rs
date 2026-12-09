@@ -249,7 +249,11 @@ pub fn decode_bytes(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Deco
     let orientation = dec
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(dec).map_err(|e| malformed(format, e))?;
+    let mut img = if format == Format::Jpeg {
+        decode_jpeg_strict(bytes, dec.dimensions(), dec.color_type(), limits)?
+    } else {
+        DynamicImage::from_decoder(dec).map_err(|e| malformed(format, e))?
+    };
     img.apply_orientation(orientation);
     let (w, h) = (img.width(), img.height());
     let (rgba16, color) = to_srgb16(img, icc.as_deref());
@@ -317,6 +321,41 @@ fn check_jpeg(bytes: &[u8]) -> Result<(), DecodeError> {
     } else {
         Err(truncated())
     }
+}
+
+/// Decode JPEG pixels with zune-jpeg in strict mode (#72).
+///
+/// `image` runs zune-jpeg leniently: corrupt entropy-coded data (a stray marker,
+/// a bad Huffman code) ends the scan early and the rest of the picture is filled
+/// with grey, with no error. A photo that's half grey must never export
+/// "successfully", so the pixels are decoded here with strict mode on. `image`'s
+/// decoder is still used for the header, ICC, EXIF and orientation.
+fn decode_jpeg_strict(
+    bytes: &[u8],
+    (w, h): (u32, u32),
+    color: image::ColorType,
+    limits: &DecodeLimits,
+) -> Result<DynamicImage, DecodeError> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let out = match color {
+        image::ColorType::L8 => ColorSpace::Luma,
+        _ => ColorSpace::RGB,
+    };
+    let max = limits.max_dimension as usize;
+    let opts = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(max)
+        .set_max_height(max)
+        .jpeg_set_out_colorspace(out);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    let px = d
+        .decode()
+        .map_err(|e| malformed(Format::Jpeg, format!("corrupt image data ({e:?})")))?;
+    let img = match out {
+        ColorSpace::Luma => image::GrayImage::from_raw(w, h, px).map(DynamicImage::ImageLuma8),
+        _ => image::RgbImage::from_raw(w, h, px).map(DynamicImage::ImageRgb8),
+    };
+    img.ok_or_else(|| malformed(Format::Jpeg, "decoded size doesn't match the header"))
 }
 
 /// Decode a file from disk.
@@ -580,5 +619,30 @@ mod tests {
         for cut in 2..full.len() {
             assert!(check_jpeg(&full[..cut]).is_err(), "cut {cut}");
         }
+    }
+
+    /// #72: corrupt scan data with the end marker intact used to decode as grey.
+    #[test]
+    fn jpeg_with_corrupt_scan_data_is_rejected() {
+        let (w, h) = (256u32, 256u32);
+        let px: Vec<u8> = (0..w * h * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90)
+            .encode(&px, w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let limits = DecodeLimits::default();
+        assert!(
+            decode_bytes(&jpg, &limits).is_ok(),
+            "clean JPEG must decode"
+        );
+        // A stray marker a third of the way into the scan, end marker kept.
+        let at = jpg.len() / 3;
+        jpg[at] = 0xFF;
+        jpg[at + 1] = 0x9F;
+        assert!(check_jpeg(&jpg).is_ok(), "end marker still present");
+        let e = decode_bytes(&jpg, &limits).unwrap_err().to_string();
+        assert!(e.contains("corrupt"), "{e}");
     }
 }

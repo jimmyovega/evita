@@ -3,6 +3,18 @@
 Fuzz targets for Evita's untrusted-input parsers (`docs/security.md`, T1). Needs Linux
 (Omarchy) or WSL, plus nightly Rust and `cargo install cargo-fuzz`.
 
+One command runs a whole campaign: it seeds the corpora, runs all four targets in
+parallel, minimises anything found into `regressions/`, and prints a summary table.
+CI runs it weekly (`security.yml`, 5 min per target). Locally:
+
+```bash
+rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz --locked   # once
+cargo xtask fuzz                      # 10 min per target
+cargo xtask fuzz --secs 3600 --targets decode,exif
+```
+
+Or one target at a time:
+
 ```bash
 cargo run -p evita-io --example fuzz_seeds -- fuzz/corpus/decode   # synthetic seeds
 cargo +nightly fuzz run decode fuzz/corpus/decode -- -max_total_time=600 -rss_limit_mb=2048

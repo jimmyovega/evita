@@ -21,10 +21,25 @@ impl From<&str> for EffectId {
 #[serde(deny_unknown_fields)]
 pub struct EditOp {
     pub effect: EffectId,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "finite_params")]
     pub params: BTreeMap<String, f32>,
     #[serde(default = "enabled_default")]
     pub enabled: bool,
+}
+
+/// Parameters must be finite `f32`s. JSON numbers too large for `f32` (e.g.
+/// `1e40`) would otherwise become infinity, which serde_json writes back as
+/// `null`, so a saved project could no longer be opened (fuzz finding, #74).
+fn finite_params<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, f32>, D::Error> {
+    let params = BTreeMap::<String, f32>::deserialize(d)?;
+    if let Some((name, v)) = params.iter().find(|(_, v)| !v.is_finite()) {
+        return Err(serde::de::Error::custom(format!(
+            "parameter \"{name}\" = {v} is not a finite number"
+        )));
+    }
+    Ok(params)
 }
 
 fn enabled_default() -> bool {

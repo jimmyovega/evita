@@ -714,6 +714,8 @@ dependencies = [
  "moxcms",
  "rawler",
  "thiserror",
+ "zune-core 0.5.4",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]

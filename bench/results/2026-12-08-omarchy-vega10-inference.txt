@@ -1,0 +1,95 @@
+# ADR-0002 Vega 10 spike, 2026-12-08, Omarchy ZenBook (Ryzen 7 3700U, Radeon Vega 10, RADV Mesa 26.3.1), main @ 27324aa + this branch
+
+## ORT CPU baseline (cargo run -p evita-ml --release --example backend_bench)
+### 512 32 8 10
+convstack: 512x512, 32 ch, 8 conv layers, 29.9 GFLOP/run, model 224 KiB, 10 runs
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             25.3       266.6       318.3      93.9         ref          -
+### 1024 32 8 10
+convstack: 1024x1024, 32 ch, 8 conv layers, 119.6 GFLOP/run, model 224 KiB, 10 runs
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             25.5      1271.4      1229.9      97.2         ref          -
+### 2048 32 8 5
+convstack: 2048x2048, 32 ch, 8 conv layers, 478.4 GFLOP/run, model 224 KiB, 5 runs
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             25.7      5213.9      6249.0      76.5         ref          -
+### 1024 64 12 5
+convstack: 1024x1024, 64 ch, 12 conv layers, 780.3 GFLOP/run, model 1457 KiB, 5 runs
+gpu mem baseline: 1164 MiB
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             30.2     10087.8     10525.0      74.1         ref       1066
+           gpu mem after unload: 1066 MiB
+exit 0
+
+## ORT CPU + WebGPU (--features webgpu)
+### 512 32 8 10
+convstack: 512x512, 32 ch, 8 conv layers, 29.9 GFLOP/run, model 224 KiB, 10 runs
+gpu mem baseline: 1054 MiB
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             26.0       368.2       446.2      67.0         ref       1054
+           gpu mem after unload: 1054 MiB
+webgpu          88.0       247.7       149.0     200.6     4.66e-9       1310
+           gpu mem after unload: 1054 MiB
+rc 0
+### 1024 32 8 10
+convstack: 1024x1024, 32 ch, 8 conv layers, 119.6 GFLOP/run, model 224 KiB, 10 runs
+gpu mem baseline: 1044 MiB
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             26.2      1702.6      1797.9      66.5         ref       1065
+           gpu mem after unload: 1065 MiB
+webgpu          52.2       590.7       591.6     202.1     4.66e-9       2042
+           gpu mem after unload: 1073 MiB
+rc 0
+### 2048 32 8 5
+convstack: 2048x2048, 32 ch, 8 conv layers, 478.4 GFLOP/run, model 224 KiB, 5 runs
+gpu mem baseline: 1058 MiB
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             24.3      6267.5      6756.4      70.8         ref       1056
+           gpu mem after unload: 1056 MiB
+radv/amdgpu: The CS has been cancelled because the context is lost. This context is guilty of a hard recovery.
+
+thread 'main' (58134) panicked at crates/evita-ml/examples/backend_bench.rs:135:53:
+called `Result::unwrap()` on an `Err` value: Run { backend: "webgpu", model: "convstack", reason: "/home/runner/work/ort-artifacts/ort-artifacts/onnxruntime/onnxruntime/core/providers/webgpu/buffer_manager.cc:669 void onnxruntime::webgpu::BufferManager::Download(CommandRecordingState &, WGPUBuffer, void *, size_t) const map_async_result.status == wgpu::MapAsyncStatus::Success was false. Failed to download data from buffer. wgpu::MapAsyncStatus value: 4, message: [Device] is lost.\n" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Warning: ../mesa-26.3.1/src/amd/vulkan/radv_queue.c:1931: vkQueueSubmit() failed (VK_ERROR_DEVICE_LOST)
+rc 101
+### 1024 64 12 5
+convstack: 1024x1024, 64 ch, 12 conv layers, 780.3 GFLOP/run, model 1457 KiB, 5 runs
+gpu mem baseline: 1056 MiB
+backend      load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+cpu             29.5      9499.4     10267.8      76.0         ref       1059
+           gpu mem after unload: 1059 MiB
+radv/amdgpu: The CS has been cancelled because the context is lost. This context is guilty of a hard recovery.
+
+thread 'main' (58954) panicked at crates/evita-ml/examples/backend_bench.rs:135:53:
+called `Result::unwrap()` on an `Err` value: Run { backend: "webgpu", model: "convstack", reason: "/home/runner/work/ort-artifacts/ort-artifacts/onnxruntime/onnxruntime/core/providers/webgpu/buffer_manager.cc:669 void onnxruntime::webgpu::BufferManager::Download(CommandRecordingState &, WGPUBuffer, void *, size_t) const map_async_result.status == wgpu::MapAsyncStatus::Success was false. Failed to download data from buffer. wgpu::MapAsyncStatus value: 4, message: [Device] is lost.\n" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Warning: ../mesa-26.3.1/src/amd/vulkan/radv_queue.c:1931: vkQueueSubmit() failed (VK_ERROR_DEVICE_LOST)
+rc 101
+exit 0
+
+## ncnn (bench/ncnn/ncnn_bench.cpp, extra/ncnn 20261020)
+### 512 32 8 10
+ncnn convstack: 512x512, 32 ch, 8 conv layers, 29.9 GFLOP/run, 10 runs
+vulkan device: AMD Radeon Vega 10 Graphics (RADV RAVEN), fp16 packed 1 storage 1 arithmetic 1
+gpu mem baseline: 1162 MiB
+backend            load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+ncnn-cpu-fp32         10.8       585.0       514.2      58.1         ref       1093
+                 gpu mem after unload: 1093 MiB
+ncnn-vk-fp32         535.9       229.4       167.4     178.6    1.68e-08       1324
+                 gpu mem after unload: 1324 MiB
+ncnn-vk-fp16         346.2       170.8       112.9     264.9    7.01e-05       1324
+                 gpu mem after unload: 1316 MiB
+rc 0
+### 1024 32 8 10
+ncnn convstack: 1024x1024, 32 ch, 8 conv layers, 119.6 GFLOP/run, 10 runs
+vulkan device: AMD Radeon Vega 10 Graphics (RADV RAVEN), fp16 packed 1 storage 1 arithmetic 1
+gpu mem baseline: 1055 MiB
+backend            load ms    first ms   median ms   GFLOP/s  max |diff|    gpu MiB
+ncnn-cpu-fp32          3.5      1847.7      1741.2      68.7         ref       1058
+                 gpu mem after unload: 1058 MiB
+ncnn-vk-fp32         350.9       777.5       667.1     179.3    1.68e-08       2065
+                 gpu mem after unload: 2057 MiB
+ncnn-vk-fp16         145.8       469.1       386.2     309.7    8.20e-05       2061
+                 gpu mem after unload: 2053 MiB
+rc 0

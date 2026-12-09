@@ -23,3 +23,34 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  # Fuzz campaign (#33, docs/security.md T1): every cargo-fuzz target for 5 min,
+  # in parallel. Weekly and on demand only, so PRs stay fast. A finding fails the
+  # job and uploads the minimised input; copy it into fuzz/regressions/ with the fix.
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - run: cargo xtask fuzz --secs 300
+      - if: always()
+        run: cat target/fuzz-campaign/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-findings
+          path: |
+            fuzz/regressions/
+            fuzz/artifacts/
+            target/fuzz-campaign/*.log

@@ -1,5 +1,7 @@
 //! ONNX Runtime backends (ADR-0002): the CPU EP is the reference on both machines;
-//! the DirectML EP (Windows only, D3D12) is the Windows GPU path.
+//! the DirectML EP (Windows only, D3D12) is the Windows GPU path; the WebGPU EP
+//! (`webgpu` feature, Dawn on Vulkan on Linux / D3D12 on Windows) is the Linux
+//! GPU candidate (ADR-0002 spike).
 //!
 //! The prebuilt ONNX Runtime library is fetched at build time by `ort-sys`, which
 //! checks it against SHA-256 hashes shipped in the crate (docs/security.md T5).
@@ -36,6 +38,10 @@ pub enum OrtEp {
     /// CPU) if no D3D12 GPU is usable.
     #[cfg(windows)]
     DirectMl,
+    /// `webgpu` feature only. Registration fails (rather than silently falling
+    /// back to CPU) if Dawn finds no usable adapter.
+    #[cfg(feature = "webgpu")]
+    WebGpu,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +53,8 @@ impl InferenceBackend for Ort {
             OrtEp::Cpu => "cpu",
             #[cfg(windows)]
             OrtEp::DirectMl => "directml",
+            #[cfg(feature = "webgpu")]
+            OrtEp::WebGpu => "webgpu",
         }
     }
 
@@ -82,6 +90,22 @@ impl InferenceBackend for Ort {
                     .map_err(e)?
                     .with_execution_providers([ep])
                     .map_err(e)?
+            }
+            #[cfg(feature = "webgpu")]
+            OrtEp::WebGpu => {
+                use ort::ep::{WebGPU, webgpu::DawnBackendType};
+                let dawn = if cfg!(windows) {
+                    DawnBackendType::D3D12
+                } else {
+                    DawnBackendType::Vulkan
+                };
+                let ep = WebGPU::default()
+                    .with_dawn_backend_type(dawn)
+                    .build()
+                    .error_on_failure();
+                builder
+                    .with_execution_providers([ep])
+                    .map_err(|e| load_err(e.to_string()))?
             }
         };
         let session = builder

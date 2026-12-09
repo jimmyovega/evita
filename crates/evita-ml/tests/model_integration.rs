@@ -138,10 +138,16 @@ fn missing_and_wrong_pin_never_reach_the_backend() {
 #[test]
 fn unknown_and_unbuilt_backends_are_clear_errors() {
     let e = BackendKind::parse("tpu").unwrap_err();
-    assert!(e.to_string().contains("cpu, directml, cuda, ncnn"), "{e}");
+    assert!(
+        e.to_string().contains("cpu, directml, webgpu, cuda, ncnn"),
+        "{e}"
+    );
     let mut unbuilt = vec![BackendKind::Cuda, BackendKind::Ncnn];
     if !cfg!(windows) {
         unbuilt.push(BackendKind::DirectMl); // DirectML is Windows-only
+    }
+    if !cfg!(feature = "webgpu") {
+        unbuilt.push(BackendKind::WebGpu);
     }
     for kind in unbuilt {
         let e = kind.create().unwrap_err();

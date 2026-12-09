@@ -4,10 +4,11 @@
 //! Backends receive a [`VerifiedModel`], i.e. bytes whose SHA-256 already matched
 //! the manifest, and load from memory, never from a path (docs/security.md T3).
 //!
-//! Selection: `EVITA_BACKEND` = `cpu` (default) | `directml` | `cuda` | `ncnn`.
-//! Built: `cpu` everywhere (ONNX Runtime), `directml` on Windows. The others
-//! report a clear "not built" error, so the same tests run against any backend
-//! that exists on the machine.
+//! Selection: `EVITA_BACKEND` = `cpu` (default) | `directml` | `webgpu` | `cuda` | `ncnn`.
+//! Built: `cpu` everywhere (ONNX Runtime), `directml` on Windows, `webgpu` with the
+//! `webgpu` cargo feature (ONNX Runtime WebGPU EP: Dawn on Vulkan on Linux). The
+//! others report a clear "not built" error, so the same tests run against any
+//! backend that exists on the machine.
 
 use crate::{
     ort_backend::{Ort, OrtEp},
@@ -21,7 +22,7 @@ pub const BACKEND_ENV: &str = "EVITA_BACKEND";
 #[derive(Debug, Error)]
 pub enum InferError {
     #[error(
-        "unknown inference backend `{0}` (set {BACKEND_ENV} to one of: cpu, directml, cuda, ncnn)"
+        "unknown inference backend `{0}` (set {BACKEND_ENV} to one of: cpu, directml, webgpu, cuda, ncnn)"
     )]
     UnknownBackend(String),
     #[error("inference backend `{0}` is not built into this binary yet; use {BACKEND_ENV}=cpu")]
@@ -64,6 +65,8 @@ pub enum InferError {
 pub enum BackendKind {
     Cpu,
     DirectMl,
+    /// ONNX Runtime WebGPU EP (Dawn); built with the `webgpu` feature.
+    WebGpu,
     Cuda,
     Ncnn,
 }
@@ -73,6 +76,7 @@ impl BackendKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "cpu" => Ok(Self::Cpu),
             "directml" | "dml" => Ok(Self::DirectMl),
+            "webgpu" => Ok(Self::WebGpu),
             "cuda" => Ok(Self::Cuda),
             "ncnn" | "vulkan" => Ok(Self::Ncnn),
             other => Err(InferError::UnknownBackend(other.into())),
@@ -88,6 +92,7 @@ impl BackendKind {
         match self {
             Self::Cpu => "cpu",
             Self::DirectMl => "directml",
+            Self::WebGpu => "webgpu",
             Self::Cuda => "cuda",
             Self::Ncnn => "ncnn",
         }
@@ -99,6 +104,8 @@ impl BackendKind {
             Self::Cpu => Ok(Box::new(Ort(OrtEp::Cpu))),
             #[cfg(windows)]
             Self::DirectMl => Ok(Box::new(Ort(OrtEp::DirectMl))),
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu => Ok(Box::new(Ort(OrtEp::WebGpu))),
             other => Err(InferError::Unsupported(other.name())),
         }
     }
@@ -202,6 +209,7 @@ mod tests {
         assert_eq!(BackendKind::parse("").unwrap(), BackendKind::Cpu);
         assert_eq!(BackendKind::parse(" CPU ").unwrap(), BackendKind::Cpu);
         assert_eq!(BackendKind::parse("dml").unwrap(), BackendKind::DirectMl);
+        assert_eq!(BackendKind::parse("WebGPU").unwrap(), BackendKind::WebGpu);
         assert!(matches!(
             BackendKind::parse("tpu"),
             Err(InferError::UnknownBackend(s)) if s == "tpu"

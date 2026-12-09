@@ -1,6 +1,6 @@
 # ADR-0002: Inference backend
 
-Status: proposed. Decided at the end of the M1 spikes.
+Status: accepted 2026-12-08, provisionally per platform: DirectML on Windows, ONNX Runtime WebGPU (tiled) on Linux, ONNX Runtime CPU as the fallback on both. Re-checked with real models in M3.
 
 ## Hardware
 - **Windows:** RTX 3050 Ti Laptop, 4 GB VRAM, D3D12 / CUDA.
@@ -48,3 +48,32 @@ Findings:
 - Numbers come from `nvidia-smi` device totals (other processes share the GPU), so memory figures are approximate.
 
 **Provisional Windows default: DirectML** (pending real models in M3). CUDA EP not measured: it needs the separate CUDA download variant and the CUDA runtime, and DirectML already meets the targets on this generated workload.
+
+### Vega 10 spike, Linux (2026-12-08)
+`EVITA_BACKEND=webgpu` = ONNX Runtime 1.31 WebGPU EP (Dawn on Vulkan/RADV), built with `cargo … --features webgpu` on `evita-ml`. The feature swaps the downloaded ONNX Runtime for pyke's SHA-pinned `x86_64-unknown-linux-gnu+webgpu` build, which also contains the CPU EP. Registration fails loudly if Dawn finds no adapter. The model-integration harness passes all 8 tests on it. ncnn was measured outside the Rust workspace: `bench/ncnn/ncnn_bench.cpp`, a standalone C++ bench against Arch's `extra/ncnn` 20261020 builds the same conv stack (same xorshift weights, ReLU fused into the conv) and compares against ncnn's own CPU fp32 run.
+
+Ryzen 7 3700U + Radeon Vega 10 (RADV, Mesa 26.3.1, kernel 7.3), 2 GB UMA carve-out, on AC power. Raw output: `bench/results/2026-12-08-omarchy-vega10-inference.txt`. Memory is amdgpu VRAM + GTT in use from sysfs: a device total that includes the desktop, so only the change is meaningful.
+
+| Input | Ch × layers | GFLOP | ORT CPU | ORT WebGPU fp32 | ncnn CPU | ncnn Vulkan fp32 | ncnn Vulkan fp16 |
+|---|---|---|---|---|---|---|---|
+| 512² | 32 × 8 | 29.9 | 318 ms | 149 ms | 514 ms | 167 ms | 113 ms |
+| 1024² | 32 × 8 | 119.6 | 1230 ms | 592 ms | 1741 ms | 667 ms | 386 ms |
+| 2048² | 32 × 8 | 478.4 | 6249 ms | **GPU hang** | — | not run | not run |
+| 1024² | 64 × 12 | 780.3 | 10525 ms | **GPU hang** | — | not run | not run |
+
+| Backend | Load | First run (1024²) | Max drift | GPU memory above baseline (1024²) | Released on drop |
+|---|---|---|---|---|---|
+| ORT WebGPU fp32 | 52–88 ms | 591 ms | 4.7e-9 vs ORT CPU | ~1.0 GiB | yes |
+| ncnn Vulkan fp32 | 350–540 ms | 778 ms | 1.7e-8 vs ncnn CPU | ~1.0 GiB | no, held until the process ends |
+| ncnn Vulkan fp16 | 146–346 ms | 469 ms | 8.2e-5 vs ncnn CPU | ~1.0 GiB | no |
+
+Findings:
+- **GPU hangs on long submissions.** ORT WebGPU at 2048² and at 1024² 64×12 hung the GPU. The kernel logged `ring gfx timeout` against the bench process and reset the gfx ring; the desktop recovered and the process got `VK_ERROR_DEVICE_LOST`. Runs up to 0.6 s were fine. Any GPU inference on the Vega 10 must therefore be tiled so that each run stays short. That applies to every backend and to the wgpu effect kernels too, since the iGPU also drives the display. ncnn wasn't run at the hanging sizes, so whether it splits submissions finely enough is unknown. The safe per-run budget wasn't bracketed further, to avoid more deliberate hangs; M3 tiling work should measure it.
+- **Speed:** both GPU paths are about 2–3× the CPU at fp32. ncnn fp16 (Vega packed math) is about 1.5× faster than either fp32 path, at 8e-5 drift. That drift needs checking against real model tolerances before it's trusted.
+- **Memory:** about 1 GiB above baseline at 1024² × 32 channels on either backend, against a ~1.5 GB budget. That's another reason for tiles of 1024² or smaller. ncnn keeps its Vulkan memory pool after the net is dropped, which goes against the load-one-model-at-a-time plan unless pools are managed explicitly.
+- **Integration cost:** WebGPU reuses the ONNX models, the `ort` code path and the existing seam, so there's no conversion step and no new system dependency. ncnn needs every model converted with pnnx, a Rust FFI layer (our own bindings over ncnn's C API, or a third-party crate to vet), and `ncnn` as a runtime package dependency.
+- **CPU fallback:** the ORT CPU EP is faster than ncnn's CPU path on this machine (1230 vs 1741 ms at 1024²), so CPU stays on ONNX Runtime. ORT CPU timings varied between sessions on this laptop (1230 and 1798 ms at 1024²; 3700U boost and thermals), so treat the CPU column as ±30%.
+
+**Provisional Linux default: ONNX Runtime WebGPU EP, tiled** (pending real models in M3; not on by default in the build yet). ncnn Vulkan fp16 stays the fallback candidate if real models need the extra ~1.5× and pass a drift check; that would mean writing the pnnx conversion and FFI layer then. This reverses the Candidates table's "ncnn primary" for Linux: the measured gap is small, and the integration cost isn't.
+
+**Decision (user, 2026-12-08): accepted.** Linux uses the ONNX Runtime WebGPU EP, tiled so each GPU run stays well under the gfx timeout. Still to do before it's the shipped default: enable the `webgpu` feature in Linux builds (CI and release), add the tiling, and treat a lost device as a per-photo fallback to CPU (M3).

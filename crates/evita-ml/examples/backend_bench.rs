@@ -3,9 +3,13 @@
 //!   cargo run -p evita-ml --release --example backend_bench -- [size] [channels] [layers] [runs]
 //!
 //! Defaults: 1024 px, 32 channels, 8 layers, 10 runs. Prints load time, first-run
-//! latency, median latency and drift against the CPU result. If `nvidia-smi` is on
-//! PATH, also prints dedicated GPU memory in use after each step. No photos and no
+//! latency, median latency and drift against the CPU result. Also prints GPU memory
+//! in use after each step: dedicated memory from `nvidia-smi` if it is on PATH,
+//! otherwise VRAM + GTT from amdgpu's sysfs counters (the Vega 10 iGPU's "VRAM" is
+//! a carve-out of system RAM, and GTT is system RAM it borrows). No photos and no
 //! downloads: the model and input are generated.
+//!
+//! Build with `--features webgpu` to include the ONNX Runtime WebGPU EP.
 
 use evita_ml::{
     BackendKind, Tensor,
@@ -14,6 +18,10 @@ use evita_ml::{
 use std::time::{Duration, Instant};
 
 fn gpu_mem_mib() -> Option<u64> {
+    nvidia_mem_mib().or_else(amdgpu_mem_mib)
+}
+
+fn nvidia_mem_mib() -> Option<u64> {
     let out = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
         .output()
@@ -26,6 +34,31 @@ fn gpu_mem_mib() -> Option<u64> {
         .trim()
         .parse()
         .ok()
+}
+
+/// VRAM + GTT in use, summed over amdgpu devices (device totals: other processes,
+/// including the desktop, share them).
+fn amdgpu_mem_mib() -> Option<u64> {
+    let mut total = None;
+    for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let dev = entry.path().join("device");
+        let read = |f: &str| -> Option<u64> {
+            std::fs::read_to_string(dev.join(f))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        if let (Some(v), Some(g)) = (read("mem_info_vram_used"), read("mem_info_gtt_used")) {
+            *total.get_or_insert(0) += (v + g) >> 20;
+        }
+    }
+    total
 }
 
 fn ms(d: Duration) -> f64 {
@@ -78,6 +111,7 @@ fn main() {
     for kind in [
         BackendKind::Cpu,
         BackendKind::DirectMl,
+        BackendKind::WebGpu,
         BackendKind::Cuda,
         BackendKind::Ncnn,
     ] {

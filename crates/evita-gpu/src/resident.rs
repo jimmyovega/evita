@@ -147,7 +147,10 @@ impl Kernels {
         let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("image"),
             size: u64::from(w) * u64::from(h) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            // COPY_DST: a zero-radius blur is a buffer copy into this image.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         GpuImage {

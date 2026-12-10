@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 sha2 = "0.10"
+log = "0.4"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
 # Pure-Rust decoders only (docs/security.md T1): zune-jpeg, png, tiff, image-webp.

@@ -6,6 +6,7 @@
 mod app;
 mod edits;
 mod export;
+mod logging;
 mod photo;
 mod preview;
 mod privacy;
@@ -29,10 +30,16 @@ fn main() -> eframe::Result {
     if files.iter().any(|f| f == "--help" || f == "-h") {
         println!(
             "evita-app {}: portrait editor.\n\nUsage: evita-app [PHOTOS OR FOLDERS…]\n\n\
-             Environment: EVITA_PROXY_PX (preview size, default 2048), WGPU_BACKEND, WGPU_ADAPTER_NAME.",
-            env!("CARGO_PKG_VERSION")
+             Environment: EVITA_PROXY_PX (preview size, default 2048), WGPU_BACKEND, WGPU_ADAPTER_NAME,\n\
+             EVITA_LOG=debug (verbose log), EVITA_LOG_DIR (log folder).\n\n\
+             Log folder: {}",
+            env!("CARGO_PKG_VERSION"),
+            logging::log_dir().map_or("(none)".into(), |d| d.display().to_string())
         );
         return Ok(());
+    }
+    if let Some(p) = logging::init() {
+        eprintln!("[evita] log file: {}", p.display());
     }
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     if std::env::var_os("WGPU_BACKEND").is_none() {

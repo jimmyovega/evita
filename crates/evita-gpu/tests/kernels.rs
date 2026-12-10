@@ -174,6 +174,35 @@ fn resident_skin_smooth_matches_cpu_with_and_without_mask() {
     }
 }
 
+/// Regression (M2 exploratory): a blur radius that rounds to 0 copies instead
+/// of blurring, and the copy target lacked COPY_DST. wgpu's default handler
+/// panics on that validation error, so the editor crashed on the first slider
+/// move over a small blemish size at preview scale.
+#[test]
+fn resident_zero_radius_blurs_are_valid_copies() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (w, h) = (19u32, 13u32);
+    let img = pattern(w, h);
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    let src = k.upload(ctx, &img);
+    let a = k.box_blur_into(ctx, &mut enc, &src, 0);
+    let b = k.gaussian_into(ctx, &mut enc, &a, 0.1);
+    let sp = evita_gpu::SkinParams {
+        amount: 1.0,
+        texture: 0.8,
+        sigma_fine: 0.2,
+        sigma_coarse: 0.3,
+    };
+    let c = k.skin_smooth_into(ctx, &mut enc, &b, None, sp);
+    let got = k.download(ctx, enc, &c).unwrap();
+    let err = pollster::block_on(scope.pop());
+    assert!(err.is_none(), "GPU validation error: {err:?}");
+    let d = max_diff(&got, &cpu::skin_smooth(&img, None, sp));
+    assert!(d <= 2e-4, "{d}");
+}
+
 #[test]
 fn read_back_returns_the_requested_rectangle() {
     let Some(g) = gpu() else { return };

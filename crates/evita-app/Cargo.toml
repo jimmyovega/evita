@@ -19,6 +19,7 @@ egui-wgpu.workspace = true
 rfd.workspace = true
 winit.workspace = true
 sha2.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true

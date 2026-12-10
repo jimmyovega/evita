@@ -24,9 +24,10 @@ pub fn photo_id(path: &Path) -> String {
     )
 }
 
-/// Write one log line to stderr. Callers pass ids from [`photo_id`], never paths.
+/// Write one log line (stderr and the log file, see `logging`). Callers pass
+/// ids from [`photo_id`], never paths.
 pub fn log(msg: &str) {
-    eprintln!("[evita] {msg}");
+    crate::logging::line(msg);
 }
 
 /// What the system report contains.

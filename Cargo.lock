@@ -1111,6 +1111,7 @@ dependencies = [
  "evita-gpu",
  "evita-io",
  "evita-vision",
+ "log",
  "rfd",
  "sha2",
  "winit",

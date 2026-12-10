@@ -93,6 +93,11 @@ impl EditorApp {
             Some(rs) => {
                 let info = rs.adapter.get_info();
                 let note = format!("{} ({:?})", info.name, info.backend);
+                // wgpu's default handler panics on a validation error. Log it
+                // (the file shows what failed) and keep the editor running.
+                rs.device.on_uncaptured_error(Arc::new(|e| {
+                    privacy::log(&format!("GPU error: {e}"));
+                }));
                 let ctx = evita_gpu::GpuContext::from_parts(
                     rs.device.clone(),
                     rs.queue.clone(),
@@ -337,6 +342,14 @@ impl EditorApp {
         let Some(cur) = self.current.as_mut() else {
             return;
         };
+        crate::logging::debug(|| {
+            format!(
+                "stroke {} ({} points, erase {})",
+                if keep { "kept" } else { "cancelled" },
+                p.stroke.points.len(),
+                p.stroke.erase
+            )
+        });
         cur.preview.end_stroke();
         let e = &mut self.photos[cur.index].edits;
         if keep {
@@ -807,6 +820,16 @@ impl EditorApp {
             }
             let mask = edits.mask(SKIN).cloned().unwrap_or_default();
             let cur = self.current.as_mut().expect("checked");
+            crate::logging::debug(|| {
+                format!(
+                    "stroke start at ({:.3}, {:.3}), radius {:.4}, erase {}, {} strokes so far",
+                    stroke.points[0][0],
+                    stroke.points[0][1],
+                    stroke.radius,
+                    stroke.erase,
+                    mask.strokes.len()
+                )
+            });
             cur.preview.begin_stroke(SKIN, &mask, &stroke);
             cur.preview.extend_stroke(&stroke.points);
             self.painting = Some(Painting {
@@ -956,9 +979,18 @@ impl EditorApp {
         let overlay = (self.show_mask && edits.masked(SKIN)).then_some(SKIN);
         if self.needs_render {
             self.needs_render = false;
+            let t = std::time::Instant::now();
+            crate::logging::debug(|| format!("preview render start: {:?}", edits.ops()));
             if let Err(e) = cur.preview.render(edits.ops(), overlay) {
+                privacy::log(&format!("preview render failed: {e}"));
                 self.error = Some(format!("Preview failed: {e}"));
             }
+            crate::logging::debug(|| {
+                format!(
+                    "preview render done in {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1e3
+                )
+            });
         }
         // Detail: once things have been still for a moment.
         let idle = self.last_interaction.elapsed() > Duration::from_millis(200);
@@ -974,6 +1006,9 @@ impl EditorApp {
             if stale {
                 let mut r = rs.renderer.write();
                 let full = Arc::clone(&cur.loaded.full);
+                crate::logging::debug(|| {
+                    format!("detail render: region {region:?}, scale {scale}")
+                });
                 if let Err(e) =
                     cur.preview
                         .render_detail(&mut r, &full, edits.ops(), region, scale, overlay)

@@ -1072,11 +1072,7 @@ impl eframe::App for EditorApp {
         egui::Panel::bottom("filmstrip")
             .exact_size(photo::THUMB_PX as f32 * 0.6 + 28.0)
             .show(ui, |ui| self.filmstrip(ui));
-        egui::Panel::right("adjust")
-            .default_size(300.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
-            });
+        crate::layout::adjust_panel(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.canvas(ui));

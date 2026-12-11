@@ -79,6 +79,52 @@ mod tests {
         );
     }
 
+    /// M2 exploratory finding: "→" and "←" rendered as empty boxes because
+    /// egui's built-in fonts lack them. Every non-ASCII character in the UI
+    /// source (outside comments) must be in those fonts.
+    #[test]
+    fn ui_text_uses_only_characters_the_fonts_have() {
+        let sources = [
+            ("app.rs", include_str!("app.rs")),
+            ("export.rs", include_str!("export.rs")),
+            ("photo.rs", include_str!("photo.rs")),
+            ("preview.rs", include_str!("preview.rs")),
+            ("privacy.rs", include_str!("privacy.rs")),
+            ("view.rs", include_str!("view.rs")),
+            ("main.rs", include_str!("main.rs")),
+        ];
+        let ctx = egui::Context::default();
+        // One frame loads the default fonts.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("x");
+        });
+        frame.textures_delta.clear();
+        let mut missing = Vec::new();
+        for (file, src) in sources {
+            for (n, line) in src.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                for c in code.chars().filter(|c| !c.is_ascii()) {
+                    for font in [
+                        egui::FontId::proportional(14.0),
+                        egui::FontId::monospace(14.0),
+                    ] {
+                        if !ctx.fonts_mut(|f| f.has_glyph(&font, c)) {
+                            missing.push(format!("{file}:{}: {c:?} ({:?})", n + 1, font.family));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "characters the fonts can't draw:\n{}",
+            missing.join("\n")
+        );
+    }
+
     /// Documents the bug the fixed panel avoids (the M2 layout).
     #[test]
     fn content_sized_panel_moves_the_canvas() {

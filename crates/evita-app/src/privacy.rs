@@ -2,7 +2,7 @@
 //! (#41, docs/security.md T7):
 //! - log lines name photos by a short hash of their path, never by path or
 //!   file name, and never contain pixels;
-//! - the system report (Help → System report) holds versions, GPU and timings
+//! - the system report (Help > System report) holds versions, GPU and timings
 //!   only, is shown in full before it is copied, and attaches no files.
 //!
 //! The app has no network code at all; `cargo xtask check-offline` fails CI if

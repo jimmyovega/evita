@@ -6,6 +6,7 @@
 mod app;
 mod edits;
 mod export;
+mod layout;
 mod logging;
 mod photo;
 mod preview;

@@ -136,7 +136,7 @@ impl EditorApp {
             detail_wanted: None,
             export_rx: None,
             last_export_s: None,
-            status: "Open photos to start (File → Open, or drop files here).".into(),
+            status: "Open photos to start (File > Open, or drop files here).".into(),
             error: None,
             report: None,
         };
@@ -503,7 +503,7 @@ impl EditorApp {
                 if ui.button("System report…").clicked() {
                     self.report = Some(privacy::system_report(&self.report_info()));
                 }
-                ui.label("Shortcuts: B brush · E eraser · H hand · [ ] size · \\ split · M mask · F fit · 1 100% · ← → photos · Esc cancel stroke. Hold Space or use the middle button to pan.");
+                ui.label("Shortcuts: B brush · E eraser · H hand · [ ] size · \\ split · M mask · F fit · 1 100% · Left/Right arrows photos · Esc cancel stroke. Hold Space or use the middle button to pan.");
             });
         });
     }
@@ -694,9 +694,10 @@ impl EditorApp {
                         );
                     }
                     let label = match &p.status {
-                        Status::Failed(_) => "⚠ cannot open".to_owned(),
+                        // Plain characters: egui's built-in fonts have no ⚠ or ●.
+                        Status::Failed(_) => "! cannot open".to_owned(),
                         Status::Loading => "loading…".to_owned(),
-                        _ if p.edits.is_edited() => format!("● {}", p.name),
+                        _ if p.edits.is_edited() => format!("* {}", p.name),
                         _ => p.name.clone(),
                     };
                     painter.text(
@@ -738,7 +739,7 @@ impl EditorApp {
             let msg = match self.selected.map(|s| &self.photos[s].status) {
                 Some(Status::Loading) => "Loading …".to_owned(),
                 Some(Status::Failed(e)) => format!("Cannot open this photo: {e}"),
-                _ => "Open photos with File → Open (Ctrl+O), or drop files or a folder here."
+                _ => "Open photos with File > Open (Ctrl+O), or drop files or a folder here."
                     .to_owned(),
             };
             painter.text(
@@ -1072,11 +1073,7 @@ impl eframe::App for EditorApp {
         egui::Panel::bottom("filmstrip")
             .exact_size(photo::THUMB_PX as f32 * 0.6 + 28.0)
             .show(ui, |ui| self.filmstrip(ui));
-        egui::Panel::right("adjust")
-            .default_size(300.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
-            });
+        crate::layout::adjust_panel(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.canvas(ui));

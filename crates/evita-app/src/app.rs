@@ -70,6 +70,8 @@ pub struct EditorApp {
     show_mask: bool,
     keep_gps: bool,
     needs_render: bool,
+    /// Scroll the filmstrip to the selected photo on the next frame.
+    reveal_selected: bool,
     last_interaction: Instant,
     detail_wanted: Option<(Rect, f32)>,
     export_rx: Option<mpsc::Receiver<export::Finished>>,
@@ -132,6 +134,7 @@ impl EditorApp {
             show_mask: true,
             keep_gps: false,
             needs_render: false,
+            reveal_selected: false,
             last_interaction: Instant::now(),
             detail_wanted: None,
             export_rx: None,
@@ -175,6 +178,7 @@ impl EditorApp {
         }
         self.finish_stroke(true);
         self.selected = Some(index);
+        self.reveal_selected = true;
         let p = &mut self.photos[index];
         p.status = Status::Loading;
         self.loader.push(Job::Open {
@@ -673,8 +677,9 @@ impl EditorApp {
 
     fn filmstrip(&mut self, ui: &mut egui::Ui) {
         let mut pick = None;
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
+        let reveal = std::mem::take(&mut self.reveal_selected);
+        crate::layout::filmstrip_scroll(ui, |ui| {
+            {
                 for (k, p) in self.photos.iter().enumerate() {
                     let size = vec2(photo::THUMB_PX as f32 * 0.6, photo::THUMB_PX as f32 * 0.6);
                     let (rect, resp) =
@@ -714,6 +719,9 @@ impl EditorApp {
                             UiStroke::new(2.0, Color32::from_rgb(90, 160, 255)),
                             egui::StrokeKind::Inside,
                         );
+                        if reveal {
+                            crate::layout::reveal_thumb(&resp);
+                        }
                     }
                     let resp = if let Status::Failed(e) = &p.status {
                         resp.on_hover_text(e)
@@ -724,7 +732,7 @@ impl EditorApp {
                         pick = Some(k);
                     }
                 }
-            });
+            }
         });
         if let Some(k) = pick {
             self.select(k);

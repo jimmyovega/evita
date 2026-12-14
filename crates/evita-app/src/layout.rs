@@ -19,9 +19,79 @@ pub fn adjust_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+/// The filmstrip's horizontal scroll area.
+pub fn filmstrip_scroll(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt("filmstrip")
+        .show(ui, |ui| {
+            ui.horizontal(add);
+        });
+}
+
+/// Scroll the filmstrip just enough to show `thumb`.
+///
+/// M2 exploratory finding: with more photos than fit, the arrow keys moved
+/// the selection past the edge of the strip and out of sight.
+pub fn reveal_thumb(thumb: &egui::Response) {
+    thumb.scroll_to_me(None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lay out a strip of `n` thumbnails, revealing `selected` if `follow`,
+    /// and return whether the selected thumbnail is fully inside the view.
+    fn strip_shows(ctx: &egui::Context, n: usize, selected: usize, follow: bool) -> bool {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut visible = false;
+        // Scrolling is animated: step the clock so it can finish.
+        let t0 = ctx.input(|i| i.time);
+        for step in 1..=4 {
+            let raw = egui::RawInput {
+                time: Some(t0 + f64::from(step)),
+                ..raw.clone()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                filmstrip_scroll(ui, |ui| {
+                    for k in 0..n {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(120.0, 90.0), egui::Sense::click());
+                        if k == selected {
+                            if follow {
+                                reveal_thumb(&resp);
+                            }
+                            visible = ui.clip_rect().contains_rect(rect);
+                        }
+                    }
+                });
+            });
+            frame.textures_delta.clear();
+        }
+        visible
+    }
+
+    #[test]
+    fn filmstrip_follows_the_selected_photo() {
+        let ctx = egui::Context::default();
+        // Step through 60 photos like the arrow keys do, then back again.
+        for k in (0..60).chain((0..60).rev()) {
+            assert!(strip_shows(&ctx, 60, k, true), "photo {k} is out of view");
+        }
+    }
+
+    /// Documents the bug: without revealing, a far photo stays out of view.
+    #[test]
+    fn filmstrip_without_reveal_leaves_far_photos_hidden() {
+        let ctx = egui::Context::default();
+        assert!(!strip_shows(&ctx, 60, 45, false));
+    }
 
     /// Lay out one frame with `value` in a slider-like row and return the
     /// rect left over for the canvas.

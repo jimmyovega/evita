@@ -5,6 +5,7 @@
 //!   check-unsafe   enforce the unsafe-code policy (forbid outside FFI crates)
 //!   unsafe-crates  list crates that contain unsafe code (CI runs Miri on them)
 //!   gate-smoke     run the real-photo gate checks locally and print a summary table ([--keep])
+//!   gate-ui        drive the editor through the scripted missions and print a summary table ([--software] [--photos DIR] [--big N])
 //!   check-offline  fail if the app or CLI depends on an HTTP/TLS/socket crate (#41)
 //!   fuzz           run every cargo-fuzz target in parallel, keep minimised crashes ([--secs N] [--targets a,b])
 #![forbid(unsafe_code)]
@@ -19,6 +20,7 @@ use std::{
 mod fixtures;
 mod fuzz;
 mod gate_smoke;
+mod gate_ui;
 mod offline;
 mod unsafe_policy;
 
@@ -35,6 +37,10 @@ fn main() -> Result<()> {
         "gate-smoke" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return gate_smoke::run(&root(), &rest);
+        }
+        "gate-ui" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return gate_ui::run(&root(), &rest);
         }
         "fuzz" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -55,7 +61,7 @@ fn main() -> Result<()> {
         "verify-models" => verify(&manifest, &cache),
         _ => {
             eprintln!(
-                "usage: cargo xtask <fetch-models|verify-models|fetch-fixtures|check-unsafe|check-offline|unsafe-crates|gate-smoke|fuzz>"
+                "usage: cargo xtask <fetch-models|verify-models|fetch-fixtures|check-unsafe|check-offline|unsafe-crates|gate-smoke|gate-ui|fuzz>"
             );
             std::process::exit(2);
         }

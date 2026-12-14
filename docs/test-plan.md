@@ -46,7 +46,15 @@ Quality metrics are reported **per group** to catch bias. Private/personal photo
 
 ## Milestone exit gate (after every milestone)
 1. **Demo build** — CI publishes pre-release `v0.<M>.0-explore` (Windows zip + Linux tarball) with a "What to try" note.
-2. **Charter-based exploratory session** — first run `cargo xtask gate-smoke` on each machine and paste its table into the charter's session notes; then follow `docs/explore/M<n>.md` (from `TEMPLATE.md`) on Windows and Omarchy, including a side-by-side visual comparison with Evoto (licensed copy; nothing copied).
+2. **Charter-based exploratory session** — first run `cargo xtask gate-smoke` and `cargo xtask gate-ui` on each machine and paste their tables into the charter's session notes; then follow `docs/explore/M<n>.md` (from `TEMPLATE.md`), including a side-by-side visual comparison with Evoto (licensed copy; nothing copied).
+   - **Windows track:** the user runs the missions by hand.
+   - **Linux track, from M2 on: automated.** A Claude session on Omarchy:
+     1. pulls `main`;
+     2. runs `gate-smoke`, then `gate-ui --photos tests/fixtures/private` and `gate-hyprland` (#93);
+     3. reviews the app logs;
+     4. writes an aggregate report in the charter's session notes and in Notion (counts, timings and pass/fail only; never file names or pixels).
+
+     It flags anything a script can't judge as **needs your eyes**. The user signs off from the report, without a hands-on session.
 3. **Capture findings** — GitHub issues labelled `exploratory` (template provided) with severity, steps, crops, and the in-app report bundle.
 4. **Test-gap review** — each exploratory bug gets a regression test; new edge cases appended below under "Added after M<n>".
 5. **Retro & sign-off** — perf vs targets, reprioritise next milestone, update ADRs/CLAUDE.md, user signs off.
@@ -72,3 +80,28 @@ From the Windows M1 exploratory session (`docs/explore/M1.md`). Regression tests
 - Run at the start of every gate on both machines; paste the table into the charter's session notes.
 
 **Stays manual (exploratory):** visual judgement against the originals, battery and power states, driver and hardware quirks, and the side-by-side comparison with Evoto from M2 on.
+
+### Added after M2
+From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #82 and #87 landed with their fixes.
+
+**Scripted missions (`cargo xtask gate-ui`, #84; in `crates/evita-app/src/gate_ui.rs`):**
+- They drive the real `EditorApp` through egui_kittest: clicks, slider drags, brush strokes and keys, with no window, on a wgpu device.
+- `cargo test` runs them on a software adapter (WARP/lavapipe) with synthetic photos, in CI too.
+- `cargo xtask gate-ui` runs them in release on the machine's GPU and prints a table for the charter. `--photos <folder>` runs the big-folder mission on your own photos (aggregates only); `--software` matches CI.
+
+| Mission | Checks | Catches |
+|---|---|---|
+| layout | every slider swept end to end; the canvas never moves | #82 |
+| preview-scale | blemish size 2 px at a small proxy scale; no GPU validation error, no error dialog | #81 |
+| history | 20 edits, undo ×10, a new edit clears redo, History clicks, per-photo history across switching, Ctrl+Z mid-stroke | Mission 3 |
+| brush | slow, fast, dab, erase and 100 % strokes; painted size = brush size; the live preview equals the committed stroke | #80 |
+| export-gps | GPS stripped by default and kept when ticked; the edit is in the export; no leftover files; System report has no paths | Mission 5 |
+| big-folder | thumbnails, click-to-ready times, the filmstrip follows the arrow keys | #87, #88 timings |
+
+Each mission was checked against its bug: putting #80, #81, #82 or #87 back makes it fail.
+
+**Not yet scripted:**
+- Hyprland window management and scaling (#93).
+- Quitting with an export running.
+- Pen pressure.
+- Preview-vs-export pixel agreement (GPU = CPU parity is already in CI).

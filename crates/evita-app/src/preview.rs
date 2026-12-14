@@ -95,7 +95,10 @@ impl DisplayTex {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC: the scripted missions read the preview back.
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
@@ -106,6 +109,48 @@ impl DisplayTex {
             id,
             size: [w, h],
         }
+    }
+
+    /// Read the texture back as tightly packed RGBA8 rows (missions only).
+    #[cfg(test)]
+    pub fn read(&self, sh: &Shared) -> Vec<u8> {
+        let [w, h] = self.size;
+        let row = (w * 4).div_ceil(256) * 256;
+        let dev = &sh.ctx.device;
+        let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview readback"),
+            size: u64::from(row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            self._tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        sh.ctx.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map preview readback"));
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let data = slice.get_mapped_range().expect("mapped readback");
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let s = (y * row) as usize;
+            out.extend_from_slice(&data[s..s + (w * 4) as usize]);
+        }
+        out
     }
 
     /// Free after this frame is drawn (see [`Retired`]).
@@ -208,6 +253,12 @@ impl Preview {
         if let Some(d) = self.detail {
             d.tex.retire(&sh);
         }
+    }
+
+    /// The GPU state this preview uses (missions only).
+    #[cfg(test)]
+    pub fn shared(&self) -> &Shared {
+        &self.sh
     }
 
     fn frame(&self) -> Frame {

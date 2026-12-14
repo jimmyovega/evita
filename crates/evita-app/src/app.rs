@@ -14,9 +14,29 @@ use egui::{
 use evita_core::Stroke;
 use std::{
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+#[path = "gate_ui.rs"]
+mod gate_ui;
+
+/// wgpu validation errors seen since start (logged, not fatal; see #81).
+pub(crate) static GPU_ERRORS: AtomicUsize = AtomicUsize::new(0);
+
+/// What the last frame laid out, for the scripted missions (`gate_ui`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Probe {
+    /// The canvas rectangle.
+    pub canvas: Option<Rect>,
+    /// Whether the selected thumbnail was fully inside the filmstrip's view.
+    pub selected_thumb_visible: Option<bool>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -79,6 +99,7 @@ pub struct EditorApp {
     status: String,
     error: Option<String>,
     report: Option<String>,
+    probe: Probe,
 }
 
 impl std::fmt::Debug for EditorApp {
@@ -98,6 +119,7 @@ impl EditorApp {
                 // wgpu's default handler panics on a validation error. Log it
                 // (the file shows what failed) and keep the editor running.
                 rs.device.on_uncaptured_error(Arc::new(|e| {
+                    GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
                     privacy::log(&format!("GPU error: {e}"));
                 }));
                 let ctx = evita_gpu::GpuContext::from_parts(
@@ -142,6 +164,7 @@ impl EditorApp {
             status: "Open photos to start (File > Open, or drop files here).".into(),
             error: None,
             report: None,
+            probe: Probe::default(),
         };
         app.add_paths(files);
         app
@@ -325,6 +348,16 @@ impl EditorApp {
             dlg = dlg.set_directory(dir);
         }
         let Some(out) = dlg.save_file() else { return };
+        self.export_to(ctx, out);
+    }
+
+    /// Export the current photo to `out` in the background.
+    fn export_to(&mut self, ctx: &egui::Context, out: PathBuf) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let Some(cur) = &self.current else { return };
+        let p = &self.photos[cur.index];
         let req = export::Request {
             source: p.path.clone(),
             out,
@@ -713,6 +746,8 @@ impl EditorApp {
                         Color32::LIGHT_GRAY,
                     );
                     if self.selected == Some(k) {
+                        self.probe.selected_thumb_visible =
+                            Some(ui.clip_rect().contains_rect(img_rect));
                         painter.rect_stroke(
                             img_rect,
                             2.0,
@@ -741,6 +776,7 @@ impl EditorApp {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (canvas, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        self.probe.canvas = Some(canvas);
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 0.0, Color32::from_gray(24));
         let Some(cur) = self.current.as_ref() else {

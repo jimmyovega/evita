@@ -107,7 +107,7 @@ impl EditorApp {
                     rs.device.limits(),
                 );
                 let kernels = evita_gpu::Kernels::new(&ctx);
-                (Some(Arc::new(Shared { ctx, kernels })), note)
+                (Some(Arc::new(Shared::new(ctx, kernels))), note)
             }
             None => (None, "no GPU".into()),
         };
@@ -229,7 +229,7 @@ impl EditorApp {
                         continue;
                     };
                     if let Some(old) = self.current.take() {
-                        old.preview.free(r);
+                        old.preview.free();
                     }
                     let preview = Preview::new(sh, r, &loaded.proxy, dims);
                     self.current = Some(Current {
@@ -1051,6 +1051,10 @@ impl eframe::App for EditorApp {
         {
             let rs = frame.wgpu_render_state();
             let mut guard = rs.map(|r| r.renderer.write());
+            // Last frame has been drawn: textures retired during it can go.
+            if let (Some(sh), Some(r)) = (&self.gpu, guard.as_deref_mut()) {
+                sh.free_retired(r);
+            }
             self.poll_jobs(&ctx, guard.as_deref_mut());
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {

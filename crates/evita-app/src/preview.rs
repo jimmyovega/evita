@@ -19,9 +19,52 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 pub struct Shared {
     pub ctx: GpuContext,
     pub kernels: Kernels,
+    /// Display textures waiting to be freed at the start of the next frame.
+    pub retired: Retired<DisplayTex>,
+}
+
+/// Things that must outlive the frame that last drew them.
+///
+/// M2 exploratory finding ("Missing texture" warnings, a one-frame blank
+/// flicker): the canvas painted the old detail texture, then the render
+/// step freed it in the same frame, before egui drew the frame. Retired
+/// textures are now freed only when the next frame starts.
+#[derive(Debug)]
+pub struct Retired<T>(std::sync::Mutex<Vec<T>>);
+
+impl<T> Default for Retired<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+}
+
+impl<T> Retired<T> {
+    pub fn push(&self, t: T) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(t);
+    }
+
+    /// Everything retired so far. Call at the start of a frame only.
+    pub fn take(&self) -> Vec<T> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
 }
 
 impl Shared {
+    pub fn new(ctx: GpuContext, kernels: Kernels) -> Self {
+        Self {
+            ctx,
+            kernels,
+            retired: Retired::default(),
+        }
+    }
+
+    /// Free textures retired during earlier frames (which egui has drawn).
+    pub fn free_retired(&self, renderer: &mut egui_wgpu::Renderer) {
+        for t in self.retired.take() {
+            renderer.free_texture(&t.id);
+        }
+    }
+
     pub fn gpu(&self) -> Gpu<'_> {
         Gpu {
             ctx: &self.ctx,
@@ -65,8 +108,9 @@ impl DisplayTex {
         }
     }
 
-    pub fn free(self, renderer: &mut egui_wgpu::Renderer) {
-        renderer.free_texture(&self.id);
+    /// Free after this frame is drawn (see [`Retired`]).
+    fn retire(self, sh: &Shared) {
+        sh.retired.push(self);
     }
 }
 
@@ -156,11 +200,13 @@ impl Preview {
         }
     }
 
-    pub fn free(self, renderer: &mut egui_wgpu::Renderer) {
-        self.before.free(renderer);
-        self.after.free(renderer);
+    /// Release the textures once the current frame has been drawn.
+    pub fn free(self) {
+        let sh = Arc::clone(&self.sh);
+        self.before.retire(&sh);
+        self.after.retire(&sh);
         if let Some(d) = self.detail {
-            d.tex.free(renderer);
+            d.tex.retire(&sh);
         }
     }
 
@@ -353,7 +399,8 @@ impl Preview {
         let tex = match self.detail.take() {
             Some(d) if d.tex.size == [cw, ch] => d.tex,
             Some(d) => {
-                d.tex.free(renderer);
+                // The canvas already painted it this frame: free it later.
+                d.tex.retire(&sh);
                 DisplayTex::new(&sh, renderer, cw, ch)
             }
             None => DisplayTex::new(&sh, renderer, cw, ch),
@@ -421,6 +468,23 @@ fn live_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression for the "Missing texture" flicker: a texture retired
+    /// during a frame stays alive until the next frame takes it.
+    #[test]
+    fn retired_textures_outlive_the_frame_that_drew_them() {
+        let bin = Retired::default();
+        let alive = Arc::new(());
+        // Frame N: the canvas paints it, then the render step replaces it.
+        bin.push(Arc::clone(&alive));
+        assert_eq!(Arc::strong_count(&alive), 2, "freed during frame N");
+        // Frame N+1 starts: now it may go.
+        let freed = bin.take();
+        assert_eq!(freed.len(), 1);
+        drop(freed);
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert!(bin.take().is_empty(), "each texture is freed once");
+    }
 
     fn stroke(erase: bool, points: Vec<[f32; 2]>) -> Stroke {
         Stroke {

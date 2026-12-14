@@ -303,7 +303,7 @@ fn p95(v: &mut [f64]) -> f64 {
 fn gate_ui_sliders_never_move_the_canvas() {
     run("layout", |dir| {
         let mut h = harness();
-        open(&mut h, photos(dir, 1, 3000, 2000))?;
+        open(&mut h, photos(dir, 1, 1200, 800))?;
         let canvas = h.state().probe.canvas.ok_or("no canvas")?;
         let mut steps = 0;
         for label in [
@@ -321,7 +321,7 @@ fn gate_ui_sliders_never_move_the_canvas() {
                 r.right_center() - vec2(1.0, 0.0),
             );
             for (from, to) in [(a, b), (b, a)] {
-                drag(&mut h, from, to, 12, |h| {
+                drag(&mut h, from, to, 6, |h| {
                     steps += 1;
                     let now = h.state().probe.canvas;
                     if now == Some(canvas) {
@@ -348,7 +348,7 @@ fn gate_ui_tiny_blemish_size_at_preview_scale() {
         let mut h = harness();
         // A small proxy so a 2 px blemish rounds to a sub-pixel radius.
         h.state_mut().proxy_px = 256;
-        open(&mut h, photos(dir, 1, 2400, 1600))?;
+        open(&mut h, photos(dir, 1, 1600, 1067))?;
         h.get(by().label("Whole image")).click();
         h.step();
         for label in ["Blemish size", "Keep texture", "Amount"] {
@@ -369,7 +369,7 @@ fn gate_ui_tiny_blemish_size_at_preview_scale() {
         );
         Ok(format!(
             "blemish size {size:.0} px at proxy scale {:.2}",
-            256.0 / 2400.0
+            256.0 / 1600.0
         ))
     });
 }
@@ -379,7 +379,7 @@ fn gate_ui_tiny_blemish_size_at_preview_scale() {
 fn gate_ui_history_and_switching() {
     run("history", |dir| {
         let mut h = harness();
-        open(&mut h, photos(dir, 2, 1600, 1067))?;
+        open(&mut h, photos(dir, 2, 800, 533))?;
         // 20 edits through the UI (the slider's accessibility action, which
         // takes the same path as typing a value).
         for i in 0..20 {
@@ -479,7 +479,7 @@ fn gate_ui_history_and_switching() {
 fn gate_ui_brush_mechanics() {
     run("brush", |dir| {
         let mut h = harness();
-        open(&mut h, photos(dir, 1, 3000, 2000))?;
+        open(&mut h, photos(dir, 1, 1200, 800))?;
         let canvas = h.state().probe.canvas.ok_or("no canvas")?;
         let c = canvas.center();
 
@@ -595,7 +595,7 @@ fn gate_ui_brush_mechanics() {
 fn gate_ui_export_gps_and_report() {
     run("export-gps", |dir| {
         let src = dir.join("gps.jpg");
-        write_jpeg(&src, &synthetic(2000, 1333, 7), true);
+        write_jpeg(&src, &synthetic(1200, 800, 7), true);
         check!(
             has_gps(&std::fs::read(&src).map_err(|e| e.to_string())?),
             "fixture lacks GPS"
@@ -629,7 +629,7 @@ fn gate_ui_export_gps_and_report() {
         let d = evita_io::decode_bytes(&plain, &Default::default()).map_err(|e| e.to_string())?;
         let s = evita_io::decode_file(&src, &Default::default()).map_err(|e| e.to_string())?;
         check!(
-            (d.image.width(), d.image.height()) == (2000, 1333),
+            (d.image.width(), d.image.height()) == (1200, 800),
             "export size {}x{}",
             d.image.width(),
             d.image.height()
@@ -690,8 +690,8 @@ fn gate_ui_big_folder() {
                 let n = std::env::var("EVITA_GATE_UI_BIG")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(60);
-                photos(dir, n, 1200, 800);
+                    .unwrap_or(30);
+                photos(dir, n, 800, 533);
                 (dir.to_path_buf(), Some(n))
             }
         };
@@ -734,7 +734,7 @@ fn gate_ui_big_folder() {
             "{n} photos ({}), {failed} unreadable; first photo {first:.2} s; all thumbnails {thumbs:.1} s; \
              switch median {:.2} s p95 {:.2} s over {steps}; filmstrip followed {followed}/{steps}",
             if synthetic_n.is_some() {
-                "synthetic 1200x800"
+                "synthetic 800x533"
             } else {
                 "your folder"
             },

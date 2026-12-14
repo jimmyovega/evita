@@ -16,11 +16,19 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn run(exe: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(exe)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap()
+    // Linux: a binary we just copied can still be open for writing in a child
+    // that another test thread forked meanwhile; exec then fails with
+    // "Text file busy" (ETXTBSY) until that child execs. Retry briefly.
+    let mut tries = 0;
+    loop {
+        match Command::new(exe).args(args).current_dir(cwd).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r.unwrap(),
+        }
+    }
 }
 
 fn text(b: &[u8]) -> String {

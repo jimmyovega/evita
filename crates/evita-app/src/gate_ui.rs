@@ -1,0 +1,745 @@
+//! Scripted exploratory missions (#84): drive the real editor with egui_kittest,
+//! with no window, on a real or software GPU.
+//!
+//! The missions run in `cargo test` (software GPU, synthetic photos) and in
+//! `cargo xtask gate-ui` (release build, the machine's real GPU), which prints
+//! the aggregate table for the charter.
+//!
+//! Environment:
+//! - `EVITA_GATE_GPU=hardware`: use the real GPU (default: prefer a software
+//!   adapter, like CI).
+//! - `EVITA_GATE_UI_REPORT=<file>`: append one line per mission (name, result,
+//!   aggregate numbers). Never file names, paths or pixels.
+//! - `EVITA_GATE_UI_PHOTOS=<folder>`: run the big-folder mission on this folder
+//!   instead of synthetic photos (e.g. `tests/fixtures/private`, local only).
+//! - `EVITA_GATE_UI_BIG=<n>`: number of synthetic photos for that mission.
+
+use super::*;
+use egui::accesskit::Role;
+use egui_kittest::{
+    Harness,
+    kittest::{Queryable, by},
+};
+use evita_core::ImageF32;
+use evita_gpu::wgpu;
+use evita_io::{EncodeOptions, ExifPolicy, OutFormat};
+use std::path::Path;
+
+type H = Harness<'static, EditorApp>;
+
+/// The GPU adapter the missions ran on (name and backend; no personal data).
+static ADAPTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+type Res = Result<String, String>;
+
+macro_rules! check {
+    ($c:expr, $($m:tt)+) => {
+        let ok: bool = $c;
+        if !ok {
+            return Err(format!($($m)+));
+        }
+    };
+}
+
+// ---------------------------------------------------------------- harness
+
+fn wgpu_setup() -> egui_wgpu::WgpuSetup {
+    let hardware = std::env::var("EVITA_GATE_GPU").is_ok_and(|v| v == "hardware");
+    let mut s = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        s.instance_descriptor.backends = if cfg!(windows) {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::VULKAN
+        };
+    }
+    if hardware {
+        s.power_preference = wgpu::PowerPreference::HighPerformance;
+    } else {
+        // Like CI: a software adapter if there is one.
+        s.native_adapter_selector = Some(Arc::new(|adapters, _| {
+            let mut v: Vec<_> = adapters.iter().collect();
+            v.sort_by_key(|a| match a.get_info().device_type {
+                wgpu::DeviceType::Cpu => 0,
+                wgpu::DeviceType::DiscreteGpu => 1,
+                _ => 2,
+            });
+            v.first()
+                .map(|a| (*a).clone())
+                .ok_or_else(|| "no GPU adapter".to_owned())
+        }));
+    }
+    // Same as the app: the image pipeline needs the adapter's real limits.
+    s.device_descriptor = Arc::new(|adapter: &wgpu::Adapter| wgpu::DeviceDescriptor {
+        label: Some("evita gate-ui"),
+        required_limits: adapter.limits(),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    });
+    egui_wgpu::WgpuSetup::CreateNew(s)
+}
+
+fn harness() -> H {
+    Harness::builder()
+        .with_size(vec2(1400.0, 900.0))
+        .wgpu_setup(wgpu_setup())
+        .build_eframe(|cc| {
+            let app = EditorApp::new(cc, Vec::new());
+            let _ = ADAPTER.set(app.gpu_note.clone());
+            app
+        })
+}
+
+/// Step frames until `cond` holds; returns how long it took.
+fn wait(
+    h: &mut H,
+    what: &str,
+    secs: f64,
+    cond: impl Fn(&EditorApp) -> bool,
+) -> Result<f64, String> {
+    let t = Instant::now();
+    loop {
+        h.step();
+        if let Some(e) = &h.state().error {
+            return Err(format!("{what}: the app showed an error: {e}"));
+        }
+        if cond(h.state()) {
+            return Ok(t.elapsed().as_secs_f64());
+        }
+        if t.elapsed().as_secs_f64() > secs {
+            return Err(format!("{what}: not done after {secs} s"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn ready(app: &EditorApp, index: usize) -> bool {
+    app.current.as_ref().is_some_and(|c| c.index == index) && !app.needs_render
+}
+
+fn open(h: &mut H, paths: Vec<PathBuf>) -> Result<f64, String> {
+    h.state_mut().add_paths(paths);
+    wait(h, "open the first photo", 120.0, |a| ready(a, 0))
+}
+
+/// A slider by its label (not the label widget next to it).
+fn slider_rect(h: &H, label: &str) -> Rect {
+    h.get(by().role(Role::Slider).label(label)).rect()
+}
+
+/// Press at `from`, move to `to` in `steps`, calling `each` after every frame
+/// of the move, then release.
+fn drag(
+    h: &mut H,
+    from: Pos2,
+    to: Pos2,
+    steps: usize,
+    mut each: impl FnMut(&mut H) -> Result<(), String>,
+) -> Result<(), String> {
+    h.hover_at(from);
+    h.step();
+    h.drag_at(from);
+    h.step();
+    for i in 1..=steps {
+        h.hover_at(from.lerp(to, i as f32 / steps as f32));
+        h.step();
+        each(h)?;
+    }
+    h.drop_at(to);
+    h.step();
+    Ok(())
+}
+
+fn history(app: &EditorApp) -> (Vec<String>, Vec<String>) {
+    let e = &app.photos[app.current.as_ref().expect("a photo is open").index].edits;
+    (e.history().to_vec(), e.redo_history().cloned().collect())
+}
+
+/// Record the mission's outcome (aggregate numbers only) and fail the test
+/// if it failed.
+fn finish(name: &str, gpu_errors_before: usize, r: Res) {
+    let errors = GPU_ERRORS.load(Ordering::Relaxed) - gpu_errors_before;
+    let r = r.and_then(|s| {
+        if errors == 0 {
+            Ok(s)
+        } else {
+            Err(format!("{errors} GPU validation error(s); {s}"))
+        }
+    });
+    let gpu = ADAPTER.get().map_or("-", String::as_str);
+    let line = match &r {
+        Ok(s) => format!("{name}\tpass\t{s}\t{gpu}"),
+        Err(e) => format!("{name}\tFAIL\t{e}\t{gpu}"),
+    };
+    eprintln!("[gate-ui] {line}");
+    if let Some(p) = std::env::var_os("EVITA_GATE_UI_REPORT") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    if let Err(e) = r {
+        panic!("mission {name} failed: {e}");
+    }
+}
+
+fn run(name: &str, mission: impl FnOnce(&Path) -> Res) {
+    let dir = std::env::temp_dir().join(format!("evita-gate-ui-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let before = GPU_ERRORS.load(Ordering::Relaxed);
+    let r = mission(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    finish(name, before, r);
+}
+
+// ---------------------------------------------------------------- photos
+
+/// GPS latitude seconds value written into the synthetic EXIF (4512/100).
+const GPS_MARK: u32 = 4512;
+
+/// EXIF with Orientation=1 and a GPS latitude (same layout as evita-io's tests).
+fn exif_with_gps() -> Vec<u8> {
+    let mut b = Vec::new();
+    let le16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+    let le32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    b.extend_from_slice(b"II");
+    le16(&mut b, 42);
+    le32(&mut b, 8);
+    le16(&mut b, 2);
+    for (tag, ty, count, val) in [(0x0112u16, 3u16, 1u32, 1u32), (0x8825, 4, 1, 38)] {
+        le16(&mut b, tag);
+        le16(&mut b, ty);
+        le32(&mut b, count);
+        le32(&mut b, val);
+    }
+    le32(&mut b, 0);
+    le16(&mut b, 1);
+    le16(&mut b, 2); // GPSLatitude
+    le16(&mut b, 5);
+    le32(&mut b, 3);
+    le32(&mut b, 56);
+    le32(&mut b, 0);
+    for v in [52u32, 1, 31, 1, GPS_MARK, 100] {
+        le32(&mut b, v);
+    }
+    b
+}
+
+fn has_gps(bytes: &[u8]) -> bool {
+    let m = GPS_MARK.to_le_bytes();
+    bytes.windows(4).any(|w| w == m)
+}
+
+/// A synthetic "portrait": smooth gradient, a skin-toned disc and fine noise.
+fn synthetic(w: u32, h: u32, seed: u32) -> ImageF32 {
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    let (cx, cy, r) = (w as f32 * 0.5, h as f32 * 0.45, h as f32 * 0.3);
+    let mut s = seed.wrapping_mul(2_654_435_761).max(1);
+    for y in 0..h {
+        for x in 0..w {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let n = (s % 1000) as f32 / 1000.0 * 0.06 - 0.03;
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt() / r;
+            let skin = (1.0 - d).clamp(0.0, 1.0).min(0.2) * 5.0;
+            let bg = [0.15 + 0.3 * fx, 0.2 + 0.2 * fy, 0.3];
+            let tone = [0.78, 0.55, 0.45];
+            for c in 0..3 {
+                px.push((bg[c] * (1.0 - skin) + tone[c] * skin + n).clamp(0.0, 1.0));
+            }
+            px.push(1.0);
+        }
+    }
+    ImageF32::from_raw(w, h, px).expect("valid size")
+}
+
+fn write_jpeg(path: &Path, img: &ImageF32, gps: bool) {
+    let opts = EncodeOptions {
+        exif: if gps {
+            ExifPolicy::KeepAll
+        } else {
+            ExifPolicy::Drop
+        },
+        source_exif: gps.then(exif_with_gps),
+    };
+    let (bytes, _) =
+        evita_io::encode(img, OutFormat::Jpeg { quality: 92 }, &opts).expect("encode JPEG");
+    std::fs::write(path, bytes).expect("write JPEG");
+}
+
+fn photos(dir: &Path, n: usize, w: u32, h: u32) -> Vec<PathBuf> {
+    (0..n)
+        .map(|i| {
+            let p = dir.join(format!("p{i:03}.jpg"));
+            write_jpeg(&p, &synthetic(w, h, i as u32 + 1), false);
+            p
+        })
+        .collect()
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
+fn p95(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get((v.len().saturating_sub(1)) * 95 / 100)
+        .copied()
+        .unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------- missions
+
+/// Layout stability (#82): sweeping every slider end to end never moves the
+/// canvas.
+#[test]
+fn gate_ui_sliders_never_move_the_canvas() {
+    run("layout", |dir| {
+        let mut h = harness();
+        open(&mut h, photos(dir, 1, 1200, 800))?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        let mut steps = 0;
+        for label in [
+            "Exposure",
+            "Amount",
+            "Blemish size",
+            "Keep texture",
+            "Size",
+            "Hardness",
+            "Opacity",
+        ] {
+            let r = slider_rect(&h, label);
+            let (a, b) = (
+                r.left_center() + vec2(1.0, 0.0),
+                r.right_center() - vec2(1.0, 0.0),
+            );
+            for (from, to) in [(a, b), (b, a)] {
+                drag(&mut h, from, to, 6, |h| {
+                    steps += 1;
+                    let now = h.state().probe.canvas;
+                    if now == Some(canvas) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "dragging {label} moved the canvas: {now:?} vs {canvas:?}"
+                        ))
+                    }
+                })?;
+            }
+        }
+        Ok(format!(
+            "7 sliders swept both ways, {steps} frames, canvas fixed"
+        ))
+    });
+}
+
+/// Small blur radii at preview scale (#81): no GPU validation errors, no
+/// error dialog.
+#[test]
+fn gate_ui_tiny_blemish_size_at_preview_scale() {
+    run("preview-scale", |dir| {
+        let mut h = harness();
+        // A small proxy so a 2 px blemish rounds to a sub-pixel radius.
+        h.state_mut().proxy_px = 256;
+        open(&mut h, photos(dir, 1, 1600, 1067))?;
+        h.get(by().label("Whole image")).click();
+        h.step();
+        for label in ["Blemish size", "Keep texture", "Amount"] {
+            let r = slider_rect(&h, label);
+            drag(
+                &mut h,
+                r.right_center(),
+                r.left_center() + vec2(1.0, 0.0),
+                6,
+                |_| Ok(()),
+            )?;
+        }
+        wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        let size = h.state().photos[0].edits.param(SKIN, "size");
+        check!(
+            size <= 2.5,
+            "blemish size didn't reach the minimum ({size})"
+        );
+        Ok(format!(
+            "blemish size {size:.0} px at proxy scale {:.2}",
+            256.0 / 1600.0
+        ))
+    });
+}
+
+/// History and switching (Mission 3).
+#[test]
+fn gate_ui_history_and_switching() {
+    run("history", |dir| {
+        let mut h = harness();
+        open(&mut h, photos(dir, 2, 800, 533))?;
+        // 20 edits through the UI (the slider's accessibility action, which
+        // takes the same path as typing a value).
+        for i in 0..20 {
+            let ev = if i % 2 == 0 { 0.1 } else { -0.1 } * (1 + i / 2) as f64;
+            h.get(by().role(Role::Slider).label("Exposure"))
+                .set_value_accesskit(ev);
+            h.step();
+        }
+        let (done, _) = history(h.state());
+        check!(
+            done.len() == 20,
+            "20 edits made {} history steps",
+            done.len()
+        );
+
+        for _ in 0..10 {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+            h.step();
+        }
+        let (done, redo) = history(h.state());
+        check!(
+            done.len() == 10 && redo.len() == 10,
+            "undo x10: {} done, {} redo",
+            done.len(),
+            redo.len()
+        );
+
+        h.get(by().role(Role::Slider).label("Exposure"))
+            .set_value_accesskit(1.5);
+        h.step();
+        let (done, redo) = history(h.state());
+        check!(
+            done.len() == 11 && redo.is_empty(),
+            "a new edit after undo must clear redo ({} redo)",
+            redo.len()
+        );
+
+        h.get(by().label("Original")).click();
+        h.step();
+        let (done, redo) = history(h.state());
+        check!(
+            done.is_empty() && redo.len() == 11,
+            "clicking Original: {} done, {} redo",
+            done.len(),
+            redo.len()
+        );
+
+        // Switch photos mid-edit and back: each photo keeps its own history.
+        h.key_press(Key::ArrowRight);
+        wait(&mut h, "switch to photo 2", 60.0, |a| ready(a, 1))?;
+        h.get(by().role(Role::Slider).label("Exposure"))
+            .set_value_accesskit(-0.7);
+        h.step();
+        h.key_press(Key::ArrowLeft);
+        wait(&mut h, "switch back", 60.0, |a| ready(a, 0))?;
+        let (done, redo) = history(h.state());
+        check!(
+            done.is_empty() && redo.len() == 11,
+            "photo 1 history changed after switching: {} done, {} redo",
+            done.len(),
+            redo.len()
+        );
+        check!(
+            h.state().photos[1].edits.history().len() == 1,
+            "photo 2 lost its edit"
+        );
+
+        // Ctrl+Z in the middle of a stroke: the stroke ends and is undone.
+        h.get(by().label("Original")).click();
+        h.step();
+        let c = h.state().probe.canvas.ok_or("no canvas")?.center();
+        h.hover_at(c);
+        h.step();
+        h.drag_at(c);
+        h.step();
+        h.hover_at(c + vec2(40.0, 10.0));
+        h.step();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.step();
+        h.hover_at(c + vec2(80.0, 20.0));
+        h.step();
+        h.drop_at(c + vec2(80.0, 20.0));
+        h.step();
+        let (done, redo) = history(h.state());
+        check!(h.state().painting.is_none(), "still painting after release");
+        check!(
+            !done.iter().any(|l| l == "Brush") && redo.first().is_some_and(|l| l == "Brush"),
+            "Ctrl+Z mid-stroke: history {done:?}, redo {redo:?}"
+        );
+        Ok("20 edits, undo/redo, History clicks, photo switching, Ctrl+Z mid-stroke".into())
+    });
+}
+
+/// Brush mechanics (Mission 2), including the live stroke matching the
+/// committed one (#80).
+#[test]
+fn gate_ui_brush_mechanics() {
+    run("brush", |dir| {
+        let mut h = harness();
+        open(&mut h, photos(dir, 1, 1200, 800))?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        let c = canvas.center();
+
+        // Slow zig-zag over the same rows; compare the live preview with the
+        // committed one.
+        let pts: Vec<Pos2> = (0..60)
+            .map(|i| {
+                c + vec2(
+                    -150.0 + i as f32 * 5.0,
+                    if i % 2 == 0 { -20.0 } else { 20.0 },
+                )
+            })
+            .collect();
+        h.hover_at(pts[0]);
+        h.step();
+        h.drag_at(pts[0]);
+        h.step();
+        let mut frame_ms = Vec::new();
+        for p in &pts[1..] {
+            h.hover_at(*p);
+            let t = Instant::now();
+            h.step();
+            frame_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let read = |h: &H| {
+            let a = h.state();
+            let cur = a.current.as_ref().expect("open");
+            cur.preview.after.read(cur.preview.shared())
+        };
+        let live = read(&h);
+        h.drop_at(*pts.last().expect("points"));
+        h.step();
+        wait(&mut h, "render the committed stroke", 30.0, |a| ready(a, 0))?;
+        let committed = read(&h);
+        let diff = live
+            .iter()
+            .zip(&committed)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(255);
+        check!(
+            live.len() == committed.len() && diff <= 2,
+            "live stroke differs from the committed one by {diff}/255"
+        );
+
+        // Fast stroke, dab, and an erase stroke.
+        drag(
+            &mut h,
+            c + vec2(-200.0, 80.0),
+            c + vec2(200.0, 80.0),
+            3,
+            |_| Ok(()),
+        )?;
+        drag(
+            &mut h,
+            c + vec2(0.0, -80.0),
+            c + vec2(0.0, -80.0),
+            1,
+            |_| Ok(()),
+        )?;
+        h.key_press(Key::E);
+        h.step();
+        drag(
+            &mut h,
+            c + vec2(-100.0, 0.0),
+            c + vec2(100.0, 0.0),
+            20,
+            |_| Ok(()),
+        )?;
+        // At 100 %.
+        h.key_press(Key::B);
+        h.key_press(Key::Num1);
+        h.step();
+        drag(&mut h, c, c + vec2(60.0, 60.0), 10, |_| Ok(()))?;
+
+        let a = h.state();
+        let full = a.photos[0].dims.ok_or("no size")?;
+        let long = full[0].max(full[1]) as f32;
+        let strokes = &a.photos[0].edits.mask(SKIN).ok_or("no skin mask")?.strokes;
+        check!(
+            strokes.len() == 5,
+            "expected 5 strokes, found {}",
+            strokes.len()
+        );
+        check!(
+            strokes.iter().filter(|s| s.erase).count() == 1,
+            "expected one erase stroke"
+        );
+        for s in strokes {
+            let painted = s.radius * long * 2.0;
+            check!(
+                (painted - a.brush.size).abs() < 0.5,
+                "painted diameter {painted:.1} px vs brush size {:.1} px",
+                a.brush.size
+            );
+        }
+        let (done, _) = history(a);
+        check!(
+            done.iter().filter(|l| *l == "Brush").count() == 4
+                && done.iter().filter(|l| *l == "Erase").count() == 1,
+            "history {done:?}"
+        );
+        Ok(format!(
+            "5 strokes (slow, fast, dab, erase, 100 %), live = committed (max diff {diff}/255), frame while painting median {:.0} ms p95 {:.0} ms",
+            median(&mut frame_ms),
+            p95(&mut frame_ms)
+        ))
+    });
+}
+
+/// GPS from the app and the System report (Mission 5).
+#[test]
+fn gate_ui_export_gps_and_report() {
+    run("export-gps", |dir| {
+        let src = dir.join("gps.jpg");
+        write_jpeg(&src, &synthetic(1200, 800, 7), true);
+        check!(
+            has_gps(&std::fs::read(&src).map_err(|e| e.to_string())?),
+            "fixture lacks GPS"
+        );
+        let mut h = harness();
+        open(&mut h, vec![src.clone()])?;
+        h.get(by().role(Role::Slider).label("Exposure"))
+            .set_value_accesskit(1.0);
+        h.step();
+
+        let mut secs = Vec::new();
+        let mut export = |h: &mut H, name: &str| -> Result<Vec<u8>, String> {
+            let out = dir.join(name);
+            let ctx = h.ctx.clone();
+            h.state_mut().export_to(&ctx, out.clone());
+            secs.push(wait(h, "export", 120.0, |a| a.export_rx.is_none())?);
+            std::fs::read(&out).map_err(|e| format!("export wrote nothing: {e}"))
+        };
+        let plain = export(&mut h, "out-default.jpg")?;
+        check!(!has_gps(&plain), "GPS survived the default export");
+
+        h.get(by().label("File")).click();
+        h.run_steps(3);
+        h.get(by().label("Keep GPS location in exports")).click();
+        h.step();
+        check!(h.state().keep_gps, "the Keep GPS checkbox didn't switch on");
+        let kept = export(&mut h, "out-keep.jpg")?;
+        check!(has_gps(&kept), "GPS missing although Keep GPS was on");
+
+        // The export has the edit and the right size.
+        let d = evita_io::decode_bytes(&plain, &Default::default()).map_err(|e| e.to_string())?;
+        let s = evita_io::decode_file(&src, &Default::default()).map_err(|e| e.to_string())?;
+        check!(
+            (d.image.width(), d.image.height()) == (1200, 800),
+            "export size {}x{}",
+            d.image.width(),
+            d.image.height()
+        );
+        let mean = |i: &ImageF32| {
+            let mut t = 0.0;
+            for y in (0..i.height()).step_by(37) {
+                for x in (0..i.width()).step_by(37) {
+                    t += i.get(x, y)[1];
+                }
+            }
+            t
+        };
+        check!(
+            mean(&d.image) > mean(&s.image) * 1.3,
+            "+1 EV export isn't brighter"
+        );
+
+        // No partial or temporary files left behind.
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        check!(
+            left.len() == 3,
+            "{} files in the export folder, expected 3",
+            left.len()
+        );
+
+        // System report: no paths or file names.
+        h.get(by().label("Help")).click();
+        h.run_steps(3);
+        h.get(by().label("System report…")).click();
+        h.step();
+        let rep = h.state().report.clone().ok_or("no system report")?;
+        let dir_s = dir.to_string_lossy();
+        for needle in [dir_s.as_ref(), "gps.jpg", "out-default", "evita-gate-ui"] {
+            check!(
+                !rep.contains(needle),
+                "the System report contains a path or file name"
+            );
+        }
+        Ok(format!(
+            "GPS removed by default and kept on request; export {:.2} s / {:.2} s; report has no paths",
+            secs[0], secs[1]
+        ))
+    });
+}
+
+/// Big folder and switching (Mission 4): thumbnails, click-to-ready, and the
+/// filmstrip following the selection (#87).
+#[test]
+fn gate_ui_big_folder() {
+    run("big-folder", |dir| {
+        let (folder, synthetic_n) = match std::env::var_os("EVITA_GATE_UI_PHOTOS") {
+            Some(d) => (PathBuf::from(d), None),
+            None => {
+                let n = std::env::var("EVITA_GATE_UI_BIG")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30);
+                photos(dir, n, 800, 533);
+                (dir.to_path_buf(), Some(n))
+            }
+        };
+        let mut h = harness();
+        let t = Instant::now();
+        let first = open(&mut h, vec![folder])?;
+        let n = h.state().photos.len();
+        check!(n >= 2, "only {n} photos found");
+        let thumbs = wait(&mut h, "all thumbnails", 600.0, |a| {
+            a.photos
+                .iter()
+                .all(|p| p.thumb.is_some() || matches!(p.status, Status::Failed(_)))
+        })? + first;
+        let failed = h
+            .state()
+            .photos
+            .iter()
+            .filter(|p| matches!(p.status, Status::Failed(_)))
+            .count();
+        let _ = t;
+
+        let steps = n.min(40) - 1;
+        let (mut switch, mut followed) = (Vec::new(), 0);
+        for k in 1..=steps {
+            h.key_press(Key::ArrowRight);
+            let s = wait(&mut h, "switch photo", 120.0, |a| {
+                ready(a, k) || matches!(a.photos[k].status, Status::Failed(_))
+            })?;
+            switch.push(s);
+            if h.state().probe.selected_thumb_visible == Some(true) {
+                followed += 1;
+            }
+        }
+        check!(
+            followed == steps,
+            "the filmstrip lost the selection on {} of {steps} steps",
+            steps - followed
+        );
+        Ok(format!(
+            "{n} photos ({}), {failed} unreadable; first photo {first:.2} s; all thumbnails {thumbs:.1} s; \
+             switch median {:.2} s p95 {:.2} s over {steps}; filmstrip followed {followed}/{steps}",
+            if synthetic_n.is_some() {
+                "synthetic 800x533"
+            } else {
+                "your folder"
+            },
+            median(&mut switch),
+            p95(&mut switch)
+        ))
+    });
+}

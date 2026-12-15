@@ -74,6 +74,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         .args(["test", "-p", "evita-app", "--release", "gate_ui", "--"])
         .args(["--test-threads=1"])
         .env("EVITA_GATE_UI_REPORT", &report)
+        .env("EVITA_GATE_UI", "run")
         .env(
             "EVITA_GATE_GPU",
             if software { "software" } else { "hardware" },

@@ -86,8 +86,9 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 
 **Scripted missions (`cargo xtask gate-ui`, #84; in `crates/evita-app/src/gate_ui.rs`):**
 - They drive the real `EditorApp` through egui_kittest: clicks, slider drags, brush strokes and keys, with no window, on a wgpu device.
-- `cargo test` runs them on a software adapter (WARP/lavapipe) with synthetic photos, in CI too.
-- `cargo xtask gate-ui` runs them in release on the machine's GPU and prints a table for the charter. `--photos <folder>` runs the big-folder mission on your own photos (aggregates only); `--software` matches CI.
+- `cargo test` runs them on a software adapter (WARP/lavapipe) with synthetic photos. `EVITA_GATE_UI=skip` turns them off.
+- In CI, the repository variable `GATE_UI_CI` picks where they run: `both`, `linux`, `windows` or `none`. Unset means `linux`, because on Windows's WARP they add about 6 min, and Windows minutes count double. Set it with `gh variable set GATE_UI_CI --body both` (or in the repo's Settings → Secrets and variables → Actions → Variables); no commit needed.
+- `cargo xtask gate-ui` always runs them, in release on the machine's GPU, and prints a table for the charter. `--photos <folder>` runs the big-folder mission on your own photos (aggregates only); `--software` matches CI.
 
 | Mission | Checks | Catches |
 |---|---|---|

@@ -16,6 +16,9 @@ env:
   # runner's disk (M2, #80). Backtraces still show function names.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  # Where CI runs the gate-ui missions: repository variable GATE_UI_CI =
+  # both | linux | windows | none (unset = linux).
+  EVITA_GATE_UI: ${{ contains(fromJSON('["both","linux"]'), vars.GATE_UI_CI || 'linux') && 'run' || 'skip' }}
 
 jobs:
   linux:

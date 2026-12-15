@@ -19,7 +19,9 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 40
+    # A cold build is ~34 min on the runner, and the gate-ui missions on WARP
+    # add ~6 min; 40 min cut a cold run off mid-mission (#95).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

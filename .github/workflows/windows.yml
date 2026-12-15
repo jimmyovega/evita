@@ -1,16 +1,14 @@
 name: windows
-# Windows minutes count 2x against the free private-repo allowance, so run only
-# on PRs into main, nightly, and on demand.
+# Opt-in per PR (docs/ci-policy.md): runs only on PRs labelled `windows-ci`,
+# weekly on main, and on demand. A Windows minute costs ~1.7x a Linux one and
+# a run takes 25-40 min; it was 56% of the $12/month budget in Dec 2026.
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: "0 7 * * *"
+    - cron: "0 7 * * 0"
   workflow_dispatch:
-
-concurrency:
-  group: windows-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +19,14 @@ env:
 
 jobs:
   windows:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'windows-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'windows-ci'))
+    # Job-level, so a skipped run (e.g. another label added) can't cancel a real one.
+    concurrency:
+      group: windows-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: windows-latest
     # A cold build is ~34 min on the runner, and the gate-ui missions on WARP
     # (when GATE_UI_CI enables them here) add ~6 min; 40 min cut one off (#95).

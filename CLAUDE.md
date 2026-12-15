@@ -19,7 +19,8 @@ Development runs in parallel on two machines, sharing one `main`. Work out your 
 - **Cloud session → no platform track:** `shared` CPU work only.
 
 Rules:
-- `git pull` at the start of every session. Branch as `win/…`, `linux/…` or `shared/…`, and merge to `main` by PR within a day or two, once Linux and Windows CI both pass.
+- `git pull` at the start of every session. Branch as `win/…`, `linux/…` or `shared/…`, and merge to `main` by PR within a day or two, once the CI the PR opted into passes.
+- **CI is opt-in per PR** (user decision, 2026-12-15; `docs/ci-policy.md`). Actions is a $12/month budget, and Windows CI used 56% of it. Add the `linux-ci` label to any PR that changes code, dependencies or workflows. Add `windows-ci` only when the policy's criteria apply: Windows-specific code, paths or file system, GPU/UI/inference dependency bumps, packaging, or the last PR before a gate. When unsure, add it. Every PR description says why for both (`.github/pull_request_template.md`). The photo guard always runs. Don't turn the UI missions back on in CI (`GATE_UI_CI`) without asking.
 - Pick issues labeled for your track or `shared`. Change a shared crate's public API only in a `shared/` PR.
 - Platform code goes behind traits in `evita-gpu`/`evita-ml` with `cfg(target_os)` and target-specific dependencies, never scattered through effects or UI.
 - Update only your track's row in the Notion Status table, and set Track on the Notion rows you add.

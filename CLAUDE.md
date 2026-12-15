@@ -19,7 +19,8 @@ Development runs in parallel on two machines, sharing one `main`. Work out your 
 - **Cloud session → no platform track:** `shared` CPU work only.
 
 Rules:
-- `git pull` at the start of every session. Branch as `win/…`, `linux/…` or `shared/…`, and merge to `main` by PR within a day or two, once Linux and Windows CI both pass.
+- `git pull` at the start of every session. Branch as `win/…`, `linux/…` or `shared/…`, and merge to `main` by PR within a day or two, once the CI the PR opted into passes.
+- **CI is opt-in per PR** (user decision, 2026-12-15; `docs/ci-policy.md`). Actions is a $12/month budget, and Windows CI used 56% of it. Add the `linux-ci` label to any PR that changes code, dependencies or workflows. Add `windows-ci` only when the policy's criteria apply: Windows-specific code, paths or file system, GPU/UI/inference dependency bumps, packaging, or the last PR before a gate. When unsure, add it. Every PR description says why for both (`.github/pull_request_template.md`). The photo guard always runs. Don't turn the UI missions back on in CI (`GATE_UI_CI`) without asking.
 - Pick issues labeled for your track or `shared`. Change a shared crate's public API only in a `shared/` PR.
 - Platform code goes behind traits in `evita-gpu`/`evita-ml` with `cfg(target_os)` and target-specific dependencies, never scattered through effects or UI.
 - Update only your track's row in the Notion Status table, and set Track on the Notion rows you add.
@@ -42,7 +43,7 @@ Rules:
 - `cargo fmt --all` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`
 - `cargo run -p evita-cli -- info` · `cargo xtask fetch-models` · `cargo xtask fetch-fixtures`
 - `cargo xtask gate-smoke`: run first at every milestone gate, on each machine. It prints an aggregate table (types, sizes, timings, GPU vs CPU) to paste into the charter's session notes. The "local only" file-name list it prints to stderr must never be pasted or committed.
-- `cargo xtask gate-ui [--photos tests/fixtures/private]`: run second at every gate. It drives the real editor through the scripted missions on this machine's GPU and prints a pass/fail and timing table for the charter (aggregates only).
+- `cargo xtask gate-ui [--photos tests/fixtures/private]`: run second at every gate. It drives the real editor through the scripted missions on this machine's GPU and prints a pass/fail and timing table for the charter (aggregates only). Without private photos on the machine it uses the public fixtures in `tests/fixtures/cache` and says so in the header.
 - Once per clone: `git config core.hooksPath .githooks` (blocks committing photo files)
 
 ## Process

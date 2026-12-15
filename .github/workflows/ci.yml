@@ -1,13 +1,15 @@
 name: ci
+# CI is opt-in per PR (docs/ci-policy.md): the full Linux job runs only on PRs
+# labelled `linux-ci`, weekly on main, and on demand. The photo guard below
+# runs on every PR and push. Actions minutes are a $12/month budget.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "0 6 * * 0"
   workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,9 +18,37 @@ env:
   # runner's disk (M2, #80). Backtraces still show function names.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  # Where CI runs the gate-ui missions: repository variable GATE_UI_CI =
+  # both | linux | windows | none (unset = linux).
+  EVITA_GATE_UI: ${{ contains(fromJSON('["both","linux"]'), vars.GATE_UI_CI || 'linux') && 'run' || 'skip' }}
 
 jobs:
+  # Privacy backstop for .githooks/pre-commit: no photo files (and nothing from
+  # the private fixtures folder) may ever be tracked. Always on; ~1 billed min.
+  photo-guard:
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: No photo files tracked
+        run: |
+          if git ls-files | grep -i -E '^tests/fixtures/private/|\.(jpe?g|png|tiff?|dng|cr2|cr3|nef|arw|raf|orf|rw2|psd|psb|heic|webp|xmp)$'; then
+            echo "::error::photo files are tracked; remove them from history"; exit 1
+          fi
+
   linux:
+    # PRs: only with the `linux-ci` label, and on a `labeled` event only when
+    # that label is the one just added. Push to main runs only the photo guard.
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'linux-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'linux-ci'))
+    # Job-level, so a skipped run (e.g. another label added) can't cancel a real one.
+    concurrency:
+      group: ci-linux-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -28,13 +58,6 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v5
-      # Backstop for .githooks/pre-commit: no photo files (and nothing from the
-      # private fixtures folder) may ever be tracked.
-      - name: No photo files tracked
-        run: |
-          if git ls-files | grep -i -E '^tests/fixtures/private/|\.(jpe?g|png|tiff?|dng|cr2|cr3|nef|arw|raf|orf|rw2|psd|psb|heic|webp|xmp)$'; then
-            echo "::error::photo files are tracked; remove them from history"; exit 1
-          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

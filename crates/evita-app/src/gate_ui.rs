@@ -186,7 +186,20 @@ fn finish(name: &str, gpu_errors_before: usize, r: Res) {
     }
 }
 
+/// `EVITA_GATE_UI=skip` turns the missions into no-ops. CI sets it per OS from
+/// the `GATE_UI_CI` repository variable; `cargo xtask gate-ui` always runs them.
+fn skipped(name: &str) -> bool {
+    let skip = std::env::var("EVITA_GATE_UI").is_ok_and(|v| v.eq_ignore_ascii_case("skip"));
+    if skip {
+        eprintln!("gate-ui {name}: skipped (EVITA_GATE_UI=skip)");
+    }
+    skip
+}
+
 fn run(name: &str, mission: impl FnOnce(&Path) -> Res) {
+    if skipped(name) {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("evita-gate-ui-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -736,7 +749,7 @@ fn gate_ui_big_folder() {
             if synthetic_n.is_some() {
                 "synthetic 800x533"
             } else {
-                "your folder"
+                "--photos folder"
             },
             median(&mut switch),
             p95(&mut switch)

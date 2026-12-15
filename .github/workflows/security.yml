@@ -1,11 +1,16 @@
 name: security
 # Supply-chain checks (docs/security.md T5, #31): RustSec advisories (the same
 # database cargo-audit uses), licences, banned crates and sources.
-# Runs on every PR, on main, and weekly so new advisories surface even without commits.
+# Runs on PRs that change dependencies or the deny config, and weekly (with the
+# fuzz campaign) so new advisories surface even without commits
+# (docs/ci-policy.md).
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/security.yml"
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:

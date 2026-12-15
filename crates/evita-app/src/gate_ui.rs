@@ -736,7 +736,7 @@ fn gate_ui_big_folder() {
             if synthetic_n.is_some() {
                 "synthetic 800x533"
             } else {
-                "your folder"
+                "--photos folder"
             },
             median(&mut switch),
             p95(&mut switch)

@@ -42,7 +42,7 @@ Rules:
 - `cargo fmt --all` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`
 - `cargo run -p evita-cli -- info` · `cargo xtask fetch-models` · `cargo xtask fetch-fixtures`
 - `cargo xtask gate-smoke`: run first at every milestone gate, on each machine. It prints an aggregate table (types, sizes, timings, GPU vs CPU) to paste into the charter's session notes. The "local only" file-name list it prints to stderr must never be pasted or committed.
-- `cargo xtask gate-ui [--photos tests/fixtures/private]`: run second at every gate. It drives the real editor through the scripted missions on this machine's GPU and prints a pass/fail and timing table for the charter (aggregates only).
+- `cargo xtask gate-ui [--photos tests/fixtures/private]`: run second at every gate. It drives the real editor through the scripted missions on this machine's GPU and prints a pass/fail and timing table for the charter (aggregates only). Without private photos on the machine it uses the public fixtures in `tests/fixtures/cache` and says so in the header.
 - Once per clone: `git config core.hooksPath .githooks` (blocks committing photo files)
 
 ## Process

@@ -29,7 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      # Restore only: a tag's cache can't be used by any other ref, so saving
+      # it would just evict main's (10 GB repo limit).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - run: cargo build --release --locked -p evita-cli -p evita-app
       # Issue #3: the exe must start on a clean Windows install. The prebuilt ONNX
       # Runtime needs the dynamic VC++ runtime (no +crt-static), so ship those DLLs

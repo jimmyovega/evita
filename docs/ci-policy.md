@@ -32,7 +32,9 @@ CI on a PR runs only when the PR has the label for it:
 These run without a label:
 - **Photo guard**, on every PR push and on `main`. It's the privacy backstop: it fails if any photo file is tracked. Never make it opt-in.
 - **cargo-deny** (`security.yml`), on PRs that touch `Cargo.toml`, `Cargo.lock` or `deny.toml`.
-- **Weekly safety net**, on `main`: Linux CI on Sunday, Windows CI on Sunday, and cargo-deny plus the fuzz campaign on Monday. These catch anything an unlabelled PR let through.
+- **Safety net on `main`:** Linux and Windows CI on Sunday and Wednesday, and cargo-deny plus the fuzz campaign on Monday. These catch anything an unlabelled PR let through.
+  - The twice-weekly runs also keep the build cache warm. Only `main` saves build caches, and every PR restores from them. GitHub deletes caches unused for 7 days, so a weekly run could just miss.
+  - Tag builds only restore, never save, so they don't push `main`'s cache out of the 10 GB limit.
 - **Releases**, on `v*` tags (`release.yml`).
 - **By hand:** `gh workflow run ci.yml` or `gh workflow run windows.yml --ref <branch>`.
 
@@ -64,6 +66,17 @@ Skip `windows-ci` for docs, Linux-track work (Vulkan, Hyprland, PKGBUILD), logic
 
 **When unsure, add the label.** A missed Windows bug costs more than $0.40.
 
+**Decide for every PR, every time.** Never add both labels by habit, and never skip both by habit. Each push to a labelled PR costs a run, so:
+- push finished work, not every work-in-progress commit;
+- for a stack of PRs, label only the top one;
+- batch small fixes into one PR.
+
+## Run cost (2026-12-15 changes)
+
+- **Windows:** builds without debug info, like Linux since #80. It runs tests only (`--lib --bins --tests`), because Linux's Windows clippy step already type-checks the examples.
+- **Linux:** links with mold.
+- **Both:** start from `main`'s warm cache instead of building cold. December's cold Windows build took 34 min.
+
 Before you merge:
 - The labelled runs pass.
 - The PR's CI lines are filled in.
@@ -74,10 +87,10 @@ Before you merge:
 | What | Cost |
 |---|---|
 | Linux CI on labelled PRs (~60 runs) | ~$2 |
-| Weekly Linux + Windows on `main` | ~$1.5 |
+| Linux + Windows on `main`, Sunday and Wednesday | ~$2 |
 | cargo-deny + weekly fuzz | ~$1 |
 | Releases (explore tags) | ~$1 |
 | Windows CI on labelled PRs (~15 runs) | ~$5 |
-| **Total** | **~$10.5 of $12** |
+| **Total** | **~$11 of $12** before the faster runs above, which should bring it nearer $8 |
 
 If a month gets close to $12, check the usage report on GitHub (Settings → Billing and licensing → Usage) before adding more `windows-ci` labels.

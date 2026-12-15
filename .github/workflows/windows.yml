@@ -1,18 +1,24 @@
 name: windows
 # Opt-in per PR (docs/ci-policy.md): runs only on PRs labelled `windows-ci`,
-# weekly on main, and on demand. A Windows minute costs ~1.7x a Linux one and
-# a run takes 25-40 min; it was 56% of the $12/month budget in Dec 2026.
+# twice a week on main, and on demand. A Windows minute costs ~1.7x a Linux
+# one and a run took 25-40 min; it was 56% of the $12/month budget in Dec 2026.
 on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+  # Sunday and Wednesday: GitHub deletes caches unused for 7 days, and these
+  # runs are what save main's cache, which every labelled PR starts from.
   schedule:
-    - cron: "0 7 * * 0"
+    - cron: "0 7 * * 0,3"
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # No debug info: smaller test binaries link much faster and keep the build
+  # cache small (Linux CI has done this since #80). Backtraces keep names.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   # Where CI runs the gate-ui missions: repository variable GATE_UI_CI =
   # both | linux | windows | none (unset = linux; WARP makes them ~6 min here).
   EVITA_GATE_UI: ${{ contains(fromJSON('["both","windows"]'), vars.GATE_UI_CI || 'linux') && 'run' || 'skip' }}
@@ -34,12 +40,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      # Save only from main: PR branches saving their own copies evicted main's
+      # (10 GB repo limit), so PRs built cold. PRs still restore main's cache.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@v4
         with:
           path: ~/AppData/Local/ort.pyke.io
           key: ort-windows-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --workspace --all-targets --locked
+      # Tests only: examples (and benches) are already type-checked for Windows
+      # by ci.yml's Windows clippy step, on cheaper Linux minutes.
+      - run: cargo test --workspace --lib --bins --tests --locked
         env:
           EVITA_BACKEND: cpu
           # GPU kernel tests on WARP (D3D12 software adapter).

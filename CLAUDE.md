@@ -29,7 +29,7 @@ Rules:
 ## Ground rules
 - **Clean-room.** Nothing from Evoto's binaries, models, shaders, configs, or assets goes into this repo. Only its public feature set informs design (see `docs/research/evoto-feature-taxonomy.md`). Never decrypt `resources/pixcook` or `effect.json` files.
 - **Private photos never leave the machine.** The user's own photos live in `tests/fixtures/private/` (git-ignored) on each machine. Never commit, push, upload, attach, or send them (or crops, thumbnails, contact sheets or models trained on them) to GitHub, Releases, CI, Notion, artifacts or cloud sessions. Use them only in local runs, and report only aggregate numbers. No photo file of any kind is committed: the `.githooks/pre-commit` hook and CI both reject them.
-- **Models are not committed.** Add them to `models/manifest.toml` (license recorded), publish as Release assets (tag `models-v1`), pin `sha256`, fetch with `cargo xtask fetch-models`.
+- **Models are not committed.** Add them to `models/manifest.toml` with the licence, `redistribute` and `hosting` (ADR-0004), pin `sha256`, fetch with `cargo xtask fetch-models`. The repo is public, so a Release asset is redistribution: only `redistribute = true` models may be published under `models-v1`. Everything else is fetched from upstream or converted locally.
 - **Memory budgets.** Windows: 4 GB VRAM. Linux iGPU: VRAM is carved out of system RAM, so plan for about 1.5 GB of GPU memory. Load models one at a time, use fp16 where safe (Vega supports packed fp16), and tile large images.
 - **Architecture principle:** run AI analysis once per photo, cache it; every slider is a cheap GPU pass over cached masks/landmarks.
 

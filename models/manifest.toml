@@ -1,23 +1,38 @@
 # Models Evita may load. Weights are NOT stored in git.
-# status = "planned" -> chosen, not yet exported to ONNX / uploaded.
+#
+# status = "planned" -> chosen, not yet exported / pinned.
 # status = "ready"   -> url + sha256 pinned; `cargo xtask fetch-models` downloads into models/cache/.
-# Hosting: GitHub Release assets on the private repo (tag `models-v1`).
-# Personal-use project: non-commercial licenses are acceptable but recorded here.
-
-[[model]]
-name = "scrfd_2.5g"
-task = "face-detect"
-milestone = "M3"
-source = "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
-license = "InsightFace (non-commercial)"
-status = "planned"
+#
+# Hosting (ADR-0004). The repo is public, so publishing a file as a Release
+# asset is redistribution. Each model states:
+#   redistribute = may we publish these weights (or a conversion of them)? Decided
+#                  from the weights' licence AND their training data's terms; unclear = false.
+#   hosting      = "release"  our conversion, published under the `models-v1` Release
+#                             (needs redistribute = true)
+#                  "upstream" downloaded from the original publisher, sha256-pinned; never re-published
+#                  "convert"  upstream file (url + upstream_sha256) converted to ONNX on the
+#                             user's machine; sha256 pins the converted file
+# Personal, non-commercial use: non-commercial licences are acceptable to *use*,
+# but such weights are never re-published (redistribute = false).
 
 [[model]]
 name = "yunet_2023mar"
-task = "face-detect-fallback"
+task = "face-detect"
 milestone = "M3"
 source = "https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet"
 license = "MIT"
+redistribute = true
+hosting = "upstream"  # OpenCV Zoo publishes the ONNX file itself
+status = "planned"
+
+[[model]]
+name = "scrfd_2.5g"
+task = "face-detect-optional"
+milestone = "M3"
+source = "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+license = "InsightFace weights: non-commercial research only (code MIT); trained on WIDER FACE"
+redistribute = false
+hosting = "upstream"  # optional; YuNet is the primary detector (#101)
 status = "planned"
 
 [[model]]
@@ -25,7 +40,9 @@ name = "mediapipe_face_landmarker"
 task = "face-landmarks-478-iris"
 milestone = "M3"
 source = "https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker"
-license = "Apache-2.0"
+license = "Apache-2.0 (model card); ship LICENSE + NOTICE + model card link with our conversion"
+redistribute = true
+hosting = "release"   # TFLite -> ONNX conversion is ours (#102)
 status = "planned"
 
 [[model]]
@@ -33,7 +50,9 @@ name = "bisenet_face_parsing"
 task = "face-parsing-19class"
 milestone = "M3"
 source = "https://github.com/zllrunning/face-parsing.PyTorch"
-license = "MIT code; CelebAMask-HQ data non-commercial"
+license = "MIT code; weights trained on CelebAMask-HQ (non-commercial research and education)"
+redistribute = false
+hosting = "convert"   # PyTorch checkpoint -> ONNX locally (#103)
 status = "planned"
 
 [[model]]
@@ -41,15 +60,9 @@ name = "dwpose_wholebody"
 task = "pose-133kp"
 milestone = "M3"
 source = "https://github.com/IDEA-Research/DWPose"
-license = "Apache-2.0"
-status = "planned"
-
-[[model]]
-name = "schp_lip"
-task = "human-parsing-clothes"
-milestone = "M3"
-source = "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing"
-license = "MIT code; LIP data research-only"
+license = "Apache-2.0 code; weights licence not stated by the authors (mirrors tag apache-2.0); COCO-WholeBody + UBody data"
+redistribute = false  # until the authors' weights licence is confirmed
+hosting = "upstream"  # the authors publish ONNX (#105)
 status = "planned"
 
 [[model]]
@@ -58,6 +71,18 @@ task = "matting"
 milestone = "M3"
 source = "https://github.com/ZhengPeng7/BiRefNet"
 license = "MIT"
+redistribute = true
+hosting = "upstream"  # upstream publishes ONNX exports (#104)
+status = "planned"
+
+[[model]]
+name = "schp_lip"
+task = "human-parsing-clothes"
+milestone = "M4"      # moved from M3 (user decision 2026-12-17, #108)
+source = "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing"
+license = "MIT code; LIP data research-only"
+redistribute = false
+hosting = "convert"
 status = "planned"
 
 [[model]]
@@ -66,6 +91,8 @@ task = "inpaint-fast"
 milestone = "M4"
 source = "https://github.com/Picsart-AI-Research/MI-GAN"
 license = "MIT"
+redistribute = true
+hosting = "release"
 status = "planned"
 
 [[model]]
@@ -74,6 +101,8 @@ task = "inpaint-quality"
 milestone = "M5"
 source = "https://github.com/advimman/lama"
 license = "Apache-2.0"
+redistribute = true
+hosting = "release"
 status = "planned"
 
 [[model]]
@@ -82,4 +111,6 @@ task = "face-restore-optional"
 milestone = "M8"
 source = "https://github.com/TencentARC/GFPGAN"
 license = "Apache-2.0 (some components non-commercial)"
+redistribute = false  # mixed terms
+hosting = "upstream"
 status = "planned"

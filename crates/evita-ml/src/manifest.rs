@@ -1,5 +1,9 @@
 //! `models/manifest.toml`: every model the app may load, pinned by SHA-256.
-//! Weights live outside git (GitHub Release assets) and are cached locally.
+//! Weights live outside git and are cached locally. Where they come from is
+//! decided per model by its licence (ADR-0004): the repo is public, so only
+//! models whose licence allows redistribution may be published as our own
+//! Release assets; everything else is fetched from its upstream publisher or
+//! converted locally from the upstream file.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +29,28 @@ pub enum ManifestError {
     BadChecksum(String),
     #[error("model `{0}`: `file` must be a plain file name inside the model cache")]
     BadFileName(String),
+    #[error("model `{name}`: {reason} (ADR-0004)")]
+    Hosting { name: String, reason: &'static str },
+}
+
+/// Where our published model files live. Only `hosting = "release"` entries may
+/// point here, and only if their licence allows redistribution.
+pub const RELEASE_PREFIX: &str = "https://github.com/jimmyovega/evita/releases/download/models-v1/";
+
+/// How a model reaches `models/cache/` (ADR-0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hosting {
+    /// Our own conversion, published as a `models-v1` Release asset. Requires
+    /// `redistribute = true`.
+    Release,
+    /// Downloaded from the original publisher's URL, pinned by SHA-256. We
+    /// never re-publish the file.
+    Upstream,
+    /// The upstream file (`url`, pinned by `upstream_sha256`) is downloaded and
+    /// converted to ONNX on the user's machine; `sha256` pins the converted file.
+    /// For weights that may not be redistributed and are not published as ONNX.
+    Convert,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -37,17 +63,27 @@ pub enum ModelStatus {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelEntry {
     pub name: String,
     pub task: String,
     pub milestone: String,
     pub source: String,
     pub license: String,
+    /// May we publish this model's weights (or a conversion of them) ourselves?
+    /// Decided from the weights' licence *and* their training data's terms.
+    pub redistribute: bool,
+    pub hosting: Hosting,
     pub status: ModelStatus,
+    /// What `cargo xtask fetch-models` downloads.
     #[serde(default)]
     pub url: Option<String>,
+    /// SHA-256 of the file the app loads.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// `hosting = "convert"` only: SHA-256 of the downloaded upstream file.
+    #[serde(default)]
+    pub upstream_sha256: Option<String>,
     #[serde(default)]
     pub file: Option<String>,
 }
@@ -78,11 +114,12 @@ impl Manifest {
             if e.status == ModelStatus::Ready && (e.url.is_none() || e.sha256.is_none()) {
                 return Err(ManifestError::Incomplete(e.name.clone()));
             }
-            if let Some(h) = &e.sha256
-                && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                return Err(ManifestError::BadChecksum(e.name.clone()));
+            for h in [&e.sha256, &e.upstream_sha256].into_iter().flatten() {
+                if !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    return Err(ManifestError::BadChecksum(e.name.clone()));
+                }
             }
+            check_hosting(e)?;
             // `name` doubles as the default file stem, so it is checked too.
             if !is_plain_file_name(&e.file_name()) {
                 return Err(ManifestError::BadFileName(e.name.clone()));
@@ -104,6 +141,38 @@ impl Manifest {
             .iter()
             .filter(|m| m.status == ModelStatus::Ready)
     }
+}
+
+fn check_hosting(e: &ModelEntry) -> Result<(), ManifestError> {
+    let fail = |reason| {
+        Err(ManifestError::Hosting {
+            name: e.name.clone(),
+            reason,
+        })
+    };
+    if e.hosting == Hosting::Release && !e.redistribute {
+        return fail("hosting = \"release\" needs redistribute = true");
+    }
+    if let Some(url) = &e.url {
+        if !url.starts_with("https://") {
+            return fail("url must be https");
+        }
+        let ours = url.starts_with(RELEASE_PREFIX);
+        if ours && e.hosting != Hosting::Release {
+            return fail("only hosting = \"release\" models may point at our Release assets");
+        }
+        if !ours && e.hosting == Hosting::Release {
+            return fail("hosting = \"release\" models must point at the models-v1 Release");
+        }
+    }
+    let convert = e.hosting == Hosting::Convert;
+    if !convert && e.upstream_sha256.is_some() {
+        return fail("upstream_sha256 is only for hosting = \"convert\"");
+    }
+    if convert && e.status == ModelStatus::Ready && e.upstream_sha256.is_none() {
+        return fail("ready convert models need upstream_sha256");
+    }
+    Ok(())
 }
 
 /// A single path component: no separators, no `..`, no drive prefix, not hidden.
@@ -131,6 +200,8 @@ task = "face-detect"
 milestone = "M3"
 source = "x"
 license = "MIT"
+redistribute = true
+hosting = "upstream"
 status = "planned"
 
 [[model]]
@@ -139,6 +210,8 @@ task = "matting"
 milestone = "M7"
 source = "y"
 license = "MIT"
+redistribute = true
+hosting = "upstream"
 status = "ready"
 url = "https://example.invalid/b.onnx"
 sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -158,29 +231,29 @@ sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     #[test]
     fn rejects_duplicates() {
         let dup = format!(
-            "{SAMPLE}\n[[model]]\nname=\"a\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\nstatus=\"planned\"\n"
+            "{SAMPLE}\n[[model]]\nname=\"a\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\nredistribute=false\nhosting=\"upstream\"\nstatus=\"planned\"\n"
         );
         assert!(matches!(Manifest::parse(&dup), Err(ManifestError::Duplicate(n)) if n == "a"));
     }
 
     #[test]
     fn rejects_ready_without_checksum() {
-        let bad = "[[model]]\nname=\"c\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\nstatus=\"ready\"\nurl=\"u\"\n";
+        let bad = one("status=\"ready\"\nurl=\"https://example.invalid/c\"");
         assert!(matches!(
-            Manifest::parse(bad),
+            Manifest::parse(&bad),
             Err(ManifestError::Incomplete(_))
         ));
     }
 
     fn one(extra: &str) -> String {
         format!(
-            "[[model]]\nname=\"c\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\n{extra}\n"
+            "[[model]]\nname=\"c\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\nredistribute=false\nhosting=\"upstream\"\n{extra}\n"
         )
     }
 
     #[test]
     fn rejects_malformed_checksum() {
-        let bad = one("status=\"ready\"\nurl=\"u\"\nsha256=\"abc\"");
+        let bad = one("status=\"ready\"\nurl=\"https://e.invalid/u\"\nsha256=\"abc\"");
         assert!(matches!(
             Manifest::parse(&bad),
             Err(ManifestError::BadChecksum(_))
@@ -205,6 +278,96 @@ sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
             );
         }
         assert!(Manifest::parse(&one("status=\"planned\"\nfile=\"ok.onnx\"")).is_ok());
+    }
+
+    /// `one()` but with its own redistribute/hosting lines.
+    fn entry(fields: &str) -> String {
+        format!(
+            "[[model]]\nname=\"c\"\ntask=\"t\"\nmilestone=\"M3\"\nsource=\"s\"\nlicense=\"l\"\n{fields}\n"
+        )
+    }
+
+    fn hosting_err(fields: &str) -> bool {
+        matches!(
+            Manifest::parse(&entry(fields)),
+            Err(ManifestError::Hosting { .. })
+        )
+    }
+
+    const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn hosting_rules() {
+        let ours = format!("url=\"{RELEASE_PREFIX}c.onnx\"");
+        // Non-redistributable weights can never be our Release asset.
+        assert!(hosting_err(
+            "redistribute=false\nhosting=\"release\"\nstatus=\"planned\""
+        ));
+        assert!(hosting_err(&format!(
+            "redistribute=false\nhosting=\"upstream\"\nstatus=\"planned\"\n{ours}"
+        )));
+        assert!(hosting_err(&format!(
+            "redistribute=true\nhosting=\"convert\"\nstatus=\"planned\"\n{ours}"
+        )));
+        // Release entries point at the models-v1 Release, and only https.
+        assert!(hosting_err(
+            "redistribute=true\nhosting=\"release\"\nstatus=\"planned\"\nurl=\"https://elsewhere.invalid/c\""
+        ));
+        assert!(hosting_err(
+            "redistribute=true\nhosting=\"upstream\"\nstatus=\"planned\"\nurl=\"http://e.invalid/c\""
+        ));
+        // upstream_sha256 belongs to convert entries, which need it when ready.
+        assert!(hosting_err(&format!(
+            "redistribute=true\nhosting=\"upstream\"\nstatus=\"planned\"\nupstream_sha256=\"{SHA}\""
+        )));
+        assert!(hosting_err(&format!(
+            "redistribute=false\nhosting=\"convert\"\nstatus=\"ready\"\nurl=\"https://e.invalid/c.pth\"\nsha256=\"{SHA}\""
+        )));
+        // Valid combinations.
+        for ok in [
+            format!(
+                "redistribute=true\nhosting=\"release\"\nstatus=\"ready\"\n{ours}\nsha256=\"{SHA}\""
+            ),
+            format!(
+                "redistribute=false\nhosting=\"upstream\"\nstatus=\"ready\"\nurl=\"https://e.invalid/c.onnx\"\nsha256=\"{SHA}\""
+            ),
+            format!(
+                "redistribute=false\nhosting=\"convert\"\nstatus=\"ready\"\nurl=\"https://e.invalid/c.pth\"\nsha256=\"{SHA}\"\nupstream_sha256=\"{SHA}\""
+            ),
+        ] {
+            Manifest::parse(&entry(&ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+    }
+
+    #[test]
+    fn hosting_and_redistribute_are_required_and_fields_strict() {
+        assert!(matches!(
+            Manifest::parse(&entry("hosting=\"upstream\"\nstatus=\"planned\"")),
+            Err(ManifestError::Parse(_))
+        ));
+        assert!(matches!(
+            Manifest::parse(&entry("redistribute=true\nstatus=\"planned\"")),
+            Err(ManifestError::Parse(_))
+        ));
+        // A misspelt field is an error, not silently ignored.
+        assert!(matches!(
+            Manifest::parse(&entry(
+                "redistribute=true\nhosting=\"upstream\"\nstatus=\"planned\"\nredistibute=false"
+            )),
+            Err(ManifestError::Parse(_))
+        ));
+    }
+
+    /// The repo manifest: every non-redistributable model stays off our Release.
+    #[test]
+    fn repo_manifest_never_rehosts_restricted_weights() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/manifest.toml");
+        let m = Manifest::load(&path).unwrap();
+        for e in &m.models {
+            if !e.redistribute {
+                assert_ne!(e.hosting, Hosting::Release, "{}", e.name);
+            }
+        }
     }
 
     #[test]

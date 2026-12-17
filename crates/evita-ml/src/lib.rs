@@ -14,5 +14,5 @@ pub use backend::{
     BackendKind, FailureKind, InferError, InferenceBackend, Session, Tensor, TensorSpec,
     classify_failure,
 };
-pub use manifest::{Manifest, ModelEntry, ModelStatus};
+pub use manifest::{Hosting, Manifest, ModelEntry, ModelStatus};
 pub use store::{ModelError, ModelStore, VerifiedModel};

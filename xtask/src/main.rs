@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
-use evita_ml::{Manifest, manifest::sha256_file};
+use evita_ml::{Hosting, Manifest, manifest::sha256_file};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -74,9 +74,36 @@ fn main() -> Result<()> {
     }
 }
 
+/// Download `url` to `dest`, verifying `want` before the file appears at `dest`.
+/// No credentials are sent: our Release is public, and upstream hosts must
+/// never see a GitHub token (ADR-0004).
+fn download(name: &str, url: &str, want: &str, dest: &Path) -> Result<()> {
+    println!("fetch   {name} <- {url}");
+    let resp = ureq::get(url)
+        .set("Accept", "application/octet-stream")
+        .call()
+        .with_context(|| format!("downloading {name}"))?;
+    // Stream into `<file>.part`, verify, then rename: a partial or tampered
+    // download never sits at the path the app loads from (issue #36).
+    let tmp = dest.with_extension("part");
+    let copied = fs::File::create(&tmp)
+        .and_then(|mut f| io::copy(&mut resp.into_reader(), &mut f).map(drop));
+    if let Err(err) = copied {
+        fs::remove_file(&tmp).ok();
+        return Err(err).with_context(|| format!("downloading {name}"));
+    }
+    let got = sha256_file(&tmp)?;
+    if got != want {
+        fs::remove_file(&tmp).ok();
+        bail!("{name}: sha256 mismatch (got {got}, want {want})");
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
 fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
     fs::create_dir_all(cache)?;
-    let mut n = 0;
+    let (mut n, mut to_convert) = (0, Vec::new());
     for e in m.ready() {
         let dest = cache.join(e.file_name());
         let want = e.sha256.as_deref().unwrap_or_default();
@@ -85,34 +112,30 @@ fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
             continue;
         }
         let url = e.url.as_deref().unwrap_or_default();
-        println!("fetch   {} <- {url}", e.name);
-        // Private release assets need a token; GITHUB_TOKEN or `gh auth token`.
-        let mut req = ureq::get(url).set("Accept", "application/octet-stream");
-        if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
+        if e.hosting == Hosting::Convert {
+            // Restricted weights: fetch the upstream file, convert on this machine.
+            let src_dir = cache.join("upstream");
+            fs::create_dir_all(&src_dir)?;
+            let src = src_dir.join(format!("{}.src", e.name));
+            let src_want = e.upstream_sha256.as_deref().unwrap_or_default();
+            if !(src.exists() && sha256_file(&src)? == src_want) {
+                download(&e.name, url, src_want, &src)?;
+            }
+            to_convert.push(e.name.as_str());
+            continue;
         }
-        let resp = req
-            .call()
-            .with_context(|| format!("downloading {}", e.name))?;
-        // Stream into `<file>.part`, verify, then rename: a partial or tampered
-        // download never sits at the path the app loads from (issue #36).
-        let tmp = dest.with_extension("part");
-        let copied = fs::File::create(&tmp)
-            .and_then(|mut f| io::copy(&mut resp.into_reader(), &mut f).map(drop));
-        if let Err(err) = copied {
-            fs::remove_file(&tmp).ok();
-            return Err(err).with_context(|| format!("downloading {}", e.name));
-        }
-        let got = sha256_file(&tmp)?;
-        if got != want {
-            fs::remove_file(&tmp).ok();
-            bail!("{}: sha256 mismatch (got {got}, want {want})", e.name);
-        }
-        fs::rename(&tmp, &dest)?;
+        download(&e.name, url, want, &dest)?;
         n += 1;
     }
     let planned = m.models.len() - m.ready().count();
     println!("{n} downloaded; {planned} model(s) still planned (not yet published)");
+    if !to_convert.is_empty() {
+        println!(
+            "{} model(s) need a local conversion from their upstream file (ADR-0004): {}",
+            to_convert.len(),
+            to_convert.join(", ")
+        );
+    }
     Ok(())
 }
 

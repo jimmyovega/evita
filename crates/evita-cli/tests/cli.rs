@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
-const MANIFEST: &str = "[[model]]\nname = \"a\"\ntask = \"t\"\nmilestone = \"M3\"\nsource = \"s\"\nlicense = \"MIT\"\nstatus = \"planned\"\n";
+const MANIFEST: &str = "[[model]]\nname = \"a\"\ntask = \"t\"\nmilestone = \"M3\"\nsource = \"s\"\nlicense = \"MIT\"\nredistribute = true\nhosting = \"upstream\"\nstatus = \"planned\"\n";
 
 fn temp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("evita-cli-it-{name}-{}", std::process::id()));

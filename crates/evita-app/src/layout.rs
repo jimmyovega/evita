@@ -36,6 +36,17 @@ pub fn reveal_thumb(thumb: &egui::Response) {
     thumb.scroll_to_me(None);
 }
 
+/// Whether a thumbnail counts as shown: inside the strip's view, give or take
+/// half a point.
+///
+/// M2 Linux gate finding: thumbnails are 115.2 points wide, so the scroll
+/// offset is fractional and, for some photo counts, the last thumbnail ends a
+/// fraction of a pixel past the view (0.4 pt with 29 photos). An exact
+/// containment check called that "lost"; on screen it is fully shown.
+pub fn thumb_in_view(clip: egui::Rect, thumb: egui::Rect) -> bool {
+    clip.expand(0.5).contains_rect(thumb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,10 +54,21 @@ mod tests {
     /// Lay out a strip of `n` thumbnails, revealing `selected` if `follow`,
     /// and return whether the selected thumbnail is fully inside the view.
     fn strip_shows(ctx: &egui::Context, n: usize, selected: usize, follow: bool) -> bool {
+        strip_shows_sized(ctx, 800.0, egui::vec2(120.0, 90.0), n, selected, follow)
+    }
+
+    fn strip_shows_sized(
+        ctx: &egui::Context,
+        width: f32,
+        thumb: egui::Vec2,
+        n: usize,
+        selected: usize,
+        follow: bool,
+    ) -> bool {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(800.0, 200.0),
+                egui::vec2(width, 200.0),
             )),
             ..Default::default()
         };
@@ -61,13 +83,12 @@ mod tests {
             let mut frame = ctx.run_ui(raw, |ui| {
                 filmstrip_scroll(ui, |ui| {
                     for k in 0..n {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(120.0, 90.0), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(thumb, egui::Sense::click());
                         if k == selected {
                             if follow {
                                 reveal_thumb(&resp);
                             }
-                            visible = ui.clip_rect().contains_rect(rect);
+                            visible = thumb_in_view(ui.clip_rect(), rect);
                         }
                     }
                 });
@@ -84,6 +105,29 @@ mod tests {
         for k in (0..60).chain((0..60).rev()) {
             assert!(strip_shows(&ctx, 60, k, true), "photo {k} is out of view");
         }
+    }
+
+    /// M2 Linux gate regression: the app's fractional thumbnail size (115.2 pt)
+    /// left the last of 29 photos a fraction of a point past the view.
+    #[test]
+    fn filmstrip_shows_the_last_photo_with_fractional_thumbnails() {
+        let thumb = egui::vec2(115.2, 131.2);
+        for n in 20..=40 {
+            let ctx = egui::Context::default();
+            assert!(
+                strip_shows_sized(&ctx, 1400.0, thumb, n, n - 1, true),
+                "last of {n} photos is out of view"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_pixel_overhang_counts_as_shown_but_a_pixel_does_not() {
+        let clip = egui::Rect::from_min_max(egui::pos2(8.0, 0.0), egui::pos2(1392.0, 100.0));
+        let at =
+            |x1: f32| egui::Rect::from_min_max(egui::pos2(x1 - 115.2, 0.0), egui::pos2(x1, 90.0));
+        assert!(thumb_in_view(clip, at(1392.4)));
+        assert!(!thumb_in_view(clip, at(1393.0)));
     }
 
     /// Documents the bug: without revealing, a far photo stays out of view.

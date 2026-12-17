@@ -63,6 +63,41 @@ fn sample(img: &ImageF32, p: Point) -> Option<[f32; 3]> {
     Some(out)
 }
 
+/// Average `factor × factor` blocks (in linear light) so a later warp that
+/// shrinks a lot does not alias. Pixel `(x, y)` of the result covers source
+/// pixels `[x·k, (x+1)·k)`, so image → result is an exact scale by `1/k`; the
+/// last `< k` columns/rows are dropped unless that would leave nothing.
+pub fn box_downscale(img: &ImageF32, factor: u32) -> ImageF32 {
+    let k = factor.max(1);
+    let (w, h) = (img.width(), img.height());
+    let (ow, oh) = ((w / k).max(1), (h / k).max(1));
+    let (bw, bh) = (k.min(w), k.min(h));
+    let src = img.pixels();
+    let mut data = vec![0.0f32; ow as usize * oh as usize * ImageF32::CHANNELS];
+    let n = (bw * bh) as f32;
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let mut acc = [0.0f32; 4];
+            for y in oy * k..oy * k + bh {
+                let row = (y as usize * w as usize + (ox * k) as usize) * ImageF32::CHANNELS;
+                for px in src[row..row + bw as usize * ImageF32::CHANNELS]
+                    .as_chunks::<4>()
+                    .0
+                {
+                    for (a, v) in acc.iter_mut().zip(px) {
+                        *a += v;
+                    }
+                }
+            }
+            let o = (oy as usize * ow as usize + ox as usize) * ImageF32::CHANNELS;
+            for c in 0..4 {
+                data[o + c] = acc[c] / n;
+            }
+        }
+    }
+    ImageF32::from_raw(ow, oh, data).expect("size checked above")
+}
+
 /// Warp `img` into a `1 × 3 × H × W` NCHW tensor. `image_to_model` maps image
 /// coordinates to model-input coordinates (e.g. [`crate::geom::Letterbox::to_model`]
 /// or [`Affine::aligned_crop`]). Each output pixel centre is mapped back and
@@ -123,6 +158,20 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn box_downscale_averages_blocks() {
+        let img = ramp(7, 5);
+        let small = box_downscale(&img, 2);
+        assert_eq!((small.width(), small.height()), (3, 2));
+        let want =
+            (img.get(2, 2)[0] + img.get(3, 2)[0] + img.get(2, 3)[0] + img.get(3, 3)[0]) / 4.0;
+        assert!((small.get(1, 1)[0] - want).abs() < 1e-6);
+        // Larger factor than the image: one pixel, the mean of what exists.
+        let one = box_downscale(&ramp(3, 2), 8);
+        assert_eq!((one.width(), one.height()), (1, 1));
+        assert_eq!(box_downscale(&img, 1).pixels(), img.pixels());
     }
 
     #[test]

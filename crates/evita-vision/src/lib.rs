@@ -2,6 +2,7 @@
 //! and cached (M3, #100). Every slider afterwards is a cheap GPU pass over the
 //! cached results.
 //!
+//! - [`face`]: face detection (YuNet): boxes, five keypoints, scores.
 //! - [`geom`]: coordinate mapping (EXIF orientation, letterbox, aligned crops).
 //! - [`preprocess`]: image → model input tensor through one tested warp.
 //! - [`mask`]: soft masks stored as u8 at analysis resolution.
@@ -10,15 +11,17 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod face;
 pub mod geom;
 pub mod mask;
 pub mod preprocess;
 pub mod runner;
 
 pub use cache::{AnalysisCache, CacheKey, Entry, ImageId, Lookup};
+pub use face::{FACE_DETECT_TASK, Face, FaceDetections, FaceDetector, YUNET_MODEL};
 pub use geom::{Affine, Letterbox, Orientation, Point, Rect};
 pub use mask::MaskPlane;
-pub use preprocess::{InputSpec, warp_to_tensor};
+pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{
     AnalyzeError, Analyzed, Analyzer, BatchReport, CancelToken, Photo, RunCtx, Runner, Source,
 };

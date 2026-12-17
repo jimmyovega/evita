@@ -100,6 +100,8 @@ pub struct EditorApp {
     error: Option<String>,
     report: Option<String>,
     probe: Probe,
+    /// Last `pixels_per_point` seen, so a scale change is logged once.
+    last_ppp: Option<f32>,
 }
 
 impl std::fmt::Debug for EditorApp {
@@ -165,6 +167,7 @@ impl EditorApp {
             error: None,
             report: None,
             probe: Probe::default(),
+            last_ppp: None,
         };
         app.add_paths(files);
         app
@@ -542,6 +545,28 @@ impl EditorApp {
                 }
                 ui.label("Shortcuts: B brush · E eraser · H hand · [ ] size · \\ split · M mask · F fit · 1 100% · Left/Right arrows photos · Esc cancel stroke. Hold Space or use the middle button to pan.");
             });
+        });
+    }
+
+    /// Debug log line when the display scale changes (monitor scale, moving
+    /// to another monitor); `cargo xtask gate-hyprland` (#93) reads it.
+    fn log_scale_change(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        if self.last_ppp == Some(ppp) {
+            return;
+        }
+        self.last_ppp = Some(ppp);
+        let screen = ctx.content_rect().size();
+        let last = self
+            .current
+            .as_ref()
+            .and_then(|c| c.preview.last_ms)
+            .map_or("-".into(), |ms| format!("{ms:.1}"));
+        crate::logging::debug(|| {
+            format!(
+                "pixels_per_point {ppp:.3}, window {:.0}x{:.0} pt, last preview {last} ms",
+                screen.x, screen.y
+            )
         });
     }
 
@@ -1084,6 +1109,7 @@ fn proxy_size(gpu: Option<&Shared>) -> u32 {
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.log_scale_change(&ctx);
         {
             let rs = frame.wgpu_render_state();
             let mut guard = rs.map(|r| r.renderer.write());

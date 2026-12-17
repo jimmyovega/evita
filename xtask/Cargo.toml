@@ -11,6 +11,8 @@ evita-io.workspace = true
 evita-ml.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+ctrlc = { version = "3", features = ["termination"] }
 toml.workspace = true
 ureq = "2"
 

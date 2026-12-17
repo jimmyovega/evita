@@ -101,8 +101,16 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 
 Each mission was checked against its bug: putting #80, #81, #82 or #87 back makes it fail.
 
+**Hyprland window checks (`cargo xtask gate-hyprland`, #93; in `xtask/src/gate_hyprland.rs`):** Linux only, inside a Hyprland session; Mission 6 of the charter.
+- Launches the release editor on a synthetic photo with `EVITA_LOG=debug` and a temporary log folder, finds its window (app id `evita`) with `hyprctl -j clients`.
+- Tile → float → resize 800×600, 1200×800, 1600×950 → fullscreen → back → tile, checking the window geometry after each step.
+- Monitor scale 1×, 1.25×, 1.5×: the app must log the matching `pixels_per_point` (with the last preview time) and its window must fit the monitor. The original monitor line is always restored: on return, panic, Ctrl+C or SIGTERM (not SIGKILL: then `hyprctl reload`).
+- The app must stay alive, and its log must have no panic, `GPU error` or `Missing texture` line.
+- `--screenshots` saves `grim` shots of the window under `target/gate-hyprland/` (synthetic photo only, never committed).
+- Speaks both the Lua (0.55+, `hyprctl eval`) and the older `keyword` syntax.
+- Not automated: drag and drop from the file manager and the portal open/save dialogs.
+
 **Not yet scripted:**
-- Hyprland window management and scaling (#93).
 - Quitting with an export running.
 - Pen pressure.
 - Preview-vs-export pixel agreement (GPU = CPU parity is already in CI).

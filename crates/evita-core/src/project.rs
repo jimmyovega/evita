@@ -11,9 +11,21 @@
 //!
 //! Autosave keeps the previous good save: if the latest is corrupt, loading
 //! falls back to it.
+//!
+//! ## Versions
+//! - **1** (M1–M2): a photo's edits are one list of ops, each with an optional
+//!   brush mask.
+//! - **2** (M3, #91): whole-image ops plus local layers ([`crate::layer`]).
+//!   Version 1 files are migrated on load: unmasked ops stay whole-image ops,
+//!   and each masked op (in M2, skin smoothing with its painted mask) becomes
+//!   one layer holding that op with the mask as its brush source. Files are
+//!   always written as the current version.
 
-use crate::edit::EditOp;
+use crate::edit::{EditOp, EffectId};
+use crate::layer::{EditStack, Layer, LayerId, MaskSpec};
+use crate::mask::Mask;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -21,15 +33,17 @@ use std::{
 use thiserror::Error;
 
 /// The project-file version this build writes and reads.
-pub const PROJECT_VERSION: u32 = 1;
+pub const PROJECT_VERSION: u32 = 2;
 /// The preset-file version this build writes and reads.
-pub const PRESET_VERSION: u32 = 1;
+pub const PRESET_VERSION: u32 = 2;
+/// The oldest project and preset version this build still reads (migrated).
+pub const OLDEST_VERSION: u32 = 1;
 
 /// Largest project or preset file accepted. Real ones are a few KB per photo.
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// Most photos in one project.
 pub const MAX_IMAGES: usize = 100_000;
-/// Most edit ops on one photo or in one preset.
+/// Most edit ops on one photo or in one preset, layers included.
 pub const MAX_OPS: usize = 1_000;
 /// Longest string (path, name, effect id, parameter name), in bytes.
 pub const MAX_STRING: usize = 4_096;
@@ -44,7 +58,9 @@ pub enum ProjectError {
         found: u32,
         supported: u32,
     },
-    #[error("{what} has unsupported version {found} (this build reads version {supported})")]
+    #[error(
+        "{what} has unsupported version {found} (this build reads versions {OLDEST_VERSION} to {supported})"
+    )]
     BadVersion {
         what: &'static str,
         found: u32,
@@ -52,6 +68,8 @@ pub enum ProjectError {
     },
     #[error("not a valid {1}: {0}")]
     Parse(serde_json::Error, &'static str),
+    #[error("{what} has bad layers: {0}", what = .1)]
+    Layers(crate::layer::LayerError, &'static str),
     #[error("{what} is too large: {detail}")]
     TooLarge { what: &'static str, detail: String },
     #[error("path {path:?} in the project is not allowed: {reason}")]
@@ -78,8 +96,30 @@ pub struct ProjectImage {
     /// Relative to the project folder (forward slashes), or absolute inside an
     /// import root. Resolve with [`Project::resolve_source`], never directly.
     pub source: String,
+    /// Whole-image ops.
     #[serde(default)]
     pub ops: Vec<EditOp>,
+    /// Local adjustment layers, after the whole-image ops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+}
+
+impl ProjectImage {
+    pub fn new(source: impl Into<String>, edits: EditStack) -> Self {
+        Self {
+            source: source.into(),
+            ops: edits.ops,
+            layers: edits.layers,
+        }
+    }
+
+    /// The photo's edits.
+    pub fn edits(&self) -> EditStack {
+        EditStack {
+            ops: self.ops.clone(),
+            layers: self.layers.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,15 +139,18 @@ impl Default for Project {
     }
 }
 
-/// A named, reusable edit list.
+/// A named, reusable set of edits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     pub version: u32,
     #[serde(default)]
     pub name: String,
+    /// Whole-image ops.
     #[serde(default)]
     pub ops: Vec<EditOp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
 }
 
 impl Preset {
@@ -116,13 +159,34 @@ impl Preset {
             version: PRESET_VERSION,
             name: name.to_owned(),
             ops,
+            layers: Vec::new(),
+        }
+    }
+
+    /// The preset's edits.
+    pub fn edits(&self) -> EditStack {
+        EditStack {
+            ops: self.ops.clone(),
+            layers: self.layers.clone(),
         }
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let p: Self = parse_versioned(bytes, "preset", PRESET_VERSION)?;
+        let p: Self = match parse_versioned(bytes, "preset", PRESET_VERSION)? {
+            (1, bytes) => {
+                let v1: PresetV1 = parse(bytes, "preset")?;
+                let e = migrate_ops(v1.ops);
+                Preset {
+                    version: PRESET_VERSION,
+                    name: v1.name,
+                    ops: e.ops,
+                    layers: e.layers,
+                }
+            }
+            (_, bytes) => parse(bytes, "preset")?,
+        };
         check_str("preset", &p.name)?;
-        check_ops("preset", &p.ops)?;
+        check_edits("preset", &p.ops, &p.layers)?;
         Ok(p)
     }
 
@@ -137,7 +201,20 @@ impl Preset {
 
 impl Project {
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let p: Self = parse_versioned(bytes, "project", PROJECT_VERSION)?;
+        let p: Self = match parse_versioned(bytes, "project", PROJECT_VERSION)? {
+            (1, bytes) => {
+                let v1: ProjectV1 = parse(bytes, "project")?;
+                Project {
+                    version: PROJECT_VERSION,
+                    images: v1
+                        .images
+                        .into_iter()
+                        .map(|i| ProjectImage::new(i.source, migrate_ops(i.ops)))
+                        .collect(),
+                }
+            }
+            (_, bytes) => parse(bytes, "project")?,
+        };
         if p.images.len() > MAX_IMAGES {
             return Err(ProjectError::TooLarge {
                 what: "project",
@@ -146,7 +223,7 @@ impl Project {
         }
         for img in &p.images {
             check_str("project", &img.source)?;
-            check_ops("project", &img.ops)?;
+            check_edits("project", &img.ops, &img.layers)?;
         }
         Ok(p)
     }
@@ -264,16 +341,113 @@ fn canonical_prefix(p: &Path) -> PathBuf {
     }
 }
 
+// ---- version 1 (M1–M2): each op may carry a brush mask --------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditOpV1 {
+    effect: EffectId,
+    #[serde(default, deserialize_with = "crate::edit::finite_params")]
+    params: BTreeMap<String, f32>,
+    #[serde(default = "enabled_v1")]
+    enabled: bool,
+    #[serde(default)]
+    mask: Option<Mask>,
+}
+
+fn enabled_v1() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectImageV1 {
+    source: String,
+    #[serde(default)]
+    ops: Vec<EditOpV1>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectV1 {
+    #[allow(dead_code)]
+    version: u32,
+    #[serde(default)]
+    images: Vec<ProjectImageV1>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetV1 {
+    #[allow(dead_code)]
+    version: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    ops: Vec<EditOpV1>,
+}
+
+/// Name for a layer migrated from a masked op.
+fn layer_name(effect: &str) -> String {
+    match effect {
+        "skin.smooth" => "Skin smoothing".into(),
+        "exposure" => "Exposure".into(),
+        other => other.into(),
+    }
+}
+
+/// Version 1 → 2: unmasked ops stay whole-image ops (in order); each masked
+/// op becomes a layer of its own (in order), its mask the layer's brush.
+///
+/// Version 1 rendered ops strictly in list order. Global ops now render
+/// before layers, so a v1 list with a masked op *before* an unmasked one
+/// would change order; the M2 editor always wrote exposure (unmasked) before
+/// skin smoothing (masked), so its projects render the same.
+fn migrate_ops(v1: Vec<EditOpV1>) -> EditStack {
+    let mut out = EditStack::default();
+    for o in v1 {
+        let op = EditOp {
+            effect: o.effect,
+            params: o.params,
+            enabled: o.enabled,
+        };
+        match o.mask {
+            None => out.ops.push(op),
+            Some(mask) => {
+                let id = out.next_id();
+                let mut layer = Layer::new(id, layer_name(&op.effect.0));
+                layer.mask = MaskSpec::from_brush(mask);
+                layer.ops.push(op);
+                out.layers.push(layer);
+            }
+        }
+    }
+    debug_assert!(out.layers.iter().all(|l| l.id != LayerId(0)));
+    out
+}
+
+// ---- parsing -----------------------------------------------------------
+
 #[derive(Deserialize)]
 struct VersionOnly {
     version: Option<u32>,
 }
 
-fn parse_versioned<T: serde::de::DeserializeOwned>(
+fn parse<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     what: &'static str,
-    supported: u32,
 ) -> Result<T, ProjectError> {
+    serde_json::from_slice(bytes).map_err(|e| ProjectError::Parse(e, what))
+}
+
+/// Check the size, framing and version of a file. Returns the version and
+/// the JSON bytes (BOM removed) for the caller to parse with that version's
+/// schema.
+fn parse_versioned<'a>(
+    bytes: &'a [u8],
+    what: &'static str,
+    supported: u32,
+) -> Result<(u32, &'a [u8]), ProjectError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ProjectError::TooLarge {
             what,
@@ -292,30 +466,18 @@ fn parse_versioned<T: serde::de::DeserializeOwned>(
     // Version first, ignoring other fields, so a newer file gets a clear message.
     let v: VersionOnly = serde_json::from_slice(bytes).map_err(|e| ProjectError::Parse(e, what))?;
     match v.version {
-        Some(found) if found > supported => {
-            return Err(ProjectError::TooNew {
-                what,
-                found,
-                supported,
-            });
-        }
-        Some(found) if found != supported => {
-            return Err(ProjectError::BadVersion {
-                what,
-                found,
-                supported,
-            });
-        }
-        Some(_) => {}
-        None => {
-            return Err(ProjectError::BadVersion {
-                what,
-                found: 0,
-                supported,
-            });
-        }
+        Some(found) if found > supported => Err(ProjectError::TooNew {
+            what,
+            found,
+            supported,
+        }),
+        Some(found) if found >= OLDEST_VERSION => Ok((found, bytes)),
+        found => Err(ProjectError::BadVersion {
+            what,
+            found: found.unwrap_or(0),
+            supported,
+        }),
     }
-    serde_json::from_slice(bytes).map_err(|e| ProjectError::Parse(e, what))
 }
 
 fn check_str(what: &'static str, s: &str) -> Result<(), ProjectError> {
@@ -328,14 +490,16 @@ fn check_str(what: &'static str, s: &str) -> Result<(), ProjectError> {
     Ok(())
 }
 
-fn check_ops(what: &'static str, ops: &[EditOp]) -> Result<(), ProjectError> {
-    if ops.len() > MAX_OPS {
+fn check_edits(what: &'static str, ops: &[EditOp], layers: &[Layer]) -> Result<(), ProjectError> {
+    let n = ops.len() + layers.iter().map(|l| l.ops.len()).sum::<usize>();
+    if n > MAX_OPS {
         return Err(ProjectError::TooLarge {
             what,
-            detail: format!("{} edits on one photo (limit {MAX_OPS})", ops.len()),
+            detail: format!("{n} edits on one photo (limit {MAX_OPS})"),
         });
     }
-    for op in ops {
+    crate::layer::validate_layers(layers).map_err(|e| ProjectError::Layers(e, what))?;
+    for op in ops.iter().chain(layers.iter().flat_map(|l| &l.ops)) {
         check_str(what, &op.effect.0)?;
         for k in op.params.keys() {
             check_str(what, k)?;
@@ -457,8 +621,116 @@ mod tests {
             images: vec![ProjectImage {
                 source: "shoot/a.jpg".into(),
                 ops: vec![EditOp::new("exposure").with("ev", 0.5)],
+                layers: Vec::new(),
             }],
         }
+    }
+
+    /// A project as the M2 editor saved it: exposure on the whole image,
+    /// skin smoothing limited to a painted mask.
+    const M2_PROJECT: &str = r#"{
+  "version": 1,
+  "images": [
+    {
+      "source": "shoot/a.jpg",
+      "ops": [
+        { "effect": "exposure", "params": { "ev": 0.35 }, "enabled": true },
+        {
+          "effect": "skin.smooth",
+          "params": { "amount": 0.7, "size": 24.0, "texture": 0.8 },
+          "enabled": true,
+          "mask": { "strokes": [
+            { "erase": false, "radius": 0.03, "hardness": 0.5, "opacity": 1.0,
+              "points": [[0.4, 0.3], [0.45, 0.32]] },
+            { "erase": true, "radius": 0.01, "hardness": 0.5, "opacity": 0.6,
+              "points": [[0.42, 0.31]] }
+          ] }
+        }
+      ]
+    },
+    { "source": "shoot/b.jpg" }
+  ]
+}"#;
+
+    #[test]
+    fn m2_project_migrates_to_layers_and_round_trips() {
+        let p = Project::from_json(M2_PROJECT.as_bytes()).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION);
+        let a = &p.images[0];
+        assert_eq!(a.ops, vec![EditOp::new("exposure").with("ev", 0.35)]);
+        assert_eq!(a.layers.len(), 1, "the masked skin op became one layer");
+        let l = &a.layers[0];
+        assert_eq!(
+            (l.id, l.name.as_str(), l.visible),
+            (LayerId(1), "Skin smoothing", true)
+        );
+        assert_eq!(l.ops.len(), 1);
+        assert_eq!(l.ops[0].effect.0, "skin.smooth");
+        assert_eq!(l.ops[0].params["amount"], 0.7);
+        let brush = l.mask.brush().expect("brush source");
+        assert_eq!(brush.strokes.len(), 2);
+        assert!(brush.strokes[1].erase);
+        assert_eq!(l.mask.sources.len(), 1);
+        assert!(!l.mask.invert);
+        assert!(p.images[1].ops.is_empty() && p.images[1].layers.is_empty());
+        // Saved as version 2, and reads back identically.
+        let json = p.to_json();
+        assert!(json.contains("\"version\": 2"), "{json}");
+        assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
+    }
+
+    #[test]
+    fn v1_masked_ops_each_become_a_layer_in_order() {
+        let v1 = br#"{"version":1,"name":"p","ops":[
+            {"effect":"exposure","params":{"ev":1},"mask":{"strokes":[]}},
+            {"effect":"blur.box","params":{"radius":2}},
+            {"effect":"skin.smooth","enabled":false,"mask":{"strokes":[]}}]}"#;
+        let p = Preset::from_json(v1).unwrap();
+        assert_eq!(p.version, PRESET_VERSION);
+        assert_eq!(p.ops.len(), 1);
+        assert_eq!(p.ops[0].effect.0, "blur.box");
+        let names: Vec<_> = p.layers.iter().map(|l| (l.id.0, l.name.as_str())).collect();
+        assert_eq!(names, [(1, "Exposure"), (2, "Skin smoothing")]);
+        assert!(!p.layers[1].ops[0].enabled, "disabled stays disabled");
+        assert_eq!(Preset::from_json(p.to_json().as_bytes()).unwrap(), p);
+    }
+
+    #[test]
+    fn v2_layers_round_trip_and_are_validated() {
+        use crate::layer::{AiSource, Combine, MaskItem, MaskSource};
+        let mut l = Layer::new(LayerId(4), "Background");
+        l.mask.sources.push(MaskItem {
+            combine: Combine::Add,
+            source: MaskSource::Ai(AiSource::Background),
+        });
+        l.mask.invert = true;
+        l.ops.push(EditOp::new("exposure").with("ev", -0.5));
+        let mut p = sample();
+        p.images[0].layers.push(l.clone());
+        let back = Project::from_json(p.to_json().as_bytes()).unwrap();
+        assert_eq!(back, p);
+        // Duplicate ids are refused.
+        p.images[0].layers.push(l);
+        let e = Project::from_json(p.to_json().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("used twice"), "{e}");
+        // So are masks on version 2 ops, and layers in a version 1 file.
+        for bad in [
+            &br#"{"version":2,"images":[{"source":"a.jpg","ops":[{"effect":"x","mask":{"strokes":[]}}]}]}"#[..],
+            br#"{"version":1,"images":[{"source":"a.jpg","layers":[]}]}"#,
+        ] {
+            assert!(Project::from_json(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        // Layer ops count towards the per-photo cap.
+        let mut big = Layer::new(LayerId(1), "big");
+        big.ops = vec![EditOp::new("exposure"); MAX_OPS];
+        let mut p = sample();
+        p.images[0].layers = vec![big];
+        assert!(matches!(
+            Project::from_json(p.to_json().as_bytes()),
+            Err(ProjectError::TooLarge { .. })
+        ));
     }
 
     #[test]
@@ -505,9 +777,9 @@ mod tests {
     fn versions_are_checked_first() {
         // Newer file with fields this build doesn't know: the message is about
         // the version, not the field.
-        let newer = br#"{"version": 2, "images": [], "layers": {}}"#;
+        let newer = br#"{"version": 3, "images": [], "groups": {}}"#;
         let e = Project::from_json(newer).unwrap_err().to_string();
-        assert!(e.contains("version 2") && e.contains("Update Evita"), "{e}");
+        assert!(e.contains("version 3") && e.contains("Update Evita"), "{e}");
         for bad in [&br#"{"version": 0}"#[..], br#"{"images": []}"#] {
             let e = Project::from_json(bad).unwrap_err().to_string();
             assert!(e.contains("unsupported version"), "{e}");

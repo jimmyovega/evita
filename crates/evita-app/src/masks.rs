@@ -1,0 +1,325 @@
+//! The Masks panel (#91) and the adjustments of the selected target.
+//!
+//! "Whole image" holds the global adjustments; each layer below it has a mask
+//! and adjustments of its own. Selecting a row shows its adjustments and makes
+//! the brush paint on that layer (painting with "Whole image" selected adds a
+//! layer). Every action is one undo step.
+
+use crate::edits::{EXPOSURE, Edits, SKIN, Target};
+use evita_core::{AiMasks, AiSource, Combine, LayerId, MaskSource};
+
+/// What a panel did this frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    /// The edits or the overlay changed: render again.
+    pub changed: bool,
+    /// Record an undo step now.
+    pub commit: Option<&'static str>,
+    /// Record an undo step once the pointer is released (colour picker).
+    pub commit_on_release: Option<&'static str>,
+}
+
+impl Outcome {
+    fn merge(&mut self, o: Outcome) {
+        self.changed |= o.changed;
+        self.commit = self.commit.or(o.commit);
+        self.commit_on_release = self.commit_on_release.or(o.commit_on_release);
+    }
+
+    fn step(&mut self, label: &'static str) {
+        self.changed = true;
+        self.commit = Some(label);
+    }
+}
+
+/// Why an AI source shows greyed out until scene analysis provides it.
+pub fn ai_missing_reason(s: AiSource) -> &'static str {
+    match s {
+        AiSource::Subject | AiSource::Background => {
+            "Not computed yet: subject and background masks come with scene analysis (#83). Until then this source is empty."
+        }
+        AiSource::Skin => {
+            "Not computed yet: the skin mask comes with face parsing (#103). Until then this source is empty."
+        }
+    }
+}
+
+/// Layer list, layer actions and the selected layer's mask.
+pub fn masks_panel(ui: &mut egui::Ui, e: &mut Edits, show_mask: &mut bool) -> Outcome {
+    let mut out = Outcome::default();
+    ui.heading("Masks");
+    let sel = e.selected();
+    if ui
+        .selectable_label(sel == Target::Global, "Whole image")
+        .clicked()
+    {
+        e.select(Target::Global);
+        out.changed = true;
+    }
+    let rows: Vec<(LayerId, String, bool, [u8; 3])> = e
+        .stack()
+        .layers
+        .iter()
+        .map(|l| (l.id, l.name.clone(), l.visible, l.color))
+        .collect();
+    egui::ScrollArea::vertical()
+        .id_salt("layers")
+        .max_height(150.0)
+        .show(ui, |ui| {
+            for (id, name, visible, color) in &rows {
+                ui.horizontal(|ui| {
+                    let mut vis = *visible;
+                    if ui
+                        .add(egui::Checkbox::without_text(&mut vis))
+                        .on_hover_text("Show or hide this mask's adjustments")
+                        .changed()
+                    {
+                        e.set_visible(*id, vis);
+                        out.step(if vis { "Show mask" } else { "Hide mask" });
+                    }
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        r,
+                        2.0,
+                        egui::Color32::from_rgb(color[0], color[1], color[2]),
+                    );
+                    let text = if *visible {
+                        egui::RichText::new(name)
+                    } else {
+                        egui::RichText::new(name).weak()
+                    };
+                    if ui
+                        .selectable_label(sel == Target::Layer(*id), text)
+                        .clicked()
+                    {
+                        e.select(Target::Layer(*id));
+                        out.changed = true;
+                    }
+                });
+            }
+        });
+    let sel_layer = e.selected_layer().map(|l| l.id);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Add mask").clicked() {
+            e.add_layer();
+            out.step("Add mask");
+        }
+        let on = sel_layer.is_some();
+        if ui.add_enabled(on, egui::Button::new("Duplicate")).clicked()
+            && let Some(id) = sel_layer
+        {
+            e.duplicate_layer(id);
+            out.step("Duplicate mask");
+        }
+        if ui.add_enabled(on, egui::Button::new("Up")).clicked()
+            && let Some(id) = sel_layer
+        {
+            e.move_layer(id, -1);
+            out.step("Move mask");
+        }
+        if ui.add_enabled(on, egui::Button::new("Down")).clicked()
+            && let Some(id) = sel_layer
+        {
+            e.move_layer(id, 1);
+            out.step("Move mask");
+        }
+        if ui.add_enabled(on, egui::Button::new("Delete")).clicked()
+            && let Some(id) = sel_layer
+        {
+            e.delete_layer(id);
+            out.step("Delete mask");
+        }
+    });
+    if ui.checkbox(show_mask, "Show mask (M)").changed() {
+        out.changed = true;
+    }
+    out
+}
+
+/// The selected layer's name, colour and mask sources.
+pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcome {
+    let mut out = Outcome::default();
+    let Some(layer) = e.selected_layer().cloned() else {
+        return out;
+    };
+    let id = layer.id;
+    ui.heading("Mask");
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        let mut name = layer.name.clone();
+        let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0));
+        if r.changed() {
+            e.rename_layer(id, &name);
+            out.changed = true;
+        }
+        if r.lost_focus() {
+            out.commit = Some("Rename mask");
+        }
+        let mut c = layer.color;
+        if ui
+            .color_edit_button_srgb(&mut c)
+            .on_hover_text("Overlay colour")
+            .changed()
+        {
+            e.set_color(id, c);
+            out.changed = true;
+            out.commit_on_release = Some("Mask colour");
+        }
+    });
+    let mut remove = None;
+    for (i, item) in layer.mask.sources.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let mut combine = item.combine;
+            if i > 0 {
+                egui::ComboBox::from_id_salt(("combine", id.0, i))
+                    .width(80.0)
+                    .selected_text(combine.label())
+                    .show_ui(ui, |ui| {
+                        for c in [Combine::Add, Combine::Subtract, Combine::Intersect] {
+                            ui.selectable_value(&mut combine, c, c.label());
+                        }
+                    });
+                if combine != item.combine
+                    && let Some(m) = e.mask_mut(id)
+                {
+                    m.sources[i].combine = combine;
+                    out.step("Mask sources");
+                }
+            }
+            match &item.source {
+                MaskSource::Brush(m) => {
+                    let n = m.strokes.len();
+                    ui.label(format!(
+                        "Brush, {n} stroke{}",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                MaskSource::Ai(a) if ai.has(*a) => {
+                    ui.label(a.label());
+                }
+                MaskSource::Ai(a) => {
+                    ui.label(egui::RichText::new(format!("{} (no mask yet)", a.label())).weak())
+                        .on_hover_text(ai_missing_reason(*a));
+                }
+            }
+            if ui
+                .small_button("x")
+                .on_hover_text("Remove this source")
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove
+        && let Some(m) = e.mask_mut(id)
+    {
+        m.sources.remove(i);
+        out.step("Mask sources");
+    }
+    ui.horizontal_wrapped(|ui| {
+        for a in AiSource::ALL {
+            let r = ui.button(format!("+ {}", a.label()));
+            let r = if ai.has(a) {
+                r
+            } else {
+                r.on_hover_text(ai_missing_reason(a))
+            };
+            if r.clicked() {
+                e.add_ai_source(id, a, Combine::Add);
+                out.step("Mask sources");
+            }
+        }
+        if layer.mask.brush_index().is_none() && ui.button("+ Brush").clicked() {
+            e.ensure_brush(id);
+            out.step("Mask sources");
+        }
+    });
+    let mut invert = layer.mask.invert;
+    if ui.checkbox(&mut invert, "Invert").changed()
+        && let Some(m) = e.mask_mut(id)
+    {
+        m.invert = invert;
+        out.step("Invert mask");
+    }
+    out
+}
+
+/// Exposure and skin smoothing for the selected target.
+pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits) -> Outcome {
+    let mut out = Outcome::default();
+    let t = e.selected();
+    let title = match e.selected_layer() {
+        Some(l) => format!("Adjustments: {}", l.name),
+        None => "Adjustments: Whole image".to_owned(),
+    };
+    ui.label(egui::RichText::new(title).strong());
+
+    ui.heading("Light");
+    let mut ev = e.param(t, EXPOSURE, "ev");
+    let r = ui.add(
+        egui::Slider::new(&mut ev, -3.0..=3.0)
+            .text("Exposure")
+            .suffix(" EV"),
+    );
+    if r.changed() {
+        e.set_param(t, EXPOSURE, "ev", ev);
+        out.changed = true;
+    }
+    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+        out.commit = Some("Exposure");
+    }
+    if r.double_clicked() {
+        e.set_param(t, EXPOSURE, "ev", 0.0);
+        out.step("Exposure");
+    }
+
+    ui.add_space(8.0);
+    ui.heading("Skin smoothing");
+    let mut on = e.enabled(t, SKIN);
+    if ui.checkbox(&mut on, "On").changed() {
+        e.set_enabled(t, SKIN, on);
+        out.step("Skin on/off");
+    }
+    for (name, label, range, step) in [
+        ("amount", "Amount", 0.0..=1.0, 0.01),
+        ("size", "Blemish size", 2.0..=200.0, 1.0),
+        ("texture", "Keep texture", 0.0..=1.0, 0.01),
+    ] {
+        let mut v = e.param(t, SKIN, name);
+        let mut s = egui::Slider::new(&mut v, range).text(label).step_by(step);
+        if name == "size" {
+            s = s.logarithmic(true).suffix(" px");
+        }
+        let r = ui.add(s);
+        if r.changed() {
+            e.set_param(t, SKIN, name, v);
+            out.changed = true;
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            out.commit = Some(label);
+        }
+    }
+    if t == Target::Global {
+        ui.label(
+            egui::RichText::new(
+                "Applies to the whole photo. To limit it, add a mask or paint with the brush (B).",
+            )
+            .weak(),
+        );
+    }
+    out
+}
+
+/// Both panels for the side bar, in order.
+pub fn side(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks, show_mask: &mut bool) -> Outcome {
+    let mut out = masks_panel(ui, e, show_mask);
+    ui.add_space(8.0);
+    out.merge(adjustments(ui, e));
+    if e.selected_layer().is_some() {
+        ui.add_space(8.0);
+        out.merge(mask_sources(ui, e, ai));
+    }
+    out
+}

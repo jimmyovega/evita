@@ -1,7 +1,7 @@
 //! `evita apply`: decode → render the edit list → encode, for each input.
 
 use anyhow::{Context, Result, bail};
-use evita_core::{EditOp, Preset};
+use evita_core::{EditOp, EditStack, Preset};
 use evita_effects::{Gpu, render, validate};
 use evita_gpu::{GpuContext, Kernels};
 use evita_io::{DecodeLimits, EncodeOptions, ExifPolicy, OutFormat, decode_file, encode_file};
@@ -20,7 +20,8 @@ pub struct ApplyArgs {
     /// Output folder (created if missing). Files are named <stem>.<ext>.
     #[arg(short, long)]
     out: PathBuf,
-    /// Preset file (JSON): {"version": 1, "name": .., "ops": [{"effect": .., "params": {..}}]}.
+    /// Preset file (JSON): {"version": 2, "name": .., "ops": [{"effect": .., "params": {..}}],
+    /// "layers": [..]}. Version 1 presets are read too.
     #[arg(long, visible_alias = "edits")]
     preset: Option<PathBuf>,
     /// Add an exposure change in stops (−10..10), after the preset's edits.
@@ -110,19 +111,29 @@ pub fn run(a: ApplyArgs) -> Result<()> {
     Ok(())
 }
 
-fn edit_list(path: Option<&Path>, exposure: Option<f32>) -> Result<Vec<EditOp>> {
-    let mut ops = match path {
-        Some(p) => {
-            Preset::load(p)
-                .with_context(|| format!("preset {}", p.display()))?
-                .ops
-        }
-        None => Vec::new(),
+fn edit_list(path: Option<&Path>, exposure: Option<f32>) -> Result<EditStack> {
+    let mut edits = match path {
+        Some(p) => Preset::load(p)
+            .with_context(|| format!("preset {}", p.display()))?
+            .edits(),
+        None => EditStack::default(),
     };
     if let Some(ev) = exposure {
-        ops.push(EditOp::new("exposure").with("ev", ev));
+        // After the preset's edits. With layers, that takes a whole-image
+        // layer (an inverted empty mask) at the end.
+        let mut l = evita_core::Layer::new(edits.next_id(), "Exposure (--exposure)");
+        l.mask = evita_core::MaskSpec {
+            sources: Vec::new(),
+            invert: true,
+        };
+        l.ops.push(EditOp::new("exposure").with("ev", ev));
+        if edits.layers.is_empty() {
+            edits.ops.push(l.ops.remove(0));
+        } else {
+            edits.layers.push(l);
+        }
     }
-    Ok(ops)
+    Ok(edits)
 }
 
 /// Input → output path pairs. Two inputs mapping to one output is an error,
@@ -194,7 +205,7 @@ fn open_gpu() -> Option<(GpuContext, Kernels)> {
 fn process(
     input: &Path,
     output: &Path,
-    ops: &[EditOp],
+    ops: &EditStack,
     gpu: Option<Gpu<'_>>,
     format: OutFormat,
     exif: ExifPolicy,
@@ -253,7 +264,8 @@ mod tests {
     #[test]
     fn exposure_flag_appends_after_edit_file() {
         let ops = edit_list(None, Some(-1.5)).unwrap();
-        assert_eq!(ops, vec![EditOp::new("exposure").with("ev", -1.5)]);
+        assert_eq!(ops.ops, vec![EditOp::new("exposure").with("ev", -1.5)]);
+        assert!(ops.layers.is_empty());
         assert!(edit_list(None, None).unwrap().is_empty());
     }
 }

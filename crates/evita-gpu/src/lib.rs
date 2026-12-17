@@ -18,7 +18,7 @@ pub mod cpu;
 pub mod resident;
 pub mod tile;
 
-pub use resident::{GpuImage, GpuMask, SkinParams, box_radius};
+pub use resident::{GpuImage, GpuMask, Overlay, SkinParams, box_radius};
 
 use evita_core::ImageF32;
 use std::sync::mpsc;
@@ -283,6 +283,8 @@ struct Params {
     value: f32,
     value2: f32,
     flags: u32,
+    /// Overlay colour, sRGB rgba8 packed (r in the low byte).
+    color: u32,
 }
 
 impl Params {
@@ -324,7 +326,7 @@ impl Params {
             self.value.to_bits(),
             self.value2.to_bits(),
             self.flags,
-            0,
+            self.color,
             0,
         ]
     }

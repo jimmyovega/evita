@@ -2,17 +2,26 @@
 //! straight into textures the canvas draws (no readback), and a full-size
 //! "detail" render of the visible region when zoomed past the proxy.
 //!
-//! Masks are rasterised on the CPU at proxy size and cached per effect on the
-//! GPU. While a stroke is painted, only the rows it touched are re-uploaded.
+//! Layer masks (#91) are rasterised on the CPU at proxy size and cached per
+//! layer on the GPU, re-rasterised only when that layer's mask changes. While
+//! a stroke is painted, only the rows it touched are recombined and
+//! re-uploaded.
+//!
+//! The preview also keeps one checkpoint: the image after the layers before
+//! the one being edited, so dragging a slider or painting on layer *k*
+//! re-renders only from layer *k* on.
 
 use crate::proxy;
 use evita_core::{
-    EditOp, ImageF32, Mask, Stroke,
+    AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSpec, NoAiMasks, Stroke,
     mask::{Frame, PixelRect, StrokeRaster, composite},
 };
-use evita_effects::{Gpu, steps};
-use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, wgpu};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use evita_effects::{Gpu, Step, layer_rasters, steps};
+use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, Overlay, wgpu};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
+
+/// How strongly "Show mask" tints.
+const OVERLAY_STRENGTH: f32 = 0.45;
 
 /// The GPU shared by the canvas, the preview and export (one device).
 #[derive(Debug)]
@@ -159,14 +168,18 @@ impl DisplayTex {
     }
 }
 
+/// A layer's mask at proxy size: each source's raster (CPU, for live
+/// strokes) and the combined raster on the GPU.
 struct MaskCache {
-    mask: Mask,
-    raster: Vec<f32>,
+    spec: MaskSpec,
+    sources: Vec<Option<Vec<f32>>>,
     gpu: GpuMask,
 }
 
 struct LiveStroke {
-    effect: String,
+    layer: LayerId,
+    /// Which of the layer's mask sources the stroke paints into.
+    source: usize,
     raster: StrokeRaster,
     erase: bool,
     opacity: f32,
@@ -181,9 +194,46 @@ pub struct Detail {
     pub image_rect: egui::Rect,
     /// Part of the texture that covers `image_rect` (the rest is halo).
     pub uv: egui::Rect,
-    /// Ops it was rendered with; drawn only while they still match.
-    pub ops: Vec<EditOp>,
-    pub overlay: bool,
+    /// Edits it was rendered with; drawn only while they still match.
+    pub edits: EditStack,
+    pub overlay: Option<LayerId>,
+}
+
+/// What one render stage's pixels depend on: the whole-image ops, or a
+/// layer's mask and ops (not its name or overlay colour).
+#[derive(Debug, Clone, PartialEq)]
+enum StageKey {
+    Global(Vec<EditOp>),
+    Layer(MaskSpec, Vec<EditOp>),
+}
+
+/// The image after the first `stages` of a render.
+struct Checkpoint {
+    stages: Vec<StageKey>,
+    img: GpuImage,
+}
+
+/// The stages of `edits` (those with steps) and the steps each runs.
+fn stages(edits: &EditStack, steps: &[Step]) -> Vec<(StageKey, Range<usize>)> {
+    let mut out: Vec<(StageKey, Range<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < steps.len() {
+        let layer = steps[i].layer;
+        let mut j = i;
+        while j < steps.len() && steps[j].layer == layer {
+            j += 1;
+        }
+        let key = match layer {
+            None => StageKey::Global(edits.ops.clone()),
+            Some(li) => {
+                let l = &edits.layers[li];
+                StageKey::Layer(l.mask.clone(), l.ops.clone())
+            }
+        };
+        out.push((key, i..j));
+        i = j;
+    }
+    out
 }
 
 pub struct Preview {
@@ -196,9 +246,15 @@ pub struct Preview {
     src: GpuImage,
     pub before: DisplayTex,
     pub after: DisplayTex,
-    masks: HashMap<String, MaskCache>,
+    masks: HashMap<LayerId, MaskCache>,
     live: Option<LiveStroke>,
+    checkpoint: Option<Checkpoint>,
+    last_stages: Vec<StageKey>,
+    /// AI mask sources for this photo (scene analysis, #83). None yet.
+    ai: Arc<dyn AiMasks + Send + Sync>,
     pub detail: Option<Detail>,
+    /// Stages the last render ran (of how many), for timing reports.
+    pub last_stages_run: (usize, usize),
     pub last_ms: Option<f32>,
     pub last_detail_ms: Option<f32>,
 }
@@ -239,7 +295,11 @@ impl Preview {
             after,
             masks: HashMap::new(),
             live: None,
+            checkpoint: None,
+            last_stages: Vec::new(),
+            ai: Arc::new(NoAiMasks),
             detail: None,
+            last_stages_run: (0, 0),
             last_ms: None,
             last_detail_ms: None,
         }
@@ -265,76 +325,149 @@ impl Preview {
         Frame::whole(self.w, self.h)
     }
 
-    /// Make sure `effect`'s cached mask is `mask` (re-rasterise if it changed).
-    fn sync_mask(&mut self, effect: &str, mask: &Mask) {
-        if self.masks.get(effect).is_some_and(|c| &c.mask == mask) {
+    /// The AI mask sources this preview renders with.
+    pub fn ai(&self) -> &dyn AiMasks {
+        &*self.ai
+    }
+
+    /// Make sure `layer`'s cached mask matches its spec (re-rasterise if not).
+    fn sync_mask(&mut self, layer: &Layer) {
+        if self
+            .masks
+            .get(&layer.id)
+            .is_some_and(|c| c.spec == layer.mask)
+        {
             return;
         }
-        let raster = mask.rasterize_region(self.frame());
+        let frame = self.frame();
+        let sources = layer.mask.source_rasters(frame, &*self.ai);
+        let refs: Vec<Option<&[f32]>> = sources.iter().map(|r| r.as_deref()).collect();
+        let mut raster = vec![0.0; frame.len()];
+        layer.mask.combine_into(&refs, &mut raster);
         let gpu = self
             .sh
             .kernels
             .upload_mask(&self.sh.ctx, self.w, self.h, &raster);
         self.masks.insert(
-            effect.to_owned(),
+            layer.id,
             MaskCache {
-                mask: mask.clone(),
-                raster,
+                spec: layer.mask.clone(),
+                sources,
                 gpu,
             },
         );
     }
 
-    /// Render `ops` into the `after` texture. With `overlay`, that effect's
-    /// mask is tinted on top.
-    pub fn render(&mut self, ops: &[EditOp], overlay: Option<&str>) -> Result<(), String> {
+    /// Number of layer masks cached (tests).
+    #[cfg(test)]
+    pub fn cached_masks(&self) -> usize {
+        self.masks.len()
+    }
+
+    /// Render `edits` into the `after` texture. With `overlay`, that layer's
+    /// mask is tinted on top in its colour. Re-renders only from the first
+    /// stage that changed since the last render (or the layer being painted).
+    pub fn render(&mut self, edits: &EditStack, overlay: Option<LayerId>) -> Result<(), String> {
         let t = Instant::now();
-        let steps = steps(ops, self.scale).map_err(|e| e.to_string())?;
-        let enabled: Vec<&EditOp> = ops.iter().filter(|o| o.enabled).collect();
-        for op in ops {
-            if let Some(m) = &op.mask {
-                // A live stroke keeps writing into the cached GPU mask; don't
-                // replace it underneath.
-                if self.live.as_ref().is_none_or(|l| l.effect != op.effect.0) {
-                    self.sync_mask(&op.effect.0, m);
-                }
+        let steps = steps(edits, self.scale).map_err(|e| e.to_string())?;
+        let live_layer = self.live.as_ref().map(|l| l.layer);
+        for l in &edits.layers {
+            // A live stroke keeps writing into its cached GPU mask; don't
+            // replace it underneath.
+            if (l.renders() || overlay == Some(l.id)) && live_layer != Some(l.id) {
+                self.sync_mask(l);
             }
         }
-        let sh = Arc::clone(&self.sh);
-        let mut enc = sh.ctx.device.create_command_encoder(&Default::default());
-        let mut cur: Option<GpuImage> = None;
-        for (op, step) in enabled.iter().zip(&steps) {
-            let mask = op
-                .mask
-                .as_ref()
-                .and_then(|_| self.masks.get(&op.effect.0))
-                .map(|c| &c.gpu);
-            let input = cur.as_ref().unwrap_or(&self.src);
-            cur = Some(step.gpu(sh.gpu(), &mut enc, input, mask));
+        // Forget masks of layers that are gone.
+        self.masks
+            .retain(|id, _| live_layer == Some(*id) || edits.layer(*id).is_some());
+
+        let stages = stages(edits, &steps);
+        let keys: Vec<StageKey> = stages.iter().map(|(k, _)| k.clone()).collect();
+        let mut changed = keys
+            .iter()
+            .zip(&self.last_stages)
+            .position(|(a, b)| a != b)
+            .or((keys.len() != self.last_stages.len())
+                .then(|| keys.len().min(self.last_stages.len())));
+        if let Some(live) = live_layer
+            && let Some(li) = edits.layer_index(live)
+            && let Some(si) = stages
+                .iter()
+                .position(|(_, r)| steps[r.start].layer == Some(li))
+        {
+            changed = Some(changed.map_or(si, |c| c.min(si)));
         }
-        let out = cur.as_ref().unwrap_or(&self.src);
-        let ov = overlay
-            .and_then(|e| {
-                ops.iter()
-                    .find(|o| o.effect.0 == e)
-                    .and_then(|o| o.mask.as_ref())
-                    .and(self.masks.get(e))
+        let base = self.checkpoint.take().filter(|c| {
+            let n = c.stages.len();
+            n <= keys.len() && c.stages[..] == keys[..n] && changed.is_none_or(|ch| n <= ch)
+        });
+        let start = base.as_ref().map_or(0, |c| c.stages.len());
+
+        let sh = Arc::clone(&self.sh);
+        let mut cur: Option<GpuImage> = None;
+        let mut saved: Option<Checkpoint> = None;
+        for (si, (_, range)) in stages.iter().enumerate().skip(start) {
+            if changed == Some(si) && si > start {
+                saved = Some(Checkpoint {
+                    stages: keys[..si].to_vec(),
+                    img: cur.take().expect("rendered a stage since the start"),
+                });
+            }
+            // One submission per stage, so a stage's intermediates can be
+            // freed before the next allocates.
+            let mut enc = sh.ctx.device.create_command_encoder(&Default::default());
+            for step in &steps[range.clone()] {
+                let mask = step
+                    .layer
+                    .and_then(|li| self.masks.get(&edits.layers[li].id))
+                    .map(|c| &c.gpu);
+                let input = cur
+                    .as_ref()
+                    .or(saved.as_ref().map(|c| &c.img))
+                    .or(base.as_ref().map(|c| &c.img))
+                    .unwrap_or(&self.src);
+                cur = Some(step.gpu(sh.gpu(), &mut enc, input, mask));
+            }
+            sh.ctx.queue.submit([enc.finish()]);
+        }
+        let mut enc = sh.ctx.device.create_command_encoder(&Default::default());
+        let out = cur
+            .as_ref()
+            .or(saved.as_ref().map(|c| &c.img))
+            .or(base.as_ref().map(|c| &c.img))
+            .unwrap_or(&self.src);
+        let ov = overlay.and_then(|id| {
+            let l = edits.layer(id)?;
+            let c = self.masks.get(&id)?;
+            Some(Overlay {
+                mask: &c.gpu,
+                strength: OVERLAY_STRENGTH,
+                color: l.color,
             })
-            .map(|c| (&c.gpu, 0.45));
+        });
         sh.kernels
             .display_into(&sh.ctx, &mut enc, out, &self.after.view, ov);
         sh.ctx.queue.submit([enc.finish()]);
         // Wait, so a fast drag can't queue up frames and the timing is real.
         let _ = sh.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        self.last_stages_run = (stages.len() - start, stages.len());
+        self.checkpoint = saved.or(base);
+        self.last_stages = keys;
         self.last_ms = Some(t.elapsed().as_secs_f32() * 1000.0);
         Ok(())
     }
 
-    /// Start painting a stroke into `effect`'s mask (which must be `mask`).
-    pub fn begin_stroke(&mut self, effect: &str, mask: &Mask, s: &Stroke) {
-        self.sync_mask(effect, mask);
+    /// Start painting a stroke into `layer`'s brush source (the layer must
+    /// already have one: see `Edits::ensure_brush`).
+    pub fn begin_stroke(&mut self, layer: &Layer, s: &Stroke) {
+        self.sync_mask(layer);
+        let Some(source) = layer.mask.brush_index() else {
+            return;
+        };
         self.live = Some(LiveStroke {
-            effect: effect.to_owned(),
+            layer: layer.id,
+            source,
             raster: StrokeRaster::new(s, self.frame()),
             erase: s.erase,
             opacity: s.opacity,
@@ -351,24 +484,43 @@ impl Preview {
         let Some(rect) = live.raster.add_points(&mut live.buf, points) else {
             return;
         };
-        let Some(cache) = self.masks.get(&live.effect) else {
+        let Some(cache) = self.masks.get(&live.layer) else {
             return;
         };
-        let rows = live_rows(
-            &cache.raster,
-            &live.buf,
-            frame,
-            rect,
-            live.erase,
-            live.opacity,
-        );
+        let w = frame.w as usize;
+        let rows_range = rect.y0 as usize * w..rect.y1 as usize * w;
+        // The brush source's rows with the stroke so far...
+        let empty;
+        let base = match cache.sources[live.source].as_deref() {
+            Some(b) => b,
+            None => {
+                empty = vec![0.0; frame.len()];
+                &empty
+            }
+        };
+        let brush = live_rows(base, &live.buf, frame, rect, live.erase, live.opacity);
+        // ...combined with the other sources' rows.
+        let srcs: Vec<Option<&[f32]>> = cache
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if i == live.source {
+                    Some(&brush[..])
+                } else {
+                    r.as_deref().map(|r| &r[rows_range.clone()])
+                }
+            })
+            .collect();
+        let mut rows = vec![0.0; rows_range.len()];
+        cache.spec.combine_into(&srcs, &mut rows);
         self.sh
             .kernels
             .write_mask_rows(&self.sh.ctx, &cache.gpu, rect.y0, &rows);
     }
 
-    /// Finish the live stroke. The caller commits it to the edit list; the
-    /// next render re-rasterises the mask from the strokes.
+    /// Finish the live stroke. The caller commits it to the edits; the next
+    /// render re-rasterises the mask from the strokes.
     pub fn end_stroke(&mut self) {
         self.live = None;
     }
@@ -376,7 +528,7 @@ impl Preview {
     /// Abandon the live stroke and forget the cached mask it drew into.
     pub fn cancel_stroke(&mut self) {
         if let Some(l) = self.live.take() {
-            self.masks.remove(&l.effect);
+            self.masks.remove(&l.layer);
         }
     }
 
@@ -386,13 +538,13 @@ impl Preview {
         &mut self,
         renderer: &mut egui_wgpu::Renderer,
         full: &ImageF32,
-        ops: &[EditOp],
+        edits: &EditStack,
         region: egui::Rect,
         scale: f32,
-        overlay: Option<&str>,
+        overlay: Option<LayerId>,
     ) -> Result<(), String> {
         let t = Instant::now();
-        let steps = steps(ops, scale).map_err(|e| e.to_string())?;
+        let steps = steps(edits, scale).map_err(|e| e.to_string())?;
         let halo_full = (steps.iter().map(|s| s.halo()).sum::<u32>() as f32 / scale).ceil();
         let (fw, fh) = (full.width() as f32, full.height() as f32);
         let input = region.expand(halo_full).intersect(egui::Rect::from_min_max(
@@ -430,22 +582,29 @@ impl Preview {
         let sh = Arc::clone(&self.sh);
         let (k, ctx) = (&sh.kernels, &sh.ctx);
         let src = k.upload(ctx, &crop);
-        let enabled: Vec<&EditOp> = ops.iter().filter(|o| o.enabled).collect();
-        let masks: Vec<Option<(String, GpuMask)>> = enabled
-            .iter()
-            .map(|o| {
-                o.mask.as_ref().map(|m| {
-                    let r = m.rasterize_region(frame);
-                    (o.effect.0.clone(), k.upload_mask(ctx, cw, ch, &r))
-                })
-            })
-            .collect();
-        let mut enc = ctx.device.create_command_encoder(&Default::default());
-        let mut cur: Option<GpuImage> = None;
-        for (step, m) in steps.iter().zip(&masks) {
-            let input = cur.as_ref().unwrap_or(&src);
-            cur = Some(step.gpu(sh.gpu(), &mut enc, input, m.as_ref().map(|(_, g)| g)));
+        let mut rasters = layer_rasters(edits, &steps, frame, &*self.ai);
+        // The overlay layer may have no steps yet (nothing adjusted).
+        let ov_index = overlay.and_then(|id| edits.layer_index(id));
+        if let Some(li) = ov_index
+            && rasters[li].is_none()
+        {
+            rasters[li] = Some(edits.layers[li].mask.rasterize_region(frame, &*self.ai));
         }
+        let masks: Vec<Option<GpuMask>> = rasters
+            .iter()
+            .map(|r| r.as_ref().map(|r| k.upload_mask(ctx, cw, ch, r)))
+            .collect();
+        let mut cur: Option<GpuImage> = None;
+        for (_, range) in stages(edits, &steps) {
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            for step in &steps[range] {
+                let input = cur.as_ref().unwrap_or(&src);
+                let m = step.layer.and_then(|li| masks[li].as_ref());
+                cur = Some(step.gpu(sh.gpu(), &mut enc, input, m));
+            }
+            ctx.queue.submit([enc.finish()]);
+        }
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
         let out = cur.as_ref().unwrap_or(&src);
         let tex = match self.detail.take() {
             Some(d) if d.tex.size == [cw, ch] => d.tex,
@@ -456,12 +615,12 @@ impl Preview {
             }
             None => DisplayTex::new(&sh, renderer, cw, ch),
         };
-        let ov = overlay.and_then(|e| {
-            masks
-                .iter()
-                .flatten()
-                .find(|(id, _)| id == e)
-                .map(|(_, g)| (g, 0.45))
+        let ov = ov_index.and_then(|li| {
+            Some(Overlay {
+                mask: masks[li].as_ref()?,
+                strength: OVERLAY_STRENGTH,
+                color: edits.layers[li].color,
+            })
         });
         k.display_into(ctx, &mut enc, out, &tex.view, ov);
         ctx.queue.submit([enc.finish()]);
@@ -479,8 +638,8 @@ impl Preview {
             tex,
             image_rect: core,
             uv,
-            ops: ops.to_vec(),
-            overlay: overlay.is_some(),
+            edits: edits.clone(),
+            overlay,
         });
         self.last_detail_ms = Some(t.elapsed().as_secs_f32() * 1000.0);
         Ok(())
@@ -519,6 +678,7 @@ fn live_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evita_core::Mask;
 
     /// Regression for the "Missing texture" flicker: a texture retired
     /// during a frame stays alive until the next frame takes it.

@@ -1,8 +1,7 @@
 //! The editor window: canvas, panels, filmstrip, shortcuts.
 
 use crate::{
-    edits::{EXPOSURE, SKIN},
-    export, photo,
+    export, masks, photo,
     photo::{Job, Loaded, Loader, Photo, Status},
     preview::{Preview, Shared},
     privacy,
@@ -11,7 +10,7 @@ use crate::{
 use egui::{
     Color32, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke as UiStroke, pos2, vec2,
 };
-use evita_core::Stroke;
+use evita_core::{LayerId, Stroke};
 use std::{
     path::PathBuf,
     sync::{
@@ -63,6 +62,8 @@ struct Brush {
 #[derive(Debug)]
 struct Painting {
     stroke: Stroke,
+    /// The layer it paints into.
+    layer: LayerId,
     last_screen: Pos2,
 }
 
@@ -90,6 +91,8 @@ pub struct EditorApp {
     show_mask: bool,
     keep_gps: bool,
     needs_render: bool,
+    /// An undo step to record once the pointer is released (colour picker).
+    pending_commit: Option<&'static str>,
     /// Scroll the filmstrip to the selected photo on the next frame.
     reveal_selected: bool,
     last_interaction: Instant,
@@ -158,6 +161,7 @@ impl EditorApp {
             show_mask: true,
             keep_gps: false,
             needs_render: false,
+            pending_commit: None,
             reveal_selected: false,
             last_interaction: Instant::now(),
             detail_wanted: None,
@@ -366,7 +370,7 @@ impl EditorApp {
             out,
             full: Arc::clone(&cur.loaded.full),
             exif: cur.loaded.exif.clone(),
-            ops: p.edits.ops().to_vec(),
+            edits: p.edits.stack().clone(),
             keep_gps: self.keep_gps,
             id: p.id.clone(),
         };
@@ -390,14 +394,16 @@ impl EditorApp {
                 p.stroke.erase
             )
         });
-        cur.preview.end_stroke();
         let e = &mut self.photos[cur.index].edits;
         if keep {
+            cur.preview.end_stroke();
             let label = if p.stroke.erase { "Erase" } else { "Brush" };
-            e.add_stroke(SKIN, p.stroke);
+            e.add_stroke(p.layer, p.stroke);
             e.commit(label);
         } else {
             cur.preview.cancel_stroke();
+            // Also drops a layer the stroke added (painting on Whole image).
+            e.revert();
         }
         self.needs_render = true;
     }
@@ -535,7 +541,7 @@ impl EditorApp {
                 if ui.checkbox(&mut split, "Before / after split  \\").changed() {
                     self.compare = if split { Compare::Split } else { Compare::Off };
                 }
-                if ui.checkbox(&mut self.show_mask, "Show brush mask  M").changed() {
+                if ui.checkbox(&mut self.show_mask, "Show mask  M").changed() {
                     self.needs_render = true;
                 }
             });
@@ -570,6 +576,13 @@ impl EditorApp {
         });
     }
 
+    /// The layer whose mask "Show mask" tints, if any.
+    fn overlay(&self, edits: &crate::edits::Edits) -> Option<LayerId> {
+        self.show_mask
+            .then(|| edits.selected_layer().map(|l| l.id))
+            .flatten()
+    }
+
     fn report_info(&self) -> privacy::ReportInfo {
         let (adapter, backend) = self.gpu.as_ref().map_or(("none".into(), "-".into()), |g| {
             let i = g.ctx.adapter_info();
@@ -596,71 +609,12 @@ impl EditorApp {
         };
         let mut changed = false;
         let mut commit: Option<&'static str> = None;
-        let e = &mut self.photos[i].edits;
-
-        ui.heading("Light");
-        let mut ev = e.param(EXPOSURE, "ev");
-        let r = ui.add(
-            egui::Slider::new(&mut ev, -3.0..=3.0)
-                .text("Exposure")
-                .suffix(" EV"),
-        );
-        if r.changed() {
-            e.set_param(EXPOSURE, "ev", ev);
-            changed = true;
-        }
-        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-            commit = Some("Exposure");
-        }
-        if r.double_clicked() {
-            e.set_param(EXPOSURE, "ev", 0.0);
-            changed = true;
-            commit = Some("Exposure");
-        }
-
-        ui.add_space(8.0);
-        ui.heading("Skin smoothing");
-        let mut on = e.enabled(SKIN);
-        if ui.checkbox(&mut on, "On").changed() {
-            e.set_enabled(SKIN, on);
-            changed = true;
-            commit = Some("Skin on/off");
-        }
-        for (name, label, range, step) in [
-            ("amount", "Amount", 0.0..=1.0, 0.01),
-            ("size", "Blemish size", 2.0..=200.0, 1.0),
-            ("texture", "Keep texture", 0.0..=1.0, 0.01),
-        ] {
-            let mut v = e.param(SKIN, name);
-            let mut s = egui::Slider::new(&mut v, range).text(label).step_by(step);
-            if name == "size" {
-                s = s.logarithmic(true).suffix(" px");
-            }
-            let r = ui.add(s);
-            if r.changed() {
-                e.set_param(SKIN, name, v);
-                changed = true;
-            }
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                commit = Some(label);
-            }
-        }
-        let mut masked = e.masked(SKIN);
-        ui.horizontal(|ui| {
-            if ui.radio_value(&mut masked, true, "Where painted").changed()
-                | ui.radio_value(&mut masked, false, "Whole image").changed()
-            {
-                e.set_masked(SKIN, masked);
-                changed = true;
-                commit = Some("Skin area");
-            }
-        });
-        let strokes = e.mask(SKIN).map_or(0, |m| m.strokes.len());
-        if masked {
-            ui.label(format!(
-                "{strokes} stroke{} painted. Paint over skin with the brush (B); erase with E.",
-                if strokes == 1 { "" } else { "s" }
-            ));
+        let ai = self.current.as_ref().expect("a photo is open").preview.ai();
+        let out = masks::side(ui, &mut self.photos[i].edits, ai, &mut self.show_mask);
+        changed |= out.changed;
+        commit = commit.or(out.commit);
+        if let Some(l) = out.commit_on_release {
+            self.pending_commit = Some(l);
         }
 
         ui.add_space(8.0);
@@ -678,11 +632,19 @@ impl EditorApp {
         );
         ui.add(egui::Slider::new(&mut self.brush.hardness, 0.0..=1.0).text("Hardness"));
         ui.add(egui::Slider::new(&mut self.brush.opacity, 0.05..=1.0).text("Opacity"));
-        if ui.checkbox(&mut self.show_mask, "Show mask (M)").changed() {
-            changed = true;
-        }
+        let target = match self.photos[i].edits.selected_layer() {
+            Some(l) => format!("Paints on: {}", l.name),
+            None => "Paints on: a new mask".to_owned(),
+        };
+        ui.label(egui::RichText::new(target).weak());
 
         if let Some(label) = commit {
+            self.photos[i].edits.commit(label);
+        }
+        if let Some(label) = self.pending_commit
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            self.pending_commit = None;
             self.photos[i].edits.commit(label);
         }
         if changed {
@@ -858,8 +820,7 @@ impl EditorApp {
 
         // ---- painting ----
         let brushing = matches!(self.tool, Tool::Brush | Tool::Eraser) && !space;
-        let e = &self.photos[cur.index].edits;
-        let can_paint = brushing && e.masked(SKIN);
+        let can_paint = brushing;
         let long = full.x.max(full.y);
         let (pressed, down, released, pos) = ui.input(|i| {
             (
@@ -882,13 +843,14 @@ impl EditorApp {
                 opacity: self.brush.opacity,
                 points: vec![[ip.x / long, ip.y / long]],
             };
-            // Touch the op so it exists with its (empty) mask before painting.
+            // The selected layer, or a new one when painting on Whole image
+            // (recorded with the stroke as one undo step).
             let pi = cur.index;
             let edits = &mut self.photos[pi].edits;
-            if edits.op(SKIN).is_none() {
-                edits.set_param(SKIN, "amount", edits.param(SKIN, "amount"));
-            }
-            let mask = edits.mask(SKIN).cloned().unwrap_or_default();
+            let layer_id = edits.brush_layer();
+            edits.ensure_brush(layer_id);
+            let layer = edits.layer(layer_id).cloned().expect("just made sure");
+            let strokes_so_far = layer.mask.brush().map_or(0, |m| m.strokes.len());
             let cur = self.current.as_mut().expect("checked");
             crate::logging::debug(|| {
                 format!(
@@ -897,13 +859,14 @@ impl EditorApp {
                     stroke.points[0][1],
                     stroke.radius,
                     stroke.erase,
-                    mask.strokes.len()
+                    strokes_so_far
                 )
             });
-            cur.preview.begin_stroke(SKIN, &mask, &stroke);
+            cur.preview.begin_stroke(&layer, &stroke);
             cur.preview.extend_stroke(&stroke.points);
             self.painting = Some(Painting {
                 stroke,
+                layer: layer_id,
                 last_screen: p,
             });
             self.needs_render = true;
@@ -935,11 +898,11 @@ impl EditorApp {
         let img_rect = self.view.image_rect(canvas, full);
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         painter.image(cur.preview.after.id, img_rect, uv, Color32::WHITE);
-        let ops = self.photos[cur.index].edits.ops();
-        let overlay_on = self.show_mask && self.photos[cur.index].edits.masked(SKIN);
+        let edits = &self.photos[cur.index].edits;
+        let overlay = self.overlay(edits);
         if let Some(d) = &cur.preview.detail
-            && d.ops == ops
-            && d.overlay == overlay_on
+            && &d.edits == edits.stack()
+            && d.overlay == overlay
             && self.painting.is_none()
         {
             let r = Rect::from_min_max(
@@ -982,11 +945,7 @@ impl EditorApp {
         }
         if brushing && let Some(hp) = hover.filter(|p| canvas.contains(*p)) {
             let r = self.brush.size / 2.0 * self.view.zoom;
-            let col = if can_paint {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(255, 120, 120)
-            };
+            let col = Color32::WHITE;
             painter.circle_stroke(hp, r, UiStroke::new(1.5, Color32::BLACK));
             painter.circle_stroke(hp, r - 1.0, UiStroke::new(1.0, col));
             if self.brush.hardness < 1.0 {
@@ -997,15 +956,6 @@ impl EditorApp {
                 );
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-            if !can_paint {
-                painter.text(
-                    hp + vec2(r + 6.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    "Skin is set to whole image",
-                    egui::FontId::proportional(12.0),
-                    Color32::from_rgb(255, 120, 120),
-                );
-            }
         } else if panning {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
@@ -1046,18 +996,22 @@ impl EditorApp {
             return;
         };
         let edits = &self.photos[cur.index].edits;
-        let overlay = (self.show_mask && edits.masked(SKIN)).then_some(SKIN);
+        let overlay = self
+            .show_mask
+            .then(|| edits.selected_layer().map(|l| l.id))
+            .flatten();
         if self.needs_render {
             self.needs_render = false;
             let t = std::time::Instant::now();
-            crate::logging::debug(|| format!("preview render start: {:?}", edits.ops()));
-            if let Err(e) = cur.preview.render(edits.ops(), overlay) {
+            crate::logging::debug(|| format!("preview render start: {:?}", edits.stack()));
+            if let Err(e) = cur.preview.render(edits.stack(), overlay) {
                 privacy::log(&format!("preview render failed: {e}"));
                 self.error = Some(format!("Preview failed: {e}"));
             }
+            let (ran, of) = cur.preview.last_stages_run;
             crate::logging::debug(|| {
                 format!(
-                    "preview render done in {:.1} ms",
+                    "preview render done in {:.1} ms ({ran} of {of} stages)",
                     t.elapsed().as_secs_f64() * 1e3
                 )
             });
@@ -1069,8 +1023,8 @@ impl EditorApp {
             && self.painting.is_none()
         {
             let stale = cur.preview.detail.as_ref().is_none_or(|d| {
-                d.ops != edits.ops()
-                    || d.overlay != overlay.is_some()
+                &d.edits != edits.stack()
+                    || d.overlay != overlay
                     || !d.image_rect.expand(1.0).contains_rect(region)
             });
             if stale {
@@ -1081,7 +1035,7 @@ impl EditorApp {
                 });
                 if let Err(e) =
                     cur.preview
-                        .render_detail(&mut r, &full, edits.ops(), region, scale, overlay)
+                        .render_detail(&mut r, &full, edits.stack(), region, scale, overlay)
                 {
                     self.error = Some(format!("Detail view failed: {e}"));
                 }

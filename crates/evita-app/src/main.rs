@@ -8,6 +8,7 @@ mod edits;
 mod export;
 mod layout;
 mod logging;
+mod masks;
 mod photo;
 mod preview;
 mod privacy;

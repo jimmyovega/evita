@@ -15,6 +15,7 @@
 //! - `EVITA_GATE_UI_BIG=<n>`: number of synthetic photos for that mission.
 
 use super::*;
+use crate::edits::{EXPOSURE, SKIN, Target};
 use egui::accesskit::Role;
 use egui_kittest::{
     Harness,
@@ -375,7 +376,9 @@ fn gate_ui_tiny_blemish_size_at_preview_scale() {
             )?;
         }
         wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
-        let size = h.state().photos[0].edits.param(SKIN, "size");
+        let size = h.state().photos[0]
+            .edits
+            .param(Target::Global, SKIN, "size");
         check!(
             size <= 2.5,
             "blemish size didn't reach the minimum ({size})"
@@ -571,7 +574,13 @@ fn gate_ui_brush_mechanics() {
         let a = h.state();
         let full = a.photos[0].dims.ok_or("no size")?;
         let long = full[0].max(full[1]) as f32;
-        let strokes = &a.photos[0].edits.mask(SKIN).ok_or("no skin mask")?.strokes;
+        let layers = &a.photos[0].edits.stack().layers;
+        check!(
+            layers.len() == 1,
+            "painting on Whole image should add one mask, found {}",
+            layers.len()
+        );
+        let strokes = &layers[0].mask.brush().ok_or("no brush source")?.strokes;
         check!(
             strokes.len() == 5,
             "expected 5 strokes, found {}",
@@ -753,6 +762,218 @@ fn gate_ui_big_folder() {
             },
             median(&mut switch),
             p95(&mut switch)
+        ))
+    });
+}
+
+/// The first node labelled `label` in tree order: the side panel's controls
+/// come before History, whose entries can share their labels.
+fn first<'a>(h: &'a H, label: &'a str) -> egui_kittest::Node<'a> {
+    h.query_all(by().label(label))
+        .next()
+        .unwrap_or_else(|| panic!("no {label:?} in the UI"))
+}
+
+/// Read the `after` preview texture (RGBA8) and its size.
+fn after_pixels(h: &H) -> (Vec<u8>, u32) {
+    let a = h.state();
+    let cur = a.current.as_ref().expect("open");
+    (cur.preview.after.read(cur.preview.shared()), cur.preview.w)
+}
+
+/// The preview pixel under screen point `p` (RGB).
+fn pixel_at(h: &H, px: &[u8], w: u32, p: Pos2) -> [u8; 3] {
+    let a = h.state();
+    let canvas = a.probe.canvas.expect("canvas");
+    let cur = a.current.as_ref().expect("open");
+    let ip = a.view.screen_to_image(canvas, p);
+    let (x, y) = (
+        (ip.x * cur.preview.scale) as u32,
+        (ip.y * cur.preview.scale) as u32,
+    );
+    let i = ((y * w + x) * 4) as usize;
+    [px[i], px[i + 1], px[i + 2]]
+}
+
+fn luma(p: [u8; 3]) -> i32 {
+    i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])
+}
+
+/// Set the Exposure slider (for the selected target) through the UI.
+fn set_exposure(h: &mut H, ev: f64) {
+    h.get(by().role(Role::Slider).label("Exposure"))
+        .set_value_accesskit(ev);
+    h.step();
+}
+
+/// Local adjustment layers (#91): add masks, paint, adjust each on its own,
+/// delete, undo and redo; then the preview time per changed layer with ten
+/// layers.
+#[test]
+fn gate_ui_local_layers() {
+    run("layers", |dir| {
+        let mut h = harness();
+        // The 2048 px preview on a real GPU; smaller on a software one.
+        let hardware = std::env::var("EVITA_GATE_GPU").is_ok_and(|v| v == "hardware");
+        let (pw, ph) = if hardware { (3000, 2000) } else { (900, 600) };
+        open(&mut h, photos(dir, 1, pw, ph))?;
+        // Masks hidden, so pixel checks see only the adjustments.
+        h.state_mut().show_mask = false;
+        h.state_mut().needs_render = true;
+        wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        let c = h.state().probe.canvas.ok_or("no canvas")?.center();
+        let (left, mid, right) = (c - vec2(180.0, 0.0), c, c + vec2(180.0, 0.0));
+        let (orig, w) = after_pixels(&h);
+
+        // Mask 1: paint the left, +1 EV.
+        first(&h, "Add mask").click();
+        h.step();
+        let id1 = h.state().photos[0]
+            .edits
+            .selected_layer()
+            .ok_or("Add mask didn't select the new mask")?
+            .id;
+        drag(
+            &mut h,
+            left - vec2(30.0, 0.0),
+            left + vec2(30.0, 0.0),
+            6,
+            |_| Ok(()),
+        )?;
+        set_exposure(&mut h, 1.0);
+        // Mask 2: painting on Whole image adds it; the right, -1 EV.
+        h.get(by().label("Whole image")).click();
+        h.step();
+        drag(
+            &mut h,
+            right - vec2(30.0, 0.0),
+            right + vec2(30.0, 0.0),
+            6,
+            |_| Ok(()),
+        )?;
+        let e = &h.state().photos[0].edits;
+        check!(
+            e.stack().layers.len() == 2,
+            "{} masks",
+            e.stack().layers.len()
+        );
+        let id2 = e.selected_layer().ok_or("no mask selected")?.id;
+        check!(id2 != id1, "the brush on Whole image didn't add a mask");
+        set_exposure(&mut h, -1.0);
+        wait(&mut h, "render two masks", 30.0, |a| ready(a, 0))?;
+        let e = &h.state().photos[0].edits;
+        check!(
+            e.param(Target::Layer(id1), EXPOSURE, "ev") == 1.0
+                && e.param(Target::Layer(id2), EXPOSURE, "ev") == -1.0
+                && e.stack().ops.is_empty(),
+            "each mask should hold its own exposure: {:?}",
+            e.stack()
+        );
+        let (two, _) = after_pixels(&h);
+        let at = |h: &H, px: &[u8], p| pixel_at(h, px, w, p);
+        check!(
+            luma(at(&h, &two, left)) > luma(at(&h, &orig, left)),
+            "mask 1 didn't brighten its area"
+        );
+        check!(
+            luma(at(&h, &two, right)) < luma(at(&h, &orig, right)),
+            "mask 2 didn't darken its area"
+        );
+        check!(
+            at(&h, &two, mid) == at(&h, &orig, mid),
+            "an unmasked area changed"
+        );
+
+        // Delete mask 2: its area is back exactly; mask 1 stays.
+        first(&h, "Delete").click();
+        h.step();
+        wait(&mut h, "render after delete", 30.0, |a| ready(a, 0))?;
+        let (del, _) = after_pixels(&h);
+        check!(
+            at(&h, &del, right) == at(&h, &orig, right),
+            "deleting mask 2 didn't restore its area"
+        );
+        check!(
+            at(&h, &del, left) == at(&h, &two, left),
+            "deleting mask 2 changed mask 1's area"
+        );
+        // Undo brings it back, redo deletes it again.
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.step();
+        wait(&mut h, "render after undo", 30.0, |a| ready(a, 0))?;
+        check!(
+            after_pixels(&h).0 == two,
+            "undoing the delete didn't restore the preview"
+        );
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        h.step();
+        wait(&mut h, "render after redo", 30.0, |a| ready(a, 0))?;
+        check!(
+            h.state().photos[0].edits.stack().layers.len() == 1,
+            "redo didn't delete the mask again"
+        );
+        let (done, _) = history(h.state());
+        for want in ["Add mask", "Brush", "Exposure", "Delete mask"] {
+            check!(
+                done.iter().any(|l| l == want),
+                "no {want:?} in history {done:?}"
+            );
+        }
+
+        // Ten masks, each with an exposure; time slider changes on the last
+        // and on the first (which re-renders all ten).
+        for _ in 0..9 {
+            first(&h, "Add mask").click();
+            h.step();
+            drag(
+                &mut h,
+                mid - vec2(20.0, 20.0),
+                mid + vec2(20.0, 20.0),
+                2,
+                |_| Ok(()),
+            )?;
+            set_exposure(&mut h, 0.2);
+        }
+        check!(
+            h.state().photos[0].edits.stack().layers.len() == 10,
+            "expected 10 masks"
+        );
+        let time = |h: &mut H, label: &str| -> Result<(f64, usize), String> {
+            h.get(by().label(label)).click();
+            h.step();
+            wait(h, "select", 30.0, |a| ready(a, 0))?;
+            let r = slider_rect(h, "Exposure");
+            let mut ms = Vec::new();
+            let mut stages = 0;
+            drag(h, r.center(), r.center() + vec2(60.0, 0.0), 12, |h| {
+                let pv = &h.state().current.as_ref().expect("open").preview;
+                if let Some(m) = pv.last_ms {
+                    ms.push(f64::from(m));
+                }
+                stages = stages.max(pv.last_stages_run.0);
+                Ok(())
+            })?;
+            Ok((median(&mut ms), stages))
+        };
+        let (last_ms, last_stages) = time(&mut h, "Mask 10")?;
+        let (first_ms, first_stages) = time(&mut h, "Mask 1")?;
+        check!(
+            last_stages == 1,
+            "a change on the last mask re-rendered {last_stages} stages"
+        );
+        check!(
+            first_stages == 10,
+            "a change on the first mask re-rendered {first_stages} stages"
+        );
+        let pv = &h.state().current.as_ref().expect("open").preview;
+        check!(
+            pv.cached_masks() == 10,
+            "{} cached masks for 10 layers",
+            pv.cached_masks()
+        );
+        Ok(format!(
+            "add/paint/adjust/delete/undo ok; {}x{} preview, 10 masks: last mask changed {last_ms:.1} ms (1 stage), first mask changed {first_ms:.1} ms (10 stages)",
+            pv.w, pv.h
         ))
     });
 }

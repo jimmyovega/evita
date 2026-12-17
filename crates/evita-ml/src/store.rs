@@ -105,6 +105,17 @@ impl ModelStore {
         }
     }
 
+    /// The pinned SHA-256 of a ready model, without reading the file. Analysis
+    /// cache keys use it, so a cache hit never loads the model (#100).
+    pub fn sha256_of(&self, name: &str) -> Result<String, ModelError> {
+        Ok(self
+            .entry(name)?
+            .sha256
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase())
+    }
+
     /// Where the cached file for `name` lives (it may not exist yet).
     pub fn path_of(&self, name: &str) -> Result<PathBuf, ModelError> {
         Ok(self.cache.join(self.entry(name)?.file_name()))

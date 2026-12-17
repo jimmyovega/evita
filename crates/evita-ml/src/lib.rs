@@ -10,6 +10,9 @@ mod ort_backend;
 pub mod store;
 pub mod testmodel;
 
-pub use backend::{BackendKind, InferError, InferenceBackend, Session, Tensor, TensorSpec};
+pub use backend::{
+    BackendKind, FailureKind, InferError, InferenceBackend, Session, Tensor, TensorSpec,
+    classify_failure,
+};
 pub use manifest::{Manifest, ModelEntry, ModelStatus};
 pub use store::{ModelError, ModelStore, VerifiedModel};

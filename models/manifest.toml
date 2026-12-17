@@ -42,10 +42,12 @@ name = "mediapipe_face_landmarker"
 task = "face-landmarks-478-iris"
 milestone = "M3"
 source = "https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker"
-license = "Apache-2.0 (model card); ship LICENSE + NOTICE + model card link with our conversion"
+license = "Apache-2.0; LICENSE and NOTICE (source, model card, our changes) are published next to the file in models-v1"
 redistribute = true
-hosting = "release"   # TFLite -> ONNX conversion is ours (#102)
-status = "planned"
+hosting = "release"   # TFLite -> ONNX conversion is ours (#102): models/convert/face_landmarker.py
+url = "https://github.com/jimmyovega/evita/releases/download/models-v1/mediapipe_face_landmarker.onnx"
+sha256 = "3abbb7b91ff56d472ce0089eb495bbcce214244226ee3d5577db7a356ce648e9"
+status = "ready"
 
 [[model]]
 name = "bisenet_face_parsing"

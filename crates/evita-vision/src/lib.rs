@@ -3,6 +3,7 @@
 //! cached results.
 //!
 //! - [`face`]: face detection (YuNet): boxes, five keypoints, scores.
+//! - [`landmarks`]: 478 face landmarks + iris (MediaPipe Face Landmarker).
 //! - [`geom`]: coordinate mapping (EXIF orientation, letterbox, aligned crops).
 //! - [`preprocess`]: image → model input tensor through one tested warp.
 //! - [`mask`]: soft masks stored as u8 at analysis resolution.
@@ -13,6 +14,7 @@
 pub mod cache;
 pub mod face;
 pub mod geom;
+pub mod landmarks;
 pub mod mask;
 pub mod preprocess;
 pub mod runner;
@@ -20,6 +22,10 @@ pub mod runner;
 pub use cache::{AnalysisCache, CacheKey, Entry, ImageId, Lookup};
 pub use face::{FACE_DETECT_TASK, Face, FaceDetections, FaceDetector, YUNET_MODEL};
 pub use geom::{Affine, Letterbox, Orientation, Point, Rect};
+pub use landmarks::{
+    CROP_SCALE, FaceLandmarker, FaceLandmarks, FaceMesh, Iris, LANDMARKER_MODEL, LANDMARKS_TASK,
+    MESH_POINTS, face_crop,
+};
 pub use mask::MaskPlane;
 pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{

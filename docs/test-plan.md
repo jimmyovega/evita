@@ -87,7 +87,7 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 **Scripted missions (`cargo xtask gate-ui`, #84; in `crates/evita-app/src/gate_ui.rs`):**
 - They drive the real `EditorApp` through egui_kittest: clicks, slider drags, brush strokes and keys, with no window, on a wgpu device.
 - `cargo test` runs them on a software adapter (WARP/lavapipe) with synthetic photos. `EVITA_GATE_UI=skip` turns them off.
-- In CI, the repository variable `GATE_UI_CI` picks where they run: `both`, `linux`, `windows` or `none`. Unset means `linux`, because on Windows's WARP they add about 6 min. It's set to `none` since 2026-12-15 to save Actions minutes (see `docs/ci-policy.md`, which also covers when CI runs at all). Set it with `gh variable set GATE_UI_CI --body both` (or in the repo's Settings → Secrets and variables → Actions → Variables); no commit needed.
+- In CI, the repository variable `GATE_UI_CI` picks where they run: `both`, `linux`, `windows` or `none`. Unset means `linux`, because on Windows's WARP they add about 6 min. It's set to `none` since 2026-12-15, when Actions minutes ran out. Minutes are free since the repo went public (2026-12-17), but turning the missions back on is the user's call (see `docs/ci-policy.md`, which also covers when CI runs at all). Set it with `gh variable set GATE_UI_CI --body both` (or in the repo's Settings → Secrets and variables → Actions → Variables); no commit needed.
 - `cargo xtask gate-ui` always runs them, in release on the machine's GPU, and prints a table for the charter. `--photos <folder>` runs the big-folder mission on your own photos (aggregates only); `--software` matches CI.
 
 | Mission | Checks | Catches |

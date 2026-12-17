@@ -1,10 +1,23 @@
 # CI policy: opt-in by label
 
-Decided 2026-12-15, after the repo used up its GitHub Actions budget halfway through December.
+Decided 2026-12-15, after the repo used up its GitHub Actions budget halfway through December. The repo was made public on 2026-12-17, so Actions minutes on GitHub-hosted runners are now free. The opt-in rule stays (user decision): every PR still gets a judgement call.
 
-## Why
+## Why it stays now that minutes are free
 
-The repo is private on a free plan: $12 of Actions a month (about 2,000 Linux minutes). Linux costs $0.006 a minute and Windows $0.01.
+- **Time.** A Windows run takes 13–20 minutes. Running it on every push slows every PR and queues behind other runs, since the account gets a limited number of jobs at once.
+- **Judgement.** Deciding what a change can break, and saying so in the PR, is worth doing anyway. The labels make that decision visible.
+- **If the repo goes private again,** the budget below applies again at once.
+
+## Public repo: what changes
+
+- **Pull requests from forks can run workflows.** GitHub asks the owner to approve runs from first-time contributors. Keep that setting (Settings → Actions → General → "Require approval for first-time contributors" or stricter) and read a fork's workflow changes before approving.
+- **Never add a self-hosted runner.** On a public repo, a fork PR could run code on that machine.
+- **Never put secrets in workflows that run on `pull_request`.** Fork PRs don't get secrets, but a workflow change that echoes them would leak them on the next `main` run.
+- **Logs, artifacts and Releases are public.** The photo rules in `CLAUDE.md` already keep photos out; also keep machine-specific paths and private-folder names out of CI output.
+
+## History: the December 2026 budget
+
+While private, the repo was on a free plan: $12 of Actions a month (about 2,000 Linux minutes). Linux cost $0.006 a minute and Windows $0.01.
 
 From 1 to 15 December 2026 we spent $13.01, and jobs stopped starting on 14 December:
 
@@ -24,10 +37,10 @@ From 1 to 15 December 2026 we spent $13.01, and jobs stopped starting on 14 Dece
 
 CI on a PR runs only when the PR has the label for it:
 
-| Label | Runs | Typical cost |
+| Label | Runs | Typical time |
 |---|---|---|
-| `linux-ci` | `ci.yml`: fmt, clippy, all tests on lavapipe, unsafe/offline checks, Windows type-check | ~5 min, $0.03 |
-| `windows-ci` | `windows.yml`: all tests on Windows with WARP | 25–40 min, $0.25–0.40 |
+| `linux-ci` | `ci.yml`: fmt, clippy, all tests on lavapipe, unsafe/offline checks, Windows type-check | 4–17 min (warm/cold cache) |
+| `windows-ci` | `windows.yml`: all tests on Windows with WARP | 13–20 min warm, ~35 min cold |
 
 These run without a label:
 - **Photo guard**, on every PR push and on `main`. It's the privacy backstop: it fails if any photo file is tracked. Never make it opt-in.
@@ -40,7 +53,7 @@ These run without a label:
 
 Adding a label to an open PR starts that run straight away. Adding any other label doesn't start or cancel anything.
 
-The UI missions (`gate-ui`) have their own switch, the repository variable `GATE_UI_CI` (`both`, `linux`, `windows` or `none`). It's `none` now. They run on the real GPUs through `cargo xtask gate-ui` at every gate.
+The UI missions (`gate-ui`) have their own switch, the repository variable `GATE_UI_CI` (`both`, `linux`, `windows` or `none`). It's `none` since 2026-12-15; turning them back on is the user's call. They run on the real GPUs through `cargo xtask gate-ui` at every gate.
 
 ## Deciding per PR
 
@@ -64,7 +77,7 @@ Windows CI: skipped (no Windows-specific code, deps unchanged)
 
 Skip `windows-ci` for docs, Linux-track work (Vulkan, Hyprland, PKGBUILD), logic in CPU crates that Linux CI covers, test-only changes and small xtask changes. `ci.yml` already type-checks the Windows target, on Linux minutes.
 
-**When unsure, add the label.** A missed Windows bug costs more than $0.40.
+**When unsure, add the label.** A missed Windows bug costs far more than a run.
 
 **Decide for every PR, every time.** Never add both labels by habit, and never skip both by habit. Each push to a labelled PR costs a run, so:
 - push finished work, not every work-in-progress commit;
@@ -82,15 +95,6 @@ Before you merge:
 - The PR's CI lines are filled in.
 - If you're on the Windows laptop and Windows CI was skipped, `cargo test --workspace` passes locally.
 
-## Budget per month (target)
+## Budget (only if the repo goes private again)
 
-| What | Cost |
-|---|---|
-| Linux CI on labelled PRs (~60 runs) | ~$2 |
-| Linux + Windows on `main`, Sunday and Wednesday | ~$2 |
-| cargo-deny + weekly fuzz | ~$1 |
-| Releases (explore tags) | ~$1 |
-| Windows CI on labelled PRs (~15 runs) | ~$5 |
-| **Total** | **~$11 of $12** before the faster runs above, which should bring it nearer $8 |
-
-If a month gets close to $12, check the usage report on GitHub (Settings → Billing and licensing → Usage) before adding more `windows-ci` labels.
+On a private free-plan repo the target was about $11 of the $12 a month: Linux CI on ~60 labelled PRs ~$2, `main` twice a week ~$2, cargo-deny and fuzz ~$1, explore releases ~$1, Windows CI on ~15 labelled PRs ~$5. The faster runs above should bring that nearer $8. Check the usage report (Settings → Billing and licensing → Usage) before adding more `windows-ci` labels.

@@ -17,7 +17,7 @@ Two machines are available to develop on, and the user wants both working at onc
 ### Branches and merging
 - Short-lived branches: `win/<topic>`, `linux/<topic>`, `shared/<topic>`. Merge to `main` by PR within a day or two.
 - `git pull` at the start of every session; rebase before opening a PR.
-- A PR merges only when Linux CI and Windows CI both pass. (GitHub's free plan can't enforce this on a private repo, so it's a convention.)
+- A PR merges only when Linux CI and Windows CI both pass. (GitHub's free plan can't enforce this on a private repo, so it's a convention.) *Amended 2026-12-15/17:* CI is opt-in per PR by label (`docs/ci-policy.md`); a PR merges once the CI it opted into passes. The repo is public since 2026-12-17; required status checks aren't used because skipped opt-in runs would block merges.
 - Don't change a shared crate's public API inside a platform branch. Do it in a `shared/` PR first.
 
 ### Platform code

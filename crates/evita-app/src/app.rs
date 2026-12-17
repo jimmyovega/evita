@@ -772,7 +772,7 @@ impl EditorApp {
                     );
                     if self.selected == Some(k) {
                         self.probe.selected_thumb_visible =
-                            Some(ui.clip_rect().contains_rect(img_rect));
+                            Some(crate::layout::thumb_in_view(ui.clip_rect(), img_rect));
                         painter.rect_stroke(
                             img_rect,
                             2.0,

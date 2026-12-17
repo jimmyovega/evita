@@ -50,6 +50,15 @@ impl GpuMask {
     }
 }
 
+/// A mask tinted over the display: which mask, how strongly (0..1) and in
+/// what colour (sRGB).
+#[derive(Debug, Clone, Copy)]
+pub struct Overlay<'a> {
+    pub mask: &'a GpuMask,
+    pub strength: f32,
+    pub color: [u8; 3],
+}
+
 /// Skin smoothing in pixels of the buffer it runs on (already scaled for a
 /// preview proxy).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -404,25 +413,28 @@ impl Kernels {
     }
 
     /// Write `src` (linear) into an `Rgba8Unorm` storage texture of the same
-    /// size, sRGB-encoded, for display. With `overlay`, that mask is tinted red
-    /// at `strength` (0..1) on top.
+    /// size, sRGB-encoded, for display. With `overlay`, that mask is tinted on
+    /// top in its colour.
     pub fn display_into(
         &self,
         ctx: &GpuContext,
         enc: &mut wgpu::CommandEncoder,
         src: &GpuImage,
         target: &wgpu::TextureView,
-        overlay: Option<(&GpuMask, f32)>,
+        overlay: Option<Overlay<'_>>,
     ) {
-        if let Some((m, _)) = overlay {
-            assert_eq!((m.width, m.height), (src.width, src.height));
+        if let Some(o) = overlay {
+            assert_eq!((o.mask.width, o.mask.height), (src.width, src.height));
         }
         let p = Params {
-            value: overlay.map_or(0.0, |(_, s)| s),
+            value: overlay.map_or(0.0, |o| o.strength),
             flags: if overlay.is_some() { 2 } else { 0 },
+            color: overlay.map_or(0, |o| {
+                u32::from_le_bytes([o.color[0], o.color[1], o.color[2], 255])
+            }),
             ..Params::whole(src.width, src.height)
         };
-        let mask = overlay.map_or(&self.no_mask, |(m, _)| &m.buf);
+        let mask = overlay.map_or(&self.no_mask, |o| &o.mask.buf);
         self.dispatch(
             ctx,
             enc,

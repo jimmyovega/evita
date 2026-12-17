@@ -201,6 +201,7 @@ mod tests {
         let sources = [
             ("app.rs", include_str!("app.rs")),
             ("export.rs", include_str!("export.rs")),
+            ("masks.rs", include_str!("masks.rs")),
             ("photo.rs", include_str!("photo.rs")),
             ("preview.rs", include_str!("preview.rs")),
             ("privacy.rs", include_str!("privacy.rs")),

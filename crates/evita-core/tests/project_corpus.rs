@@ -43,6 +43,14 @@ fn seeds_and_regressions_do_not_panic() {
     let seed = |n: &str| fs::read(fuzz_dir("seeds/project").join(n)).unwrap();
     assert!(Project::from_json(&seed("project-basic")).is_ok());
     assert!(Preset::from_json(&seed("preset-basic")).is_ok());
+    let layered = Project::from_json(&seed("project-layers")).unwrap();
+    assert_eq!(layered.images[0].layers.len(), 2);
+    assert!(
+        Project::from_json(&seed("project-newer"))
+            .unwrap_err()
+            .to_string()
+            .contains("Update Evita")
+    );
     for s in files("seeds/project")
         .iter()
         .chain(&files("regressions/project"))

@@ -1,60 +1,108 @@
-//! One photo's edits as the panels see them: a fixed list of effects, each
-//! present in the edit list once it's used, plus undo history.
+//! One photo's edits as the panels see them: whole-image ops and local layers
+//! (#91), with undo history and the selected target.
 //!
-//! Slider drags and brush strokes change the *live* ops every frame (so the
+//! Slider drags and brush strokes change the *live* edits every frame (so the
 //! preview follows), and only [`Edits::commit`] records an undo step, so one
-//! drag or one stroke is one step in History.
+//! drag, one stroke or one layer action is one step in History.
 
-use evita_core::{EditGraph, EditOp, Mask, Stroke};
+use evita_core::{
+    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskItem, MaskSource,
+    MaskSpec, Stroke,
+};
 
-/// Effects the M2 panels show, in render order.
+/// Effects the panels show, in render order within a target.
 pub const EXPOSURE: &str = "exposure";
 pub const SKIN: &str = "skin.smooth";
 const ORDER: [&str; 2] = [EXPOSURE, SKIN];
 
+/// What the adjustments panel and the brush act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// The whole-image adjustments.
+    #[default]
+    Global,
+    Layer(LayerId),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Edits {
     graph: EditGraph,
-    live: Vec<EditOp>,
+    live: EditStack,
     /// What each undo step did, for the History panel (parallel to the graph's
     /// undo stack).
     labels: Vec<String>,
     redo_labels: Vec<String>,
+    /// The selected target (a view setting, not part of history).
+    selected: Target,
 }
 
 impl Edits {
-    /// Ops to render now (live, including an uncommitted drag or stroke).
-    pub fn ops(&self) -> &[EditOp] {
+    /// Edits to render now (live, including an uncommitted drag or stroke).
+    pub fn stack(&self) -> &EditStack {
         &self.live
     }
 
-    pub fn op(&self, effect: &str) -> Option<&EditOp> {
-        self.live.iter().find(|o| o.effect.0 == effect)
+    pub fn selected(&self) -> Target {
+        self.selected
     }
 
-    /// Index of `effect`, adding it with defaults (skin starts with an empty
-    /// mask: paint where to smooth) if it isn't there yet.
-    fn op_index(&mut self, effect: &str) -> usize {
-        if let Some(i) = self.live.iter().position(|o| o.effect.0 == effect) {
-            return i;
+    /// Select a target; a layer that doesn't exist selects the whole image.
+    pub fn select(&mut self, t: Target) {
+        self.selected = match t {
+            Target::Layer(id) if self.live.layer(id).is_none() => Target::Global,
+            t => t,
+        };
+    }
+
+    /// The selected layer, if a layer is selected.
+    pub fn selected_layer(&self) -> Option<&Layer> {
+        match self.selected {
+            Target::Layer(id) => self.live.layer(id),
+            Target::Global => None,
         }
-        let mut op = EditOp::new(effect);
-        if effect == SKIN {
-            op.mask = Some(Mask::default());
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.live.layer(id)
+    }
+
+    fn ops(&self, t: Target) -> Option<&Vec<EditOp>> {
+        match t {
+            Target::Global => Some(&self.live.ops),
+            Target::Layer(id) => self.live.layer(id).map(|l| &l.ops),
+        }
+    }
+
+    fn ops_mut(&mut self, t: Target) -> Option<&mut Vec<EditOp>> {
+        match t {
+            Target::Global => Some(&mut self.live.ops),
+            Target::Layer(id) => self.live.layer_mut(id).map(|l| &mut l.ops),
+        }
+    }
+
+    pub fn op(&self, t: Target, effect: &str) -> Option<&EditOp> {
+        self.ops(t)?.iter().find(|o| o.effect.0 == effect)
+    }
+
+    /// Index of `effect` in the target's ops, adding it with defaults if it
+    /// isn't there yet (in panel order). `None` if the layer is gone.
+    fn op_index(&mut self, t: Target, effect: &str) -> Option<usize> {
+        let ops = self.ops_mut(t)?;
+        if let Some(i) = ops.iter().position(|o| o.effect.0 == effect) {
+            return Some(i);
         }
         let rank = |e: &str| ORDER.iter().position(|o| *o == e).unwrap_or(ORDER.len());
-        let at = self
-            .live
+        let at = ops
             .iter()
             .position(|o| rank(&o.effect.0) > rank(effect))
-            .unwrap_or(self.live.len());
-        self.live.insert(at, op);
-        at
+            .unwrap_or(ops.len());
+        ops.insert(at, EditOp::new(effect));
+        Some(at)
     }
 
     /// Current value of a parameter (the effect's default if unset).
-    pub fn param(&self, effect: &str, name: &str) -> f32 {
-        self.op(effect)
+    pub fn param(&self, t: Target, effect: &str, name: &str) -> f32 {
+        self.op(t, effect)
             .and_then(|o| o.params.get(name).copied())
             .or_else(|| {
                 evita_effects::spec(effect)?
@@ -67,67 +115,160 @@ impl Edits {
     }
 
     /// Change a parameter live (no undo step until [`Self::commit`]).
-    pub fn set_param(&mut self, effect: &str, name: &str, value: f32) {
-        let i = self.op_index(effect);
-        self.live[i].params.insert(name.to_owned(), value);
-    }
-
-    pub fn enabled(&self, effect: &str) -> bool {
-        self.op(effect).is_none_or(|o| o.enabled)
-    }
-
-    pub fn set_enabled(&mut self, effect: &str, on: bool) {
-        let i = self.op_index(effect);
-        self.live[i].enabled = on;
-    }
-
-    /// The effect's mask, if it has one (`None` also when it applies everywhere).
-    pub fn mask(&self, effect: &str) -> Option<&Mask> {
-        self.op(effect).and_then(|o| o.mask.as_ref())
-    }
-
-    /// Whether the effect is limited to its brush mask.
-    pub fn masked(&self, effect: &str) -> bool {
-        self.op(effect).is_none_or(|o| o.mask.is_some())
-    }
-
-    /// Switch between "only where painted" and "whole image". Painted strokes
-    /// are dropped when switching to whole image (one undo step restores them).
-    pub fn set_masked(&mut self, effect: &str, masked: bool) {
-        let i = self.op_index(effect);
-        let op = &mut self.live[i];
-        match (masked, op.mask.is_some()) {
-            (true, false) => op.mask = Some(Mask::default()),
-            (false, true) => op.mask = None,
-            _ => {}
+    pub fn set_param(&mut self, t: Target, effect: &str, name: &str, value: f32) {
+        if let Some(i) = self.op_index(t, effect) {
+            self.ops_mut(t).expect("op_index found it")[i]
+                .params
+                .insert(name.to_owned(), value);
         }
     }
 
-    /// Append a finished stroke to the effect's mask (live).
-    pub fn add_stroke(&mut self, effect: &str, stroke: Stroke) {
-        let i = self.op_index(effect);
-        self.live[i]
-            .mask
-            .get_or_insert_with(Mask::default)
-            .strokes
-            .push(stroke);
+    /// Whether the effect applies: it's in the target's ops and switched on.
+    /// (Untouched effects show their defaults but apply nothing.)
+    pub fn enabled(&self, t: Target, effect: &str) -> bool {
+        self.op(t, effect).is_some_and(|o| o.enabled)
     }
 
-    /// Record the live ops as one undo step labelled `label` (no-op if nothing
-    /// changed since the last commit).
+    pub fn set_enabled(&mut self, t: Target, effect: &str, on: bool) {
+        if let Some(i) = self.op_index(t, effect) {
+            self.ops_mut(t).expect("op_index found it")[i].enabled = on;
+        }
+    }
+
+    // ---- layers (all live; commit to record) ---------------------------
+
+    /// Add an empty layer (one empty brush source) after the others and
+    /// select it.
+    pub fn add_layer(&mut self) -> LayerId {
+        let id = self.live.next_id();
+        self.live
+            .layers
+            .push(Layer::new(id, format!("Mask {}", id.0)));
+        self.selected = Target::Layer(id);
+        id
+    }
+
+    /// Copy a layer (mask and adjustments) right after it and select the copy.
+    pub fn duplicate_layer(&mut self, id: LayerId) -> Option<LayerId> {
+        let i = self.live.layer_index(id)?;
+        let new = self.live.next_id();
+        let mut copy = self.live.layers[i].clone();
+        copy.id = new;
+        copy.name = format!("{} copy", copy.name);
+        self.live.layers.insert(i + 1, copy);
+        self.selected = Target::Layer(new);
+        Some(new)
+    }
+
+    /// Delete a layer; the selection moves to its neighbour (or the whole
+    /// image).
+    pub fn delete_layer(&mut self, id: LayerId) {
+        let Some(i) = self.live.layer_index(id) else {
+            return;
+        };
+        self.live.layers.remove(i);
+        if self.selected == Target::Layer(id) {
+            let n = self.live.layers.len();
+            self.selected = if n == 0 {
+                Target::Global
+            } else {
+                Target::Layer(self.live.layers[i.min(n - 1)].id)
+            };
+        }
+    }
+
+    pub fn rename_layer(&mut self, id: LayerId, name: &str) {
+        if let Some(l) = self.live.layer_mut(id) {
+            // Same cap as the project file (bytes), cut at a char boundary.
+            let mut n = name.to_owned();
+            while n.len() > evita_core::project::MAX_STRING {
+                n.pop();
+            }
+            l.name = n;
+        }
+    }
+
+    pub fn set_visible(&mut self, id: LayerId, on: bool) {
+        if let Some(l) = self.live.layer_mut(id) {
+            l.visible = on;
+        }
+    }
+
+    pub fn set_color(&mut self, id: LayerId, color: [u8; 3]) {
+        if let Some(l) = self.live.layer_mut(id) {
+            l.color = color;
+        }
+    }
+
+    /// Move a layer up (`-1`, earlier in render order) or down (`+1`).
+    pub fn move_layer(&mut self, id: LayerId, delta: isize) {
+        let Some(i) = self.live.layer_index(id) else {
+            return;
+        };
+        let j = i as isize + delta;
+        if (0..self.live.layers.len() as isize).contains(&j) {
+            self.live.layers.swap(i, j as usize);
+        }
+    }
+
+    /// A layer's mask, to edit sources live.
+    pub fn mask_mut(&mut self, id: LayerId) -> Option<&mut MaskSpec> {
+        self.live.layer_mut(id).map(|l| &mut l.mask)
+    }
+
+    /// Add an AI source (by reference) to a layer's mask.
+    pub fn add_ai_source(&mut self, id: LayerId, source: AiSource, combine: Combine) {
+        if let Some(m) = self.mask_mut(id)
+            && m.sources.len() < evita_core::layer::MAX_MASK_SOURCES
+        {
+            m.sources.push(MaskItem {
+                combine,
+                source: MaskSource::Ai(source),
+            });
+        }
+    }
+
+    /// The layer the brush paints into: the selected one, or a new layer if
+    /// the whole image is selected (live; the caller commits with the stroke).
+    pub fn brush_layer(&mut self) -> LayerId {
+        match self.selected {
+            Target::Layer(id) if self.live.layer(id).is_some() => id,
+            _ => self.add_layer(),
+        }
+    }
+
+    /// Make sure the layer has a brush source for strokes (live).
+    pub fn ensure_brush(&mut self, id: LayerId) {
+        if let Some(m) = self.mask_mut(id) {
+            m.brush_mut();
+        }
+    }
+
+    /// Append a finished stroke to the layer's brush source (live).
+    pub fn add_stroke(&mut self, id: LayerId, stroke: Stroke) {
+        if let Some(m) = self.mask_mut(id) {
+            m.brush_mut().strokes.push(stroke);
+        }
+    }
+
+    // ---- history -------------------------------------------------------
+
+    /// Record the live edits as one undo step labelled `label` (no-op if
+    /// nothing changed since the last commit).
     pub fn commit(&mut self, label: &str) {
-        if self.live.as_slice() == self.graph.ops() {
+        if &self.live == self.graph.stack() {
             return;
         }
         let live = self.live.clone();
-        self.graph.change(|ops| *ops = live);
+        self.graph.change(|s| *s = live);
         self.labels.push(label.to_owned());
         self.redo_labels.clear();
     }
 
     /// Drop uncommitted live changes.
     pub fn revert(&mut self) {
-        self.live = self.graph.ops().to_vec();
+        self.live = self.graph.stack().clone();
+        self.select(self.selected);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -145,7 +286,7 @@ impl Edits {
             if let Some(l) = self.labels.pop() {
                 self.redo_labels.push(l);
             }
-            self.live = self.graph.ops().to_vec();
+            self.revert();
         }
         ok
     }
@@ -157,7 +298,7 @@ impl Edits {
             if let Some(l) = self.redo_labels.pop() {
                 self.labels.push(l);
             }
-            self.live = self.graph.ops().to_vec();
+            self.revert();
         }
         ok
     }
@@ -174,13 +315,14 @@ impl Edits {
 
     /// Whether the photo has any committed edits.
     pub fn is_edited(&self) -> bool {
-        !self.graph.ops().is_empty()
+        !self.graph.stack().is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Target::Global;
 
     fn stroke() -> Stroke {
         Stroke {
@@ -196,60 +338,147 @@ mod tests {
     fn a_slider_drag_is_one_undo_step() {
         let mut e = Edits::default();
         for v in [0.1, 0.2, 0.3, 0.45] {
-            e.set_param(EXPOSURE, "ev", v);
+            e.set_param(Global, EXPOSURE, "ev", v);
         }
-        assert_eq!(e.param(EXPOSURE, "ev"), 0.45);
+        assert_eq!(e.param(Global, EXPOSURE, "ev"), 0.45);
         assert!(!e.can_undo(), "nothing committed during the drag");
         e.commit("Exposure");
         assert_eq!(e.history(), ["Exposure"]);
         assert!(e.undo());
-        assert!(e.ops().is_empty());
-        assert_eq!(e.param(EXPOSURE, "ev"), 0.0, "default");
+        assert!(e.stack().is_empty());
+        assert_eq!(e.param(Global, EXPOSURE, "ev"), 0.0, "default");
         assert!(e.redo());
-        assert_eq!(e.param(EXPOSURE, "ev"), 0.45);
+        assert_eq!(e.param(Global, EXPOSURE, "ev"), 0.45);
     }
 
     #[test]
     fn ops_keep_render_order_whatever_is_touched_first() {
         let mut e = Edits::default();
-        e.set_param(SKIN, "amount", 0.5);
-        e.set_param(EXPOSURE, "ev", 1.0);
-        let ids: Vec<_> = e.ops().iter().map(|o| o.effect.0.as_str()).collect();
+        let l = Target::Layer(e.add_layer());
+        for t in [Global, l] {
+            e.set_param(t, SKIN, "amount", 0.5);
+            e.set_param(t, EXPOSURE, "ev", 1.0);
+        }
+        let ids: Vec<_> = e.stack().ops.iter().map(|o| o.effect.0.as_str()).collect();
         assert_eq!(ids, [EXPOSURE, SKIN]);
+        assert_eq!(e.stack().layers[0].ops.len(), 2);
         // Every op the panels create renders.
-        evita_effects::validate(e.ops()).unwrap();
+        evita_effects::validate(e.stack()).unwrap();
     }
 
     #[test]
-    fn skin_starts_masked_with_nothing_painted() {
+    fn each_layer_has_its_own_adjustments() {
         let mut e = Edits::default();
-        assert!(e.masked(SKIN));
-        e.set_param(SKIN, "amount", 0.7);
-        assert_eq!(e.mask(SKIN), Some(&Mask::default()));
-        e.add_stroke(SKIN, stroke());
+        let a = e.add_layer();
+        let b = e.add_layer();
+        assert_eq!(e.selected(), Target::Layer(b), "a new layer is selected");
+        e.set_param(Target::Layer(a), EXPOSURE, "ev", 1.0);
+        e.set_param(Target::Layer(b), EXPOSURE, "ev", -1.0);
+        e.set_param(Global, EXPOSURE, "ev", 0.2);
+        assert_eq!(e.param(Target::Layer(a), EXPOSURE, "ev"), 1.0);
+        assert_eq!(e.param(Target::Layer(b), EXPOSURE, "ev"), -1.0);
+        assert_eq!(e.param(Global, EXPOSURE, "ev"), 0.2);
+        assert_eq!(e.layer(a).unwrap().name, "Mask 1");
+    }
+
+    #[test]
+    fn brushing_on_the_whole_image_adds_a_layer_in_the_same_step() {
+        let mut e = Edits::default();
+        let id = e.brush_layer();
+        e.add_stroke(id, stroke());
         e.commit("Brush");
-        assert_eq!(e.mask(SKIN).unwrap().strokes.len(), 1);
-        e.set_masked(SKIN, false);
-        e.commit("Whole image");
-        assert!(e.mask(SKIN).is_none());
+        assert_eq!(e.history(), ["Brush"]);
+        assert_eq!(e.stack().layers.len(), 1);
+        assert_eq!(e.selected(), Target::Layer(id));
+        assert_eq!(e.layer(id).unwrap().mask.brush().unwrap().strokes.len(), 1);
+        // With a layer selected, strokes go to it.
+        assert_eq!(e.brush_layer(), id);
         e.undo();
-        assert_eq!(
-            e.mask(SKIN).unwrap().strokes.len(),
-            1,
-            "undo restores strokes"
-        );
+        assert!(e.stack().layers.is_empty());
+        assert_eq!(e.selected(), Global, "selection falls back when undone");
+    }
+
+    #[test]
+    fn every_layer_operation_undoes_and_redoes() {
+        let mut e = Edits::default();
+        let a = e.add_layer();
+        e.set_param(Target::Layer(a), EXPOSURE, "ev", 1.0);
+        e.commit("Add mask");
+        let b = e.duplicate_layer(a).unwrap();
+        e.commit("Duplicate mask");
+        e.rename_layer(b, "Sky");
+        e.commit("Rename mask");
+        e.set_visible(a, false);
+        e.commit("Hide mask");
+        e.move_layer(b, -1);
+        e.commit("Move mask");
+        e.set_color(a, [1, 2, 3]);
+        e.commit("Mask colour");
+        e.add_ai_source(a, AiSource::Subject, Combine::Subtract);
+        e.mask_mut(a).unwrap().invert = true;
+        e.commit("Mask sources");
+        e.delete_layer(b);
+        e.commit("Delete mask");
+        let end = e.stack().clone();
+        assert_eq!(end.layers.len(), 1);
+        let n = e.history().len();
+        assert_eq!(n, 8);
+        let mut seen = vec![end.clone()];
+        for _ in 0..n {
+            assert!(e.undo());
+            seen.push(e.stack().clone());
+        }
+        assert!(e.stack().is_empty());
+        // Every step was a distinct state.
+        for (i, s) in seen.iter().enumerate() {
+            assert!(!seen[..i].contains(s), "step {i} repeats an earlier state");
+        }
+        for _ in 0..n {
+            assert!(e.redo());
+        }
+        assert_eq!(e.stack(), &end);
+        // Undoing the delete brings the copy back, named and in place.
+        e.undo();
+        let names: Vec<_> = e.stack().layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Sky", "Mask 1"]);
+        assert_eq!(e.stack().layers[0].id, b);
+    }
+
+    #[test]
+    fn delete_moves_the_selection_to_a_neighbour() {
+        let mut e = Edits::default();
+        let a = e.add_layer();
+        let b = e.add_layer();
+        e.select(Target::Layer(a));
+        e.delete_layer(a);
+        assert_eq!(e.selected(), Target::Layer(b));
+        e.delete_layer(b);
+        assert_eq!(e.selected(), Global);
+        e.select(Target::Layer(a));
+        assert_eq!(e.selected(), Global, "a missing layer can't be selected");
+    }
+
+    #[test]
+    fn untouched_effects_show_as_off() {
+        let mut e = Edits::default();
+        let l = Target::Layer(e.add_layer());
+        assert!(!e.enabled(l, SKIN), "nothing applied yet");
+        e.set_param(l, SKIN, "amount", 0.4);
+        assert!(e.enabled(l, SKIN));
+        e.set_enabled(l, SKIN, false);
+        assert!(!e.enabled(l, SKIN));
     }
 
     #[test]
     fn unchanged_commit_adds_no_step_and_new_change_clears_redo() {
         let mut e = Edits::default();
-        e.set_param(EXPOSURE, "ev", 1.0);
+        e.set_param(Global, EXPOSURE, "ev", 1.0);
         e.commit("a");
         e.commit("b");
         assert_eq!(e.history().len(), 1);
         e.undo();
         assert_eq!(e.redo_history().count(), 1);
-        e.set_param(EXPOSURE, "ev", -1.0);
+        e.set_param(Global, EXPOSURE, "ev", -1.0);
         e.commit("c");
         assert!(!e.can_redo());
         assert_eq!(e.history(), ["c"]);
@@ -258,12 +487,12 @@ mod tests {
     #[test]
     fn undo_discards_an_uncommitted_drag() {
         let mut e = Edits::default();
-        e.set_param(EXPOSURE, "ev", 1.0);
+        e.set_param(Global, EXPOSURE, "ev", 1.0);
         e.commit("a");
-        e.set_param(EXPOSURE, "ev", 3.0);
+        e.set_param(Global, EXPOSURE, "ev", 3.0);
         e.undo();
-        assert!(e.ops().is_empty());
+        assert!(e.stack().is_empty());
         e.redo();
-        assert_eq!(e.param(EXPOSURE, "ev"), 1.0);
+        assert_eq!(e.param(Global, EXPOSURE, "ev"), 1.0);
     }
 }

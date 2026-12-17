@@ -234,6 +234,49 @@ fn display_pass_writes_srgb_bytes() {
     let vals = [0.0f32, 0.0031308, 0.214, 0.5, 1.0, 2.0, 0.05, 0.9];
     let data: Vec<f32> = vals.iter().flat_map(|&v| [v, v, v, 0.3]).collect();
     let src = k.upload_raw(ctx, w, h, &data);
+    let bytes = display_bytes(ctx, k, &src, None);
+    for (i, &v) in vals.iter().enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let px = &bytes[(y * 256 + x * 4) as usize..][..4];
+        let want = (evita_core::color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        assert!(px[0].abs_diff(want) <= 1, "{v}: {} vs {want}", px[0]);
+        assert_eq!(px[3], 255, "opaque");
+    }
+}
+
+/// "Show mask" tints in the layer's own colour, in proportion to the mask.
+#[test]
+fn display_overlay_uses_the_layer_colour() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (w, h) = (4u32, 2u32);
+    let src = k.upload_raw(ctx, w, h, &[0.0; 4 * 4 * 2]);
+    let m: Vec<f32> = (0..8).map(|i| if i < 4 { 1.0 } else { 0.0 }).collect();
+    let mask = k.upload_mask(ctx, w, h, &m);
+    let color = [20u8, 200, 90];
+    let ov = evita_gpu::Overlay {
+        mask: &mask,
+        strength: 1.0,
+        color,
+    };
+    let bytes = display_bytes(ctx, k, &src, Some(ov));
+    for x in 0..4usize {
+        assert_eq!(&bytes[x * 4..x * 4 + 3], &color, "masked pixel {x}");
+        assert_eq!(
+            &bytes[256 + x * 4..256 + x * 4 + 3],
+            &[0, 0, 0],
+            "unmasked {x}"
+        );
+    }
+}
+
+fn display_bytes(
+    ctx: &GpuContext,
+    k: &Kernels,
+    src: &evita_gpu::GpuImage,
+    overlay: Option<evita_gpu::Overlay<'_>>,
+) -> Vec<u8> {
+    let (w, h) = (src.width(), src.height());
     let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -250,7 +293,7 @@ fn display_pass_writes_srgb_bytes() {
     });
     let view = tex.create_view(&Default::default());
     let mut enc = ctx.device.create_command_encoder(&Default::default());
-    k.display_into(ctx, &mut enc, &src, &view, None);
+    k.display_into(ctx, &mut enc, src, &view, overlay);
     let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 256 * u64::from(h),
@@ -278,14 +321,7 @@ fn display_pass_writes_srgb_bytes() {
     ctx.device
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
-    let bytes = read.slice(..).get_mapped_range().unwrap().to_vec();
-    for (i, &v) in vals.iter().enumerate() {
-        let (x, y) = (i as u32 % w, i as u32 / w);
-        let px = &bytes[(y * 256 + x * 4) as usize..][..4];
-        let want = (evita_core::color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
-        assert!(px[0].abs_diff(want) <= 1, "{v}: {} vs {want}", px[0]);
-        assert_eq!(px[3], 255, "opaque");
-    }
+    read.slice(..).get_mapped_range().unwrap().to_vec()
 }
 
 #[test]

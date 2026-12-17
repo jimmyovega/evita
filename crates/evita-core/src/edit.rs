@@ -1,10 +1,11 @@
 //! Non-destructive edit graph with linear undo/redo.
 //!
-//! An edit is an effect id plus named scalar parameters, and optionally a brush
-//! mask (strokes, see [`crate::mask`]) limiting where it applies. Rendering
-//! replays the ops in order; pixels are never stored in history.
+//! An edit is an effect id plus named scalar parameters. A photo's edits are an
+//! [`EditStack`]: whole-image ops plus local layers, each layer limiting its
+//! ops to its mask (see [`crate::layer`]). Rendering replays them in order;
+//! pixels are never stored in history.
 
-use crate::mask::Mask;
+use crate::layer::EditStack;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,15 +28,12 @@ pub struct EditOp {
     pub params: BTreeMap<String, f32>,
     #[serde(default = "enabled_default")]
     pub enabled: bool,
-    /// Where the op applies. `None` is the whole image; an empty mask is nowhere.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mask: Option<Mask>,
 }
 
 /// Parameters must be finite `f32`s. JSON numbers too large for `f32` (e.g.
 /// `1e40`) would otherwise become infinity, which serde_json writes back as
 /// `null`, so a saved project could no longer be opened (fuzz finding, #74).
-fn finite_params<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn finite_params<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<String, f32>, D::Error> {
     let params = BTreeMap::<String, f32>::deserialize(d)?;
@@ -57,7 +55,6 @@ impl EditOp {
             effect: effect.into(),
             params: BTreeMap::new(),
             enabled: true,
-            mask: None,
         }
     }
 
@@ -65,40 +62,41 @@ impl EditOp {
         self.params.insert(name.to_owned(), value);
         self
     }
-
-    pub fn with_mask(mut self, mask: Mask) -> Self {
-        self.mask = Some(mask);
-        self
-    }
 }
 
-/// Ordered list of ops plus undo/redo snapshots of that list.
+/// A photo's [`EditStack`] plus undo/redo snapshots of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EditGraph {
-    ops: Vec<EditOp>,
+    stack: EditStack,
     #[serde(skip)]
-    undo: Vec<Vec<EditOp>>,
+    undo: Vec<EditStack>,
     #[serde(skip)]
-    redo: Vec<Vec<EditOp>>,
+    redo: Vec<EditStack>,
 }
 
 impl EditGraph {
-    pub fn ops(&self) -> &[EditOp] {
-        &self.ops
+    pub fn stack(&self) -> &EditStack {
+        &self.stack
     }
 
-    /// Apply a change to the op list as one undoable step.
-    pub fn change(&mut self, f: impl FnOnce(&mut Vec<EditOp>)) {
-        let before = self.ops.clone();
-        f(&mut self.ops);
-        if self.ops != before {
+    /// Whole-image ops.
+    pub fn ops(&self) -> &[EditOp] {
+        &self.stack.ops
+    }
+
+    /// Apply a change to the edits as one undoable step.
+    pub fn change(&mut self, f: impl FnOnce(&mut EditStack)) {
+        let before = self.stack.clone();
+        f(&mut self.stack);
+        if self.stack != before {
             self.undo.push(before);
             self.redo.clear();
         }
     }
 
+    /// Append a whole-image op.
     pub fn push(&mut self, op: EditOp) {
-        self.change(|ops| ops.push(op));
+        self.change(|s| s.ops.push(op));
     }
 
     pub fn can_undo(&self) -> bool {
@@ -112,7 +110,7 @@ impl EditGraph {
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
             Some(prev) => {
-                self.redo.push(std::mem::replace(&mut self.ops, prev));
+                self.redo.push(std::mem::replace(&mut self.stack, prev));
                 true
             }
             None => false,
@@ -122,7 +120,7 @@ impl EditGraph {
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
             Some(next) => {
-                self.undo.push(std::mem::replace(&mut self.ops, next));
+                self.undo.push(std::mem::replace(&mut self.stack, next));
                 true
             }
             None => false,
@@ -182,20 +180,37 @@ mod tests {
     }
 
     #[test]
-    fn mask_round_trips_and_is_omitted_when_absent() {
-        use crate::mask::Stroke;
+    fn layer_changes_undo_and_redo() {
+        use crate::layer::{Layer, LayerId};
+        let mut g = EditGraph::default();
+        g.change(|s| s.layers.push(Layer::new(LayerId(1), "a")));
+        g.change(|s| {
+            s.layers[0]
+                .ops
+                .push(EditOp::new("exposure").with("ev", 1.0))
+        });
+        g.change(|s| s.layers.clear());
+        assert!(g.stack().layers.is_empty());
+        g.undo();
+        assert_eq!(
+            g.stack().layers[0].ops.len(),
+            1,
+            "undo restores a deleted layer"
+        );
+        g.undo();
+        assert!(g.stack().layers[0].ops.is_empty());
+        g.redo();
+        g.redo();
+        assert!(g.stack().layers.is_empty());
+    }
+
+    #[test]
+    fn ops_have_no_mask_field() {
         let plain = EditOp::new("exposure").with("ev", 1.0);
         assert!(!serde_json::to_string(&plain).unwrap().contains("mask"));
-        let masked = EditOp::new("skin.smooth").with_mask(Mask {
-            strokes: vec![Stroke {
-                erase: false,
-                radius: 0.05,
-                hardness: 0.3,
-                opacity: 1.0,
-                points: vec![[0.25, 0.5], [0.3, 0.5]],
-            }],
-        });
-        let json = serde_json::to_string(&masked).unwrap();
-        assert_eq!(serde_json::from_str::<EditOp>(&json).unwrap(), masked);
+        assert!(
+            serde_json::from_str::<EditOp>(r#"{"effect":"x","mask":{"strokes":[]}}"#).is_err(),
+            "masks live on layers now"
+        );
     }
 }

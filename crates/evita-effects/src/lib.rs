@@ -2,16 +2,18 @@
 //! a renderer that replays an edit list on the GPU (falling back to the CPU).
 //!
 //! Effects: `exposure`, `blur.box` (M1) and `skin.smooth` (M2: frequency
-//! separation with texture kept). Any op may carry a brush mask; `skin.smooth`
-//! uses it inside its blurs (so nothing outside the mask bleeds in), the others
-//! are blended with it. Portrait effects that need scene analysis arrive in M4.
+//! separation with texture kept). A photo's edits are an [`EditStack`]: the
+//! whole-image ops render first, then each visible layer in order (#91). Every
+//! op of a layer is limited by the layer's mask: `skin.smooth` uses it inside
+//! its blurs (so nothing outside the mask bleeds in), the others are blended
+//! with it. Portrait effects that need scene analysis arrive in M4.
 //!
 //! Pixel-sized parameters (`radius`, `size`) are in pixels of the full-size
 //! image; [`RenderOptions::scale`] shrinks them for a preview proxy, so the
 //! proxy shows what the export will look like.
 #![forbid(unsafe_code)]
 
-use evita_core::{EditOp, ImageF32, Mask, mask::Frame};
+use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};
 use evita_gpu::{GpuContext, GpuError, GpuImage, GpuMask, Kernels, SkinParams, cpu, tile};
 use thiserror::Error;
 
@@ -94,6 +96,11 @@ pub fn spec(id: &str) -> Option<&'static EffectSpec> {
 
 #[derive(Debug, Error, PartialEq)]
 pub enum EffectError {
+    #[error("layer {name:?}: {source}")]
+    InLayer {
+        name: String,
+        source: Box<EffectError>,
+    },
     #[error("op {index}: unknown effect {id:?} (known: {known})")]
     UnknownEffect {
         index: usize,
@@ -186,17 +193,10 @@ fn resolve(index: usize, op: &EditOp) -> Result<Resolved, EffectError> {
     Ok(Resolved { effect, values })
 }
 
-/// Check every enabled op before any pixel work, so a bad edit list fails fast.
-pub fn validate(ops: &[EditOp]) -> Result<(), EffectError> {
-    resolve_all(ops).map(|_| ())
-}
-
-fn resolve_all(ops: &[EditOp]) -> Result<Vec<Resolved>, EffectError> {
-    ops.iter()
-        .enumerate()
-        .filter(|(_, op)| op.enabled)
-        .map(|(i, op)| resolve(i, op))
-        .collect()
+/// Check every enabled op (whole-image and in visible layers) before any
+/// pixel work, so a bad edit list fails fast.
+pub fn validate(edits: &EditStack) -> Result<(), EffectError> {
+    steps(edits, 1.0).map(|_| ())
 }
 
 /// The GPU to render on: a context and the kernels built for it.
@@ -244,12 +244,14 @@ pub enum Kind {
 
 /// One validated, scaled op, ready to render.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Step<'a> {
+pub struct Step {
     pub kind: Kind,
-    pub mask: Option<&'a Mask>,
+    /// Index into the stack's layers when the op belongs to a layer (and is
+    /// limited by its mask); `None` for whole-image ops.
+    pub layer: Option<usize>,
 }
 
-impl Step<'_> {
+impl Step {
     /// Pixels of context around a tile this step needs.
     pub fn halo(&self) -> u32 {
         match self.kind {
@@ -311,51 +313,85 @@ fn skin_params(values: &[f32], scale: f32) -> SkinParams {
     }
 }
 
-/// Validate the enabled ops and turn them into steps at `scale`.
-pub fn steps(ops: &[EditOp], scale: f32) -> Result<Vec<Step<'_>>, EffectError> {
+fn op_step(i: usize, op: &EditOp, scale: f32, layer: Option<usize>) -> Result<Step, EffectError> {
+    let r = resolve(i, op)?;
+    let v = &r.values;
+    let kind = match r.effect.id {
+        "exposure" => Kind::Exposure { ev: v[0] },
+        "blur.box" => Kind::BoxBlur {
+            radius: (v[0] * scale).round() as u32,
+        },
+        "skin.smooth" => Kind::Skin(skin_params(v, scale)),
+        other => unreachable!("effect {other} is in EFFECTS but has no step"),
+    };
+    Ok(Step { kind, layer })
+}
+
+/// Validate the enabled ops and turn them into steps at `scale`: whole-image
+/// ops, then the ops of each visible layer in order. Hidden layers are skipped
+/// (and not validated, like disabled ops).
+pub fn steps(edits: &EditStack, scale: f32) -> Result<Vec<Step>, EffectError> {
     assert!(scale > 0.0 && scale.is_finite(), "scale must be positive");
-    ops.iter()
+    let mut out = Vec::new();
+    for (i, op) in edits.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
+        out.push(op_step(i, op, scale, None)?);
+    }
+    for (li, l) in edits.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        for (i, op) in l.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
+            out.push(
+                op_step(i, op, scale, Some(li)).map_err(|e| EffectError::InLayer {
+                    name: l.name.clone(),
+                    source: Box::new(e),
+                })?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The mask raster of every layer that has steps, for `frame` (indexed like
+/// `edits.layers`; `None` for layers with nothing to render).
+pub fn layer_rasters(
+    edits: &EditStack,
+    steps: &[Step],
+    frame: Frame,
+    ai: &dyn AiMasks,
+) -> Vec<Option<Vec<f32>>> {
+    edits
+        .layers
+        .iter()
         .enumerate()
-        .filter(|(_, op)| op.enabled)
-        .map(|(i, op)| {
-            let r = resolve(i, op)?;
-            let v = &r.values;
-            let kind = match r.effect.id {
-                "exposure" => Kind::Exposure { ev: v[0] },
-                "blur.box" => Kind::BoxBlur {
-                    radius: (v[0] * scale).round() as u32,
-                },
-                "skin.smooth" => Kind::Skin(skin_params(v, scale)),
-                other => unreachable!("effect {other} is in EFFECTS but has no step"),
-            };
-            Ok(Step {
-                kind,
-                mask: op.mask.as_ref(),
-            })
+        .map(|(li, l)| {
+            steps
+                .iter()
+                .any(|s| s.layer == Some(li))
+                .then(|| l.mask.rasterize_region(frame, ai))
         })
         .collect()
 }
 
-/// Replay the enabled ops over `img` at full size.
+/// Replay the edits over `img` at full size (no AI masks).
 pub fn render(
-    ops: &[EditOp],
+    edits: &EditStack,
     img: ImageF32,
     gpu: Option<Gpu<'_>>,
 ) -> Result<(ImageF32, RenderReport), EffectError> {
-    render_with(ops, img, gpu, RenderOptions::default())
+    render_with(edits, img, gpu, RenderOptions::default(), &NoAiMasks)
 }
 
-/// Replay the enabled ops over `img`. All ops are validated first. With a GPU,
+/// Replay the edits over `img`. Everything is validated first. With a GPU,
 /// the whole chain runs per tile on the GPU (one upload and readback per
 /// tile); if the GPU fails, the render is redone on the CPU (the CPU kernels
 /// are the reference, so the result is the same within float tolerance).
+/// `ai` provides the AI mask sources layers refer to.
 pub fn render_with(
-    ops: &[EditOp],
+    edits: &EditStack,
     img: ImageF32,
     gpu: Option<Gpu<'_>>,
     opts: RenderOptions,
+    ai: &dyn AiMasks,
 ) -> Result<(ImageF32, RenderReport), EffectError> {
-    let steps = steps(ops, opts.scale)?;
+    let steps = steps(edits, opts.scale)?;
     let mut report = RenderReport::default();
     if steps.is_empty() {
         return Ok((img, report));
@@ -368,10 +404,7 @@ pub fn render_with(
         (img.width(), img.height()),
         "frame size"
     );
-    let rasters: Vec<Option<Vec<f32>>> = steps
-        .iter()
-        .map(|s| s.mask.map(|m| m.rasterize_region(frame)))
-        .collect();
+    let rasters = layer_rasters(edits, &steps, frame, ai);
     if let Some(g) = gpu {
         match render_gpu(g, &steps, &rasters, &img, None) {
             Ok(out) => {
@@ -382,8 +415,9 @@ pub fn render_with(
         }
     }
     let mut img = img;
-    for (s, m) in steps.iter().zip(&rasters) {
-        img = s.cpu(&img, m.as_deref());
+    for s in &steps {
+        let m = s.layer.and_then(|l| rasters[l].as_deref());
+        img = s.cpu(&img, m);
         report.cpu_ops += 1;
     }
     Ok((img, report))
@@ -393,22 +427,19 @@ pub fn render_with(
 #[doc(hidden)]
 pub fn render_gpu_tiled(
     g: Gpu<'_>,
-    ops: &[EditOp],
+    edits: &EditStack,
     img: &ImageF32,
     tile_size: u32,
 ) -> Result<ImageF32, Box<dyn std::error::Error>> {
-    let steps = steps(ops, 1.0)?;
+    let steps = steps(edits, 1.0)?;
     let frame = Frame::whole(img.width(), img.height());
-    let rasters: Vec<_> = steps
-        .iter()
-        .map(|s| s.mask.map(|m| m.rasterize_region(frame)))
-        .collect();
+    let rasters = layer_rasters(edits, &steps, frame, &NoAiMasks);
     Ok(render_gpu(g, &steps, &rasters, img, Some(tile_size))?)
 }
 
 fn render_gpu(
     g: Gpu<'_>,
-    steps: &[Step<'_>],
+    steps: &[Step],
     rasters: &[Option<Vec<f32>>],
     img: &ImageF32,
     tile_size: Option<u32>,
@@ -428,13 +459,29 @@ fn render_gpu(
             v
         };
         let k = g.kernels;
+        // Each layer's mask is uploaded once per tile, used by all its steps.
+        let masks: Vec<Option<GpuMask>> = rasters
+            .iter()
+            .map(|m| {
+                m.as_ref()
+                    .map(|m| k.upload_mask(g.ctx, r.w, r.h, &crop(m, 1)))
+            })
+            .collect();
         let mut cur = k.upload_raw(g.ctx, r.w, r.h, &crop(img.pixels(), 4));
         let mut enc = g.ctx.device.create_command_encoder(&Default::default());
-        for (s, m) in steps.iter().zip(rasters) {
-            let gm = m
-                .as_ref()
-                .map(|m| k.upload_mask(g.ctx, r.w, r.h, &crop(m, 1)));
-            cur = s.gpu(g, &mut enc, &cur, gm.as_ref());
+        for (i, s) in steps.iter().enumerate() {
+            let gm = s.layer.and_then(|l| masks[l].as_ref());
+            cur = s.gpu(g, &mut enc, &cur, gm);
+            // Submit at each layer boundary, so the intermediates of one layer
+            // can be freed before the next allocates (GPU memory with many
+            // layers stays near that of one).
+            if steps.get(i + 1).is_some_and(|n| n.layer != s.layer) {
+                let done = std::mem::replace(
+                    &mut enc,
+                    g.ctx.device.create_command_encoder(&Default::default()),
+                );
+                g.ctx.queue.submit([done.finish()]);
+            }
         }
         let core = tile::Rect {
             x: t.core.x - r.x,
@@ -456,11 +503,25 @@ fn render_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evita_core::Stroke;
+    use evita_core::{Layer, LayerId, Mask, MaskSpec, Stroke};
 
     fn img() -> ImageF32 {
         let data = (0..4 * 3 * 4).map(|i| (i % 7) as f32 / 7.0).collect();
         ImageF32::from_raw(4, 3, data).unwrap()
+    }
+
+    fn global(ops: &[EditOp]) -> EditStack {
+        EditStack {
+            ops: ops.to_vec(),
+            layers: Vec::new(),
+        }
+    }
+
+    fn layer(id: u32, mask: Mask, ops: &[EditOp]) -> Layer {
+        let mut l = Layer::new(LayerId(id), format!("L{id}"));
+        l.mask = MaskSpec::from_brush(mask);
+        l.ops = ops.to_vec();
+        l
     }
 
     #[test]
@@ -474,9 +535,8 @@ mod tests {
                     p.name
                 );
             }
-            let ops = [EditOp::new(e.id)];
             // Default parameters must be valid and must not panic.
-            let s = steps(&ops, 1.0).unwrap();
+            let s = steps(&global(&[EditOp::new(e.id)]), 1.0).unwrap();
             let _ = s[0].cpu(&img(), None);
         }
         let mut ids: Vec<_> = EFFECTS.iter().map(|e| e.id).collect();
@@ -490,19 +550,26 @@ mod tests {
             EditOp::new("exposure").with("ev", 1.0),
             EditOp::new("blur.box").with("radius", 1.0),
         ];
-        let (out, rep) = render(&ops, img(), None).unwrap();
+        let (out, rep) = render(&global(&ops), img(), None).unwrap();
         let want = cpu::box_blur(&cpu::exposure(&img(), 1.0), 1);
         assert_eq!(out, want);
         assert_eq!((rep.gpu_ops, rep.cpu_ops), (0, 2));
     }
 
     #[test]
-    fn disabled_ops_are_skipped_and_not_validated() {
+    fn disabled_ops_and_hidden_layers_are_skipped_and_not_validated() {
         let mut bad = EditOp::new("no.such.effect");
         bad.enabled = false;
-        let (out, rep) = render(&[bad], img(), None).unwrap();
+        let (out, rep) = render(&global(&[bad]), img(), None).unwrap();
         assert_eq!(out, img());
         assert_eq!(rep.cpu_ops, 0);
+        let mut hidden = layer(1, half_mask(), &[EditOp::new("no.such.effect")]);
+        hidden.visible = false;
+        let e = EditStack {
+            ops: vec![],
+            layers: vec![hidden],
+        };
+        assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
 
     #[test]
@@ -521,9 +588,16 @@ mod tests {
         for (op, want) in cases {
             // A valid op first: the error must still come before any rendering.
             let ops = [EditOp::new("exposure").with("ev", 1.0), op];
-            let msg = render(&ops, img(), None).unwrap_err().to_string();
+            let msg = render(&global(&ops), img(), None).unwrap_err().to_string();
             assert!(msg.contains(want), "{msg}");
             assert!(msg.starts_with("op 1"), "{msg}");
+            // The same op in a layer names the layer.
+            let e = EditStack {
+                ops: vec![],
+                layers: vec![layer(1, half_mask(), &ops)],
+            };
+            let msg = validate(&e).unwrap_err().to_string();
+            assert!(msg.starts_with("layer \"L1\": op 1"), "{msg}");
         }
     }
 
@@ -541,11 +615,16 @@ mod tests {
     }
 
     #[test]
-    fn masked_exposure_changes_only_inside_the_mask() {
-        let ops = [EditOp::new("exposure")
-            .with("ev", 1.0)
-            .with_mask(half_mask())];
-        let (out, _) = render(&ops, img(), None).unwrap();
+    fn layer_exposure_changes_only_inside_its_mask() {
+        let e = EditStack {
+            ops: vec![],
+            layers: vec![layer(
+                1,
+                half_mask(),
+                &[EditOp::new("exposure").with("ev", 1.0)],
+            )],
+        };
+        let (out, _) = render(&e, img(), None).unwrap();
         let m = half_mask().rasterize(4, 3);
         assert!(m[0] == 1.0 && m[3] == 0.0);
         for (i, mv) in m.iter().enumerate() {
@@ -555,20 +634,129 @@ mod tests {
             assert!((b[0] - want).abs() < 1e-6, "({x},{y})");
         }
         // An empty mask applies nowhere.
-        let ops = [EditOp::new("exposure")
-            .with("ev", 1.0)
-            .with_mask(Mask::default())];
-        assert_eq!(render(&ops, img(), None).unwrap().0, img());
+        let e = EditStack {
+            ops: vec![],
+            layers: vec![layer(
+                1,
+                Mask::default(),
+                &[EditOp::new("exposure").with("ev", 1.0)],
+            )],
+        };
+        assert_eq!(render(&e, img(), None).unwrap().0, img());
+    }
+
+    fn dot(x: f32, y: f32) -> Mask {
+        Mask {
+            strokes: vec![Stroke {
+                erase: false,
+                radius: 0.15,
+                hardness: 0.6,
+                opacity: 1.0,
+                points: vec![[x, y]],
+            }],
+        }
+    }
+
+    fn pattern(w: u32, h: u32) -> ImageF32 {
+        let data = (0..w * h * 4)
+            .map(|i| 0.1 + (i % 11) as f32 / 14.0)
+            .collect();
+        ImageF32::from_raw(w, h, data).unwrap()
+    }
+
+    /// Two layers with different exposures change only their own areas, and
+    /// where they don't overlap each matches that layer on its own.
+    #[test]
+    fn two_layers_only_change_their_own_areas() {
+        let (w, h) = (60u32, 40u32);
+        let a = layer(1, dot(0.2, 0.3), &[EditOp::new("exposure").with("ev", 1.0)]);
+        let b = layer(
+            2,
+            dot(0.75, 0.3),
+            &[EditOp::new("exposure").with("ev", -1.0)],
+        );
+        let both = EditStack {
+            ops: vec![],
+            layers: vec![a.clone(), b.clone()],
+        };
+        let only = |l: &Layer| EditStack {
+            ops: vec![],
+            layers: vec![l.clone()],
+        };
+        let base = pattern(w, h);
+        let (out, _) = render(&both, base.clone(), None).unwrap();
+        let (out_a, _) = render(&only(&a), base.clone(), None).unwrap();
+        let (out_b, _) = render(&only(&b), base.clone(), None).unwrap();
+        let (ma, mb) = (a.mask.rasterize_region(Frame::whole(w, h), &NoAiMasks), {
+            b.mask.rasterize_region(Frame::whole(w, h), &NoAiMasks)
+        });
+        let (mut in_a, mut in_b, mut outside) = (0, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let p = out.get(x, y);
+                match (ma[i] > 0.0, mb[i] > 0.0) {
+                    (false, false) => {
+                        assert_eq!(p, base.get(x, y), "({x},{y}) outside both");
+                        outside += 1;
+                    }
+                    (true, false) => {
+                        assert_eq!(p, out_a.get(x, y), "({x},{y}) in A only");
+                        assert!(p[0] > base.get(x, y)[0]);
+                        in_a += 1;
+                    }
+                    (false, true) => {
+                        assert_eq!(p, out_b.get(x, y), "({x},{y}) in B only");
+                        assert!(p[0] < base.get(x, y)[0]);
+                        in_b += 1;
+                    }
+                    (true, true) => panic!("the dots should not overlap"),
+                }
+            }
+        }
+        assert!(in_a > 50 && in_b > 50 && outside > 1000);
+    }
+
+    /// Deleting (or hiding) a layer gives exactly the pixels from before it was
+    /// added.
+    #[test]
+    fn deleting_a_layer_restores_pixels_exactly() {
+        let (w, h) = (48u32, 36u32);
+        let base_edits = EditStack {
+            ops: vec![EditOp::new("exposure").with("ev", 0.3)],
+            layers: vec![layer(
+                1,
+                dot(0.3, 0.4),
+                &[EditOp::new("skin.smooth").with("size", 6.0)],
+            )],
+        };
+        let (before, _) = render(&base_edits, pattern(w, h), None).unwrap();
+        let mut added = base_edits.clone();
+        added.layers.push(layer(
+            2,
+            dot(0.5, 0.5),
+            &[
+                EditOp::new("exposure").with("ev", 2.0),
+                EditOp::new("blur.box").with("radius", 2.0),
+            ],
+        ));
+        let (with, _) = render(&added, pattern(w, h), None).unwrap();
+        assert_ne!(with, before, "the layer changed something");
+        let mut hidden = added.clone();
+        hidden.layers[1].visible = false;
+        assert_eq!(render(&hidden, pattern(w, h), None).unwrap().0, before);
+        added.layers.remove(1);
+        assert_eq!(render(&added, pattern(w, h), None).unwrap().0, before);
     }
 
     #[test]
     fn scale_shrinks_pixel_sizes() {
-        let ops = [
+        let e = global(&[
             EditOp::new("blur.box").with("radius", 10.0),
             EditOp::new("skin.smooth").with("size", 40.0),
-        ];
-        let full = steps(&ops, 1.0).unwrap();
-        let quarter = steps(&ops, 0.25).unwrap();
+        ]);
+        let full = steps(&e, 1.0).unwrap();
+        let quarter = steps(&e, 0.25).unwrap();
         assert_eq!(full[0].kind, Kind::BoxBlur { radius: 10 });
         assert_eq!(quarter[0].kind, Kind::BoxBlur { radius: 3 });
         let (Kind::Skin(a), Kind::Skin(b)) = (full[1].kind, quarter[1].kind) else {
@@ -594,8 +782,11 @@ mod tests {
                 points: vec![[0.3, 0.2], [0.6, 0.5]],
             }],
         };
-        let ops = [EditOp::new("exposure").with("ev", -0.5).with_mask(mask)];
-        let (full, _) = render(&ops, whole.clone(), None).unwrap();
+        let e = EditStack {
+            ops: vec![],
+            layers: vec![layer(1, mask, &[EditOp::new("exposure").with("ev", -0.5)])],
+        };
+        let (full, _) = render(&e, whole.clone(), None).unwrap();
         let (x0, y0, cw, ch) = (7u32, 5u32, 20u32, 18u32);
         let mut crop = ImageF32::new(cw, ch).unwrap();
         for y in 0..ch {
@@ -615,7 +806,7 @@ mod tests {
             scale: 1.0,
             frame: Some(frame),
         };
-        let (part, _) = render_with(&ops, crop, None, opts).unwrap();
+        let (part, _) = render_with(&e, crop, None, opts, &NoAiMasks).unwrap();
         for y in 0..ch {
             for x in 0..cw {
                 assert_eq!(part.get(x, y), full.get(x0 + x, y0 + y), "({x},{y})");
@@ -633,7 +824,7 @@ mod tests {
                 "unknown parameter",
             ),
         ] {
-            let msg = validate(&[op]).unwrap_err().to_string();
+            let msg = validate(&global(&[op])).unwrap_err().to_string();
             assert!(msg.contains(want), "{msg}");
         }
     }

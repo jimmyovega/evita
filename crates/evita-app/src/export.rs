@@ -1,7 +1,7 @@
 //! Export of the current photo at full size, on a background thread.
 
 use crate::{preview::Shared, privacy};
-use evita_core::{EditOp, ImageF32};
+use evita_core::{EditStack, ImageF32};
 use evita_effects::render;
 use evita_io::{EncodeOptions, ExifPolicy, OutFormat, encode_file};
 use std::{
@@ -47,7 +47,7 @@ pub struct Request {
     pub out: PathBuf,
     pub full: Arc<ImageF32>,
     pub exif: Option<Vec<u8>>,
-    pub ops: Vec<EditOp>,
+    pub edits: EditStack,
     pub keep_gps: bool,
     pub id: String,
 }
@@ -90,7 +90,7 @@ fn run(req: &Request, gpu: Option<&Shared>) -> Result<String, String> {
         return Err("that is the original photo; choose another name".into());
     }
     let (img, rep) =
-        render(&req.ops, (*req.full).clone(), gpu.map(Shared::gpu)).map_err(|e| e.to_string())?;
+        render(&req.edits, (*req.full).clone(), gpu.map(Shared::gpu)).map_err(|e| e.to_string())?;
     let opts = EncodeOptions {
         exif: exif_policy(req.keep_gps),
         source_exif: req.exif.clone(),
@@ -152,7 +152,10 @@ mod tests {
             out: src.clone(),
             full: Arc::new(img),
             exif: None,
-            ops: vec![EditOp::new("exposure").with("ev", 1.0)],
+            edits: EditStack {
+                ops: vec![evita_core::EditOp::new("exposure").with("ev", 1.0)],
+                layers: Vec::new(),
+            },
             keep_gps: false,
             id: "photo-test".into(),
         };

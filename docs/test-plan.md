@@ -95,9 +95,10 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 | layout | every slider swept end to end; the canvas never moves | #82 |
 | preview-scale | blemish size 2 px at a small proxy scale; no GPU validation error, no error dialog | #81 |
 | history | 20 edits, undo ×10, a new edit clears redo, History clicks, per-photo history across switching, Ctrl+Z mid-stroke | Mission 3 |
-| brush | slow, fast, dab, erase and 100 % strokes; painted size = brush size; the live preview equals the committed stroke | #80 |
+| brush | slow, fast, dab, erase and 100 % strokes on Whole image (adds one mask); painted size = brush size; the live preview equals the committed stroke | #80 |
 | export-gps | GPS stripped by default and kept when ticked; the edit is in the export; no leftover files; System report has no paths | Mission 5 |
 | big-folder | thumbnails, click-to-ready times, the filmstrip follows the arrow keys | #87, #88 timings |
+| layers | add two masks (button and brush), paint, a different exposure on each; each changes only its own area; delete restores the area exactly; undo/redo of the delete; 10 masks: preview time when the last or the first mask changes, and how many stages re-render | #91 timings |
 
 Each mission was checked against its bug: putting #80, #81, #82 or #87 back makes it fail.
 

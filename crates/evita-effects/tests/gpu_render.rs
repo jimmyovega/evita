@@ -1,7 +1,11 @@
-//! Whole edit chains on the GPU (tiled, with masks) vs the CPU reference.
+//! Whole edit stacks on the GPU (tiled, with layers and masks) vs the CPU
+//! reference.
 //! Skips without a GPU unless `EVITA_REQUIRE_GPU=1`; one shared device (#64).
 
-use evita_core::{EditOp, ImageF32, Mask, Stroke};
+use evita_core::{
+    Combine, EditOp, EditStack, ImageF32, Layer, LayerId, Mask, MaskItem, MaskSource, MaskSpec,
+    Stroke,
+};
 use evita_effects::{Gpu, render, render_gpu_tiled};
 use evita_gpu::{GpuContext, Kernels};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -40,25 +44,46 @@ fn face_like(w: u32, h: u32) -> ImageF32 {
     img
 }
 
-fn ops() -> Vec<EditOp> {
-    let mask = Mask {
+fn stroke(points: Vec<[f32; 2]>, radius: f32) -> Mask {
+    Mask {
         strokes: vec![Stroke {
             erase: false,
-            radius: 0.15,
+            radius,
             hardness: 0.4,
             opacity: 1.0,
-            points: vec![[0.2, 0.2], [0.5, 0.35], [0.7, 0.3]],
+            points,
         }],
-    };
-    vec![
-        EditOp::new("exposure").with("ev", 0.3),
+    }
+}
+
+/// Whole-image exposure, an M2-style skin layer, and a layer whose mask is a
+/// brush minus another brush, inverted, with exposure and blur.
+fn edits() -> EditStack {
+    let mask = stroke(vec![[0.2, 0.2], [0.5, 0.35], [0.7, 0.3]], 0.15);
+    let mut skin = Layer::new(LayerId(1), "Skin");
+    skin.mask = MaskSpec::from_brush(mask.clone());
+    skin.ops = vec![
         EditOp::new("skin.smooth")
             .with("amount", 0.9)
             .with("size", 10.0)
-            .with("texture", 0.7)
-            .with_mask(mask.clone()),
-        EditOp::new("blur.box").with("radius", 2.0).with_mask(mask),
-    ]
+            .with("texture", 0.7),
+        EditOp::new("blur.box").with("radius", 2.0),
+    ];
+    let mut bg = Layer::new(LayerId(2), "Background");
+    bg.mask = MaskSpec::from_brush(stroke(vec![[0.1, 0.5], [0.9, 0.5]], 0.2));
+    bg.mask.sources.push(MaskItem {
+        combine: Combine::Subtract,
+        source: MaskSource::Brush(stroke(vec![[0.5, 0.5]], 0.1)),
+    });
+    bg.mask.invert = true;
+    bg.ops = vec![
+        EditOp::new("exposure").with("ev", -0.7),
+        EditOp::new("blur.box").with("radius", 3.0),
+    ];
+    EditStack {
+        ops: vec![EditOp::new("exposure").with("ev", 0.3)],
+        layers: vec![skin, bg],
+    }
 }
 
 fn max_diff(a: &ImageF32, b: &ImageF32) -> f32 {
@@ -74,10 +99,11 @@ fn tiled_gpu_chain_matches_cpu_across_seams() {
     let Some(g) = gpu() else { return };
     let (ctx, kernels) = &*g;
     let img = face_like(200, 130);
-    let (want, _) = render(&ops(), img.clone(), None).unwrap();
+    let (want, _) = render(&edits(), img.clone(), None).unwrap();
     for tile in [64, 97, 4096] {
-        let got = render_gpu_tiled(Gpu { ctx, kernels }, &ops(), &img, tile).unwrap();
+        let got = render_gpu_tiled(Gpu { ctx, kernels }, &edits(), &img, tile).unwrap();
         let d = max_diff(&got, &want);
+        // Well inside 1/255 of the display range.
         assert!(d <= 3e-4, "tile {tile}: {d}");
     }
 }
@@ -86,6 +112,6 @@ fn tiled_gpu_chain_matches_cpu_across_seams() {
 fn gpu_render_reports_gpu_ops() {
     let Some(g) = gpu() else { return };
     let (ctx, kernels) = &*g;
-    let (_, rep) = render(&ops(), face_like(80, 50), Some(Gpu { ctx, kernels })).unwrap();
-    assert_eq!((rep.gpu_ops, rep.cpu_ops, rep.gpu_failure), (3, 0, None));
+    let (_, rep) = render(&edits(), face_like(80, 50), Some(Gpu { ctx, kernels })).unwrap();
+    assert_eq!((rep.gpu_ops, rep.cpu_ops, rep.gpu_failure), (5, 0, None));
 }

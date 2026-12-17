@@ -1540,6 +1540,13 @@ version = "0.0.1"
 dependencies = [
  "evita-core",
  "evita-ml",
+ "image",
+ "log",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

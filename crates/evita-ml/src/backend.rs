@@ -60,6 +60,60 @@ pub enum InferError {
     },
 }
 
+/// What kind of failure an [`InferError`] is, for the fallback policy in
+/// `evita-vision` (docs/security.md T8): out of memory retries with smaller
+/// tiles, a lost device falls back to the CPU, anything else fails the photo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    OutOfMemory,
+    DeviceLost,
+    Other,
+}
+
+/// Native runtimes report these conditions only as text, so classify the
+/// message. Covers ONNX Runtime CPU, DirectML (HRESULTs), CUDA and Dawn/WebGPU.
+pub fn classify_failure(reason: &str) -> FailureKind {
+    let r = reason.to_ascii_lowercase();
+    const LOST: &[&str] = &[
+        "887a0005", // DXGI_ERROR_DEVICE_REMOVED
+        "887a0006", // DXGI_ERROR_DEVICE_HUNG
+        "887a0007", // DXGI_ERROR_DEVICE_RESET
+        "device_removed",
+        "device removed",
+        "device lost",
+        "devicelost",
+        "device_lost",
+        "error_device_lost",
+    ];
+    const OOM: &[&str] = &[
+        "8007000e", // E_OUTOFMEMORY
+        "out of memory",
+        "outofmemory",
+        "out_of_memory",
+        "failed to allocate",
+        "bad_alloc",
+        "cudaerrormemoryallocation",
+    ];
+    if LOST.iter().any(|s| r.contains(s)) {
+        FailureKind::DeviceLost
+    } else if OOM.iter().any(|s| r.contains(s)) {
+        FailureKind::OutOfMemory
+    } else {
+        FailureKind::Other
+    }
+}
+
+impl InferError {
+    /// See [`FailureKind`]. Only load and run errors from a native runtime can be
+    /// out-of-memory or device-lost; validation errors are always `Other`.
+    pub fn kind(&self) -> FailureKind {
+        match self {
+            Self::Load { reason, .. } | Self::Run { reason, .. } => classify_failure(reason),
+            _ => FailureKind::Other,
+        }
+    }
+}
+
 /// Which backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -225,6 +279,36 @@ mod tests {
         assert!(s.accepts(&[1, 3, 8, 8]));
         assert!(!s.accepts(&[1, 4, 8, 8]));
         assert!(!s.accepts(&[3, 8, 8]));
+    }
+
+    #[test]
+    fn classifies_native_failures() {
+        use FailureKind::*;
+        for (msg, want) in [
+            (
+                "DirectML: The GPU device instance has been suspended (0x887A0005)",
+                DeviceLost,
+            ),
+            ("Dawn: Device lost (reason: Unknown)", DeviceLost),
+            ("VK_ERROR_DEVICE_LOST", DeviceLost),
+            (
+                "Failed to allocate memory for requested buffer",
+                OutOfMemory,
+            ),
+            ("HRESULT 0x8007000E", OutOfMemory),
+            ("CUDA failure 2: out of memory", OutOfMemory),
+            ("std::bad_alloc", OutOfMemory),
+            ("Invalid input name: x", Other),
+        ] {
+            assert_eq!(classify_failure(msg), want, "{msg}");
+        }
+        let run = |reason: &str| InferError::Run {
+            backend: "directml",
+            model: "m".into(),
+            reason: reason.into(),
+        };
+        assert_eq!(run("out of memory").kind(), OutOfMemory);
+        assert_eq!(InferError::Unsupported("cuda").kind(), Other);
     }
 
     #[test]

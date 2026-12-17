@@ -20,6 +20,8 @@ task = "test"
 milestone = "M1"
 source = "test"
 license = "MIT"
+redistribute = true
+hosting = "upstream"
 status = "ready"
 url = "https://example.invalid/tiny.onnx"
 sha256 = "{sha}"
@@ -30,6 +32,8 @@ task = "test"
 milestone = "M3"
 source = "test"
 license = "MIT"
+redistribute = true
+hosting = "upstream"
 status = "planned"
 "#
     ))

@@ -1,0 +1,43 @@
+# ADR-0004: Model hosting on a public repo
+
+Status: accepted 2026-12-17 (user decision, M3 planning).
+
+## Context
+Models were to be published as GitHub Release assets (tag `models-v1`) on what was a private repo. The repo became public on 2026-12-17, so every Release asset is now public: uploading a model is **redistributing** it.
+
+Evita is for personal, non-commercial use, so non-commercial licences are fine to *use*. Several M3 models can't be redistributed, though:
+
+| Model | Terms that matter |
+|---|---|
+| SCRFD (InsightFace) | Code MIT, but all InsightFace pretrained weights are non-commercial research only, and converted copies carry the same limit; trained on WIDER FACE |
+| BiSeNet face parsing | Code MIT; weights trained on CelebAMask-HQ (non-commercial research and education) |
+| SCHP (LIP) | LIP data research-only |
+| DWPose | Code Apache-2.0; the authors state no licence for the weights (mirrors tag them apache-2.0) |
+| MediaPipe Face Landmarker | Apache-2.0 according to the model card; Google hasn't stated that this covers every file in the `.task` bundle |
+
+## Decision
+Every model in `models/manifest.toml` declares two things, and `evita-ml` refuses a manifest that breaks the rules below:
+
+- **`redistribute`**: whether we may publish these weights or a conversion of them. It is decided from the weights' licence *and* the training data's terms. If unclear, it is `false`.
+- **`hosting`**, one of:
+  - `release`: our own conversion (for example TFLite or PyTorch → ONNX), published under the `models-v1` Release. Requires `redistribute = true`, and the URL must point at that Release.
+  - `upstream`: downloaded from the original publisher's URL and pinned by SHA-256. We never re-publish it. This is the default whenever upstream already publishes a usable ONNX file, even for permissive licences, because it means less for us to host.
+  - `convert`: the upstream file is downloaded (`url`, pinned by `upstream_sha256`) and converted to ONNX on the user's machine; `sha256` pins the converted result. This is for restricted weights that upstream doesn't publish as ONNX.
+
+Further rules:
+- Only `release` entries may point at our Release, and only over https.
+- `fetch-models` sends no credentials to any host (the Release is public, and a GitHub token must never reach a third-party host).
+- An unknown or misspelt manifest field is an error, not ignored.
+- The test `repo_manifest_never_rehosts_restricted_weights` checks the repo manifest on every CI run.
+
+Choices that follow:
+- **YuNet (MIT) is the primary face detector**; SCRFD becomes optional (`face-detect-optional`, upstream).
+- BiSeNet and SCHP use `convert`. Each brings its converter with its own feature PR (#103 for BiSeNet, #108 for SCHP), so the conversion is reproducible on both machines.
+- MediaPipe Face Landmarker: our conversion is published with Apache LICENSE + NOTICE and a link to the model card (#102).
+- DWPose stays `redistribute = false` until the authors' weights licence is confirmed.
+
+## Consequences
+- **Upstream URLs can rot.** The SHA-256 pin makes a changed or missing file fail loudly, and the fix is a new pinned URL. Release-hosted models don't have this risk.
+- `convert` models need a one-time conversion toolchain on each machine (Python + the upstream framework). This is a development dependency only; the app itself still loads verified ONNX bytes (T3).
+- CI runs `fetch-models`: `upstream` downloads hit third-party hosts from public CI. That's acceptable, since only public files are fetched and no credentials are sent.
+- Changing a model's `redistribute` from `false` to `true` needs a recorded reason in the manifest comment and the PR.

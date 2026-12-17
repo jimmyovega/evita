@@ -272,7 +272,7 @@ impl TestStore {
             let sha = format!("{:x}", Sha256::digest(bytes));
             toml.push_str(&format!(
                 "[[model]]\nname = \"{name}\"\ntask = \"test\"\nmilestone = \"M1\"\nsource = \"generated\"\n\
-                 license = \"MIT\"\nstatus = \"ready\"\nurl = \"https://example.invalid/{name}.onnx\"\nsha256 = \"{sha}\"\n\n"
+                 license = \"MIT\"\nredistribute = true\nhosting = \"upstream\"\nstatus = \"ready\"\nurl = \"https://example.invalid/{name}.onnx\"\nsha256 = \"{sha}\"\n\n"
             ));
         }
         let manifest = Manifest::parse(&toml).expect("test manifest");

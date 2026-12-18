@@ -40,6 +40,23 @@ Covers the seam between Evita and each model behind the `InferenceBackend` trait
 - **Analysis cache:** a hit returns identical results; changing the image or any model sha256 invalidates it; a corrupted cache file is discarded, not trusted.
 - **Edge inputs:** no face, 10+ faces, a 64 px image, a 50 MP image (tiled), monochrome, heavy noise.
 
+### Model tolerances and where they are checked (#38–#40)
+Every threshold lives in `crates/evita-vision/tests/common/tolerance.rs`, so both machines and every backend use the same numbers.
+
+| Model | Metric | Orientation | Golden | GPU vs CPU | fp16 vs fp32 | fp16 verdict (Windows, 2026-12-18) |
+|---|---|---|---|---|---|---|
+| YuNet faces | box IoU / keypoint px | (8 orientations within 2 px) | IoU ≥ 0.99, ≤ 0.5 px | IoU ≥ 0.95, ≤ 2 px | IoU ≥ 0.95, ≤ 2 px | fp32 only: DirectML keypoints move 8.3 px (0.2 MB model) |
+| Face landmarks | NME | < 0.01 | < 0.005 | < 0.001 | < 0.005 | fp32 only: DirectML NME 0.012 (4 MB model) |
+| BiSeNet parsing | same-label pixels; skin IoU | skin IoU > 0.97 | label grid | mean > 0.995, worst > 0.98 | mean > 0.99, worst > 0.97 | **fp16 OK**: 0.9994 / 0.9981 on DirectML (50 → 25 MB) |
+| MODNet matte | alpha IoU / mean diff | > 0.97 / < 0.03 | > 0.98 / < 0.03 | > 0.99 / < 0.005 | > 0.99 / < 0.01 | **fp16 OK**: 0.9963 / 0.0016 on DirectML (24 → 12 MB) |
+| DWPose | error / person height | < 0.01 | < 0.005 | < 0.002 | < 0.005, same person count | fp32 only: on DirectML the person split changes on 1 of 29 photos |
+
+How to run each check:
+- Contract, golden, orientation and edge inputs: `cargo test -p evita-vision` (skips without `cargo xtask fetch-models` / `fetch-fixtures`). The pipeline edge inputs are in `tests/scene_edges.rs`. Its 50 MP case is opt-in: `cargo test --release -p evita-vision --test scene_edges -- --ignored`.
+- GPU parity: the same tests with `EVITA_BACKEND=directml` (Windows) or `webgpu` (Linux).
+- fp16: make the local copies with `models/convert/fp16.py`. They are never published, since some licences forbid it. Then run the `fp16_matches_fp32` tests (opt-in): `cargo test --release -p evita-vision fp16 -- --ignored --nocapture`, with `EVITA_BACKEND` set to cover the GPU too. A model marked fp16 OK fails the test if it drifts. A model marked fp32-only is only reported. The Linux track checks WebGPU on the Vega 10, where fp16 matters most.
+- Lifecycle memory: `cargo test --release -p evita-vision --test lifecycle -- --ignored --nocapture`, with `EVITA_BACKEND` set. It runs 50 load–analyse–unload batches per model. Process memory may grow at most 64 MB and GPU memory at most 64 MB, read from the Windows GPU counters or the Linux DRM fdinfo (VRAM + GTT). DirectML's process memory climbs about 100 MB over the first ~50 session creations (driver caches) and then stays flat, so GPU runs warm up for 50 batches first. RTX 3050 Ti results: +6 MB process, 0 MB GPU after unload.
+
 ## Fixture set (`tests/fixtures/`)
 ~20–40 portraits covering Fitzpatrick I–VI, ages, genders, beards/stubble, freckles, tattoos, makeup, glasses, hats, profile/occluded faces, group shots, full body, low light, high-ISO noise, 50 MP RAW, tiny images, odd aspect ratios.
 Quality metrics are reported **per group** to catch bias. Private/personal photos go in `tests/fixtures/private/` (git-ignored).

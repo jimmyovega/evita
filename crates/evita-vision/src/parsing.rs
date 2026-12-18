@@ -11,7 +11,8 @@
 //! demand into any part of the image ([`region_mask`]): bilinear sampling of
 //! the label map gives soft edges about one crop pixel wide (a few image
 //! pixels), and coverage fades out over the crop's outer border so hair or
-//! clothes cut by the crop never end in a hard line.
+//! clothes cut by the crop never end in a hard line. The editor reads it
+//! through [`crate::VisionMasks`].
 
 use crate::ImageId;
 use crate::cache::Entry;
@@ -21,8 +22,8 @@ use crate::landmarks::FaceLandmarks;
 use crate::mask::MaskPlane;
 use crate::preprocess::{InputSpec, box_downscale, warp_to_tensor};
 use crate::runner::{AnalyzeError, Analyzer, Photo, RunCtx};
+use evita_core::ImageF32;
 use evita_core::mask::Frame;
-use evita_core::{AiMasks, AiSource, ImageF32};
 use evita_ml::Session;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -281,7 +282,7 @@ pub fn decode(outputs: &[evita_ml::Tensor]) -> Result<MaskPlane, AnalyzeError> {
 
 /// Which faces to use: all, or only those the landmarker believes are faces
 /// (drops detector false positives such as a raised hand).
-fn kept_faces<'a>(
+pub(crate) fn kept_faces<'a>(
     parsing: &'a Entry<FaceParsing>,
     landmarks: Option<&'a FaceLandmarks>,
     min_presence: f32,
@@ -379,48 +380,13 @@ fn coverage(plane: &MaskPlane, wanted: &[bool; 256], p: Point) -> f32 {
     (top * (1.0 - ty) + bot * ty) * fade
 }
 
-/// The photo's AI masks from scene analysis, for layer masks (#91). Skin comes
-/// from face parsing; subject and background arrive with the matte (#104).
-#[derive(Debug, Clone, Default)]
-pub struct VisionMasks {
-    pub parsing: Option<Entry<FaceParsing>>,
-    /// When set, faces the landmarker scores below `min_presence` are left out.
-    pub landmarks: Option<FaceLandmarks>,
-    pub min_presence: f32,
-}
-
-impl AiMasks for VisionMasks {
-    fn has(&self, source: AiSource) -> bool {
-        match source {
-            AiSource::Skin => self.parsing.as_ref().is_some_and(|p| {
-                kept_faces(p, self.landmarks.as_ref(), self.min_presence)
-                    .next()
-                    .is_some()
-            }),
-            AiSource::Subject | AiSource::Background => false,
-        }
-    }
-
-    fn raster(&self, source: AiSource, frame: Frame) -> Option<Vec<f32>> {
-        if !self.has(source) {
-            return None;
-        }
-        let p = self.parsing.as_ref()?;
-        Some(region_mask(
-            p,
-            self.landmarks.as_ref(),
-            self.min_presence,
-            SKIN,
-            frame,
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_masks::VisionMasks;
     use crate::geom::Rect;
     use crate::landmarks::{FaceMesh, Iris};
+    use evita_core::{AiMasks, AiSource};
     use evita_ml::Tensor;
 
     fn logits_for(label: impl Fn(usize, usize) -> u8) -> Tensor {
@@ -592,6 +558,7 @@ mod tests {
                 ..lm
             }),
             min_presence: 0.5,
+            ..Default::default()
         };
         assert!(
             !masks.has(AiSource::Skin),

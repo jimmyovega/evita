@@ -75,13 +75,30 @@ hosting = "upstream"  # the authors publish ONNX (#105)
 status = "planned"
 
 [[model]]
-name = "birefnet_lite"
+name = "modnet_photographic"
 task = "matting"
 milestone = "M3"
-source = "https://github.com/ZhengPeng7/BiRefNet"
-license = "MIT"
-redistribute = true
-hosting = "upstream"  # upstream publishes ONNX exports (#104)
+source = "https://github.com/ZHKKKe/MODNet"
+license = "Apache-2.0 (code and models, per the upstream README)"
+# The training data isn't documented in enough detail to rule on, so we don't
+# re-publish it (ADR-0004: if unclear, false). The authors publish the ONNX.
+redistribute = false
+hosting = "upstream"  # the authors' own ONNX export, from the README's pre-trained models folder (#104)
+url = "https://drive.usercontent.google.com/download?id=1IxxExwrUe4_yQnlEx389tmQI8luX7z5m&export=download&confirm=t"
+sha256 = "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
+status = "ready"
+
+[[model]]
+# High-quality hair matte, a candidate for M7 background tools. Too heavy for
+# the M3 targets on our GPUs (deformable convs; see branch
+# win/birefnet-lite-matting and #104). Trained on research-only matting sets.
+name = "birefnet_lite_matting"
+task = "matting-hq"
+milestone = "M7"
+source = "https://huggingface.co/ZhengPeng7/BiRefNet_lite-matting"
+license = "MIT code and weights; trained on P3M-10k, AM-2k, AIM-500, Distinctions-646 and others (research or non-commercial terms)"
+redistribute = false
+hosting = "convert"
 status = "planned"
 
 [[model]]

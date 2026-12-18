@@ -14,7 +14,7 @@ pub use edit::{EditGraph, EditOp, EffectId};
 pub use image::ImageF32;
 pub use layer::{
     AiMasks, AiSource, Combine, EditStack, Layer, LayerId, MaskItem, MaskSource, MaskSpec,
-    NoAiMasks,
+    NoAiMasks, SourceRaster, SourceRows,
 };
 pub use mask::{Mask, Stroke};
 pub use project::{Autosave, Preset, Project, ProjectError, ProjectImage, Recovered};

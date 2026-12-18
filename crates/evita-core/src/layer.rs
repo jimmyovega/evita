@@ -2,7 +2,9 @@
 //! each with its own mask and its own ops.
 //!
 //! A layer's mask is a [`MaskSpec`]: sources combined in order with add,
-//! subtract or intersect, then optionally inverted. Sources are painted brush
+//! subtract or intersect, then optionally inverted. A brush source that adds
+//! paints *on top of* the sources before it: its strokes composite onto the
+//! mask so far, so its eraser also removes from an AI source (#83). Sources are painted brush
 //! strokes ([`crate::mask::Mask`]) or AI masks *by reference* ([`AiSource`]):
 //! the pixels of an AI mask come from scene analysis at render time through
 //! [`AiMasks`], never from the project file. An AI source that has no mask
@@ -165,7 +167,52 @@ impl AiMasks for NoAiMasks {
     }
 }
 
+/// One mask source rasterised for a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceRaster {
+    pub value: Vec<f32>,
+    /// Brush sources only: see [`Mask::rasterize_region_with_keep`].
+    pub keep: Option<Vec<f32>>,
+}
+
+impl SourceRaster {
+    pub fn rows(&self) -> SourceRows<'_> {
+        SourceRows {
+            value: &self.value,
+            keep: self.keep.as_deref(),
+        }
+    }
+
+    /// The same window of both planes.
+    pub fn window(&self, range: std::ops::Range<usize>) -> SourceRows<'_> {
+        SourceRows {
+            value: &self.value[range.clone()],
+            keep: self.keep.as_deref().map(|k| &k[range]),
+        }
+    }
+}
+
+/// A window of a [`SourceRaster`] (or rows computed while painting).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceRows<'a> {
+    pub value: &'a [f32],
+    pub keep: Option<&'a [f32]>,
+}
+
 impl MaskSpec {
+    /// Add an AI source so that a brush source that adds stays after it (the
+    /// brush paints on, and erases from, what is below it).
+    pub fn add_ai(&mut self, source: AiSource, combine: Combine) {
+        let item = MaskItem {
+            combine,
+            source: MaskSource::Ai(source),
+        };
+        match self.brush_index() {
+            Some(i) if self.sources[i].combine == Combine::Add => self.sources.insert(i, item),
+            _ => self.sources.push(item),
+        }
+    }
+
     /// A mask made of one brush source.
     pub fn from_brush(mask: Mask) -> Self {
         Self {
@@ -184,20 +231,17 @@ impl MaskSpec {
             .position(|s| matches!(s.source, MaskSource::Brush(_)))
     }
 
-    /// The brush source strokes go into, adding an empty one at the front
-    /// (combine: add) if there is none.
+    /// The brush source strokes go into, adding an empty one at the end
+    /// (combine: add, so it paints on top of the AI sources) if there is none.
     pub fn brush_mut(&mut self) -> &mut Mask {
         let i = match self.brush_index() {
             Some(i) => i,
             None => {
-                self.sources.insert(
-                    0,
-                    MaskItem {
-                        combine: Combine::Add,
-                        source: MaskSource::Brush(Mask::default()),
-                    },
-                );
-                0
+                self.sources.push(MaskItem {
+                    combine: Combine::Add,
+                    source: MaskSource::Brush(Mask::default()),
+                });
+                self.sources.len() - 1
             }
         };
         match &mut self.sources[i].source {
@@ -239,13 +283,22 @@ impl MaskSpec {
     }
 
     /// Each source's raster for `frame`; `None` where an AI mask isn't
-    /// available (it counts as empty).
-    pub fn source_rasters(&self, frame: Frame, ai: &dyn AiMasks) -> Vec<Option<Vec<f32>>> {
+    /// available (it counts as empty). Brush sources carry their keep plane.
+    pub fn source_rasters(&self, frame: Frame, ai: &dyn AiMasks) -> Vec<Option<SourceRaster>> {
         self.sources
             .iter()
             .map(|s| match &s.source {
-                MaskSource::Brush(m) => Some(m.rasterize_region(frame)),
-                MaskSource::Ai(a) => ai.raster(*a, frame).filter(|r| r.len() == frame.len()),
+                MaskSource::Brush(m) => {
+                    let (value, keep) = m.rasterize_region_with_keep(frame);
+                    Some(SourceRaster {
+                        value,
+                        keep: Some(keep),
+                    })
+                }
+                MaskSource::Ai(a) => ai
+                    .raster(*a, frame)
+                    .filter(|r| r.len() == frame.len())
+                    .map(|value| SourceRaster { value, keep: None }),
             })
             .collect()
     }
@@ -253,12 +306,23 @@ impl MaskSpec {
     /// Combine per-source values into `out` (all the same length; a `None`
     /// source is empty). Works on any matching window of the rasters, e.g. a
     /// few rows while a stroke is painted.
-    pub fn combine_into(&self, sources: &[Option<&[f32]>], out: &mut [f32]) {
+    pub fn combine_into(&self, sources: &[Option<SourceRows<'_>>], out: &mut [f32]) {
         assert_eq!(sources.len(), self.sources.len(), "one raster per source");
         out.fill(0.0);
         for (item, r) in self.sources.iter().zip(sources) {
             match r {
-                Some(r) => {
+                // A brush adding: its strokes composite onto the mask so far.
+                Some(SourceRows {
+                    value,
+                    keep: Some(keep),
+                }) if item.combine == Combine::Add => {
+                    assert_eq!(value.len(), out.len(), "source raster size");
+                    assert_eq!(keep.len(), out.len(), "keep plane size");
+                    for ((m, &v), &k) in out.iter_mut().zip(*value).zip(*keep) {
+                        *m = (k.clamp(0.0, 1.0) * *m + v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    }
+                }
+                Some(SourceRows { value: r, .. }) => {
                     assert_eq!(r.len(), out.len(), "source raster size");
                     for (m, &s) in out.iter_mut().zip(*r) {
                         *m = item.combine.apply(*m, s.clamp(0.0, 1.0));
@@ -279,7 +343,10 @@ impl MaskSpec {
     /// The combined mask for the part of the image `frame` covers.
     pub fn rasterize_region(&self, frame: Frame, ai: &dyn AiMasks) -> Vec<f32> {
         let rasters = self.source_rasters(frame, ai);
-        let refs: Vec<Option<&[f32]>> = rasters.iter().map(|r| r.as_deref()).collect();
+        let refs: Vec<Option<SourceRows<'_>>> = rasters
+            .iter()
+            .map(|r| r.as_ref().map(SourceRaster::rows))
+            .collect();
         let mut out = vec![0.0; frame.len()];
         self.combine_into(&refs, &mut out);
         out
@@ -543,6 +610,74 @@ mod tests {
         );
     }
 
+    /// #83: a brush on top of an AI source. Painting adds to it exactly as
+    /// a union would; erasing removes from the AI mask too, and only there.
+    #[test]
+    fn brush_paints_on_and_erases_from_an_ai_source() {
+        let f = Frame::whole(40, 20);
+        // Subject: the left half, soft-edged.
+        let subject: Vec<f32> = (0..f.len())
+            .map(|i| if i % 40 < 20 { 0.9 } else { 0.0 })
+            .collect();
+        let ai = Fixed(subject.clone());
+        let mut spec = MaskSpec::default();
+        spec.add_ai(AiSource::Subject, Combine::Add);
+        // Paint a dot in the right half.
+        spec.brush_mut()
+            .strokes
+            .push(dot(0.75, 0.25, 0.1).strokes[0].clone());
+        let painted = spec.rasterize_region(f, &ai);
+        let brush = spec.brush().unwrap().rasterize_region(f);
+        for i in 0..f.len() {
+            let union = subject[i] + brush[i] - subject[i] * brush[i];
+            assert!((painted[i] - union).abs() < 1e-6, "paint is a union at {i}");
+        }
+        // Erase a dot in the left half: the subject goes there, not elsewhere.
+        let mut erase = dot(0.25, 0.25, 0.1).strokes[0].clone();
+        erase.erase = true;
+        spec.brush_mut().strokes.push(erase);
+        let erased = spec.rasterize_region(f, &ai);
+        // Units of the long edge (40 px): (0.25, 0.25) is pixel (10, 10).
+        let centre = (10 * 40 + 10) as usize;
+        assert!(erased[centre] < 0.01, "erased subject: {}", erased[centre]);
+        let far = (18 * 40 + 2) as usize;
+        assert!(
+            (erased[far] - 0.9).abs() < 1e-6,
+            "subject kept away from the eraser"
+        );
+        // The order is kept in the project: strokes plus a reference.
+        assert!(matches!(
+            spec.sources[0].source,
+            MaskSource::Ai(AiSource::Subject)
+        ));
+        assert_eq!(spec.brush().unwrap().strokes.len(), 2);
+    }
+
+    /// A brush that is the first source rasterises exactly as before the
+    /// keep plane existed (old projects render unchanged).
+    #[test]
+    fn a_brush_first_renders_as_its_own_raster() {
+        let f = Frame::whole(30, 30);
+        let mut m = dot(0.3, 0.3, 0.2);
+        let mut e = dot(0.4, 0.4, 0.15).strokes[0].clone();
+        e.erase = true;
+        e.opacity = 0.5;
+        m.strokes.push(e);
+        let mut spec = MaskSpec::from_brush(m.clone());
+        spec.sources.push(MaskItem {
+            combine: Combine::Add,
+            source: MaskSource::Ai(AiSource::Subject),
+        });
+        let subject = vec![0.0; f.len()];
+        assert_eq!(
+            spec.rasterize_region(f, &Fixed(subject)),
+            m.rasterize_region(f)
+        );
+        let (value, keep) = m.rasterize_region_with_keep(f);
+        assert_eq!(value, m.rasterize_region(f));
+        assert!(keep.iter().all(|k| (0.0..=1.0).contains(k)));
+    }
+
     #[test]
     fn combining_a_window_matches_the_whole() {
         let f = Frame::whole(50, 30);
@@ -554,9 +689,9 @@ mod tests {
         let whole = spec.rasterize_region(f, &NoAiMasks);
         let rs = spec.source_rasters(f, &NoAiMasks);
         let (y0, y1) = (5usize, 17usize);
-        let rows: Vec<Option<&[f32]>> = rs
+        let rows: Vec<Option<SourceRows<'_>>> = rs
             .iter()
-            .map(|r| r.as_deref().map(|r| &r[y0 * 50..y1 * 50]))
+            .map(|r| r.as_ref().map(|r| r.window(y0 * 50..y1 * 50)))
             .collect();
         let mut out = vec![0.0; (y1 - y0) * 50];
         spec.combine_into(&rows, &mut out);
@@ -564,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn brush_mut_adds_one_brush_source_at_the_front() {
+    fn brush_mut_adds_one_brush_source_after_the_ai_sources() {
         let mut spec = MaskSpec {
             sources: vec![MaskItem {
                 combine: Combine::Add,
@@ -579,7 +714,11 @@ mod tests {
             .strokes
             .push(dot(0.2, 0.1, 0.1).strokes[0].clone());
         assert_eq!(spec.sources.len(), 2);
-        assert_eq!(spec.brush_index(), Some(0));
+        assert_eq!(spec.brush_index(), Some(1));
+        // An AI source added later goes below the brush.
+        spec.add_ai(AiSource::Skin, Combine::Add);
+        assert_eq!(spec.brush_index(), Some(2));
+        assert_eq!(spec.sources[1].source, MaskSource::Ai(AiSource::Skin));
         assert_eq!(spec.brush().unwrap().strokes.len(), 2);
     }
 

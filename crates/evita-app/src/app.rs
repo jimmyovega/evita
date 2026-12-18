@@ -423,6 +423,7 @@ impl EditorApp {
             edits: p.edits.stack().clone(),
             keep_gps: self.keep_gps,
             id: p.id.clone(),
+            ai: cur.preview.ai_shared(),
         };
         self.status = "Exporting …".into();
         self.export_rx = Some(export::spawn(req, self.gpu.clone(), ctx.clone()));

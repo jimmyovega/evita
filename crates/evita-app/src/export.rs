@@ -1,8 +1,8 @@
 //! Export of the current photo at full size, on a background thread.
 
 use crate::{preview::Shared, privacy};
-use evita_core::{EditStack, ImageF32};
-use evita_effects::render;
+use evita_core::{AiMasks, EditStack, ImageF32};
+use evita_effects::{RenderOptions, render_with};
 use evita_io::{EncodeOptions, ExifPolicy, OutFormat, encode_file};
 use std::{
     path::{Path, PathBuf},
@@ -41,7 +41,6 @@ pub fn exif_policy(keep_gps: bool) -> ExifPolicy {
     }
 }
 
-#[derive(Debug)]
 pub struct Request {
     pub source: PathBuf,
     pub out: PathBuf,
@@ -50,6 +49,16 @@ pub struct Request {
     pub edits: EditStack,
     pub keep_gps: bool,
     pub id: String,
+    /// The photo's AI masks, the same the preview renders with (#83).
+    pub ai: Arc<dyn AiMasks + Send + Sync>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -89,8 +98,14 @@ fn run(req: &Request, gpu: Option<&Shared>) -> Result<String, String> {
     if same_file(&req.source, &req.out) {
         return Err("that is the original photo; choose another name".into());
     }
-    let (img, rep) =
-        render(&req.edits, (*req.full).clone(), gpu.map(Shared::gpu)).map_err(|e| e.to_string())?;
+    let (img, rep) = render_with(
+        &req.edits,
+        (*req.full).clone(),
+        gpu.map(Shared::gpu),
+        RenderOptions::default(),
+        &*req.ai,
+    )
+    .map_err(|e| e.to_string())?;
     let opts = EncodeOptions {
         exif: exif_policy(req.keep_gps),
         source_exif: req.exif.clone(),
@@ -158,6 +173,7 @@ mod tests {
             },
             keep_gps: false,
             id: "photo-test".into(),
+            ai: Arc::new(evita_core::NoAiMasks),
         };
         assert!(run(&req, None).unwrap_err().contains("original"));
         assert_eq!(std::fs::read(&src).unwrap(), b"original");

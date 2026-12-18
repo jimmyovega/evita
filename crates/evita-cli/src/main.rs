@@ -88,7 +88,13 @@ fn main() -> Result<()> {
                 Err(e) => println!("gpu: none ({e})"),
             }
         }
-        Command::Apply(args) => apply::run(args)?,
+        Command::Apply(args) => {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let manifest = resolve_manifest(None, &std::env::current_dir()?, exe_dir.as_deref());
+            apply::run(args, manifest)?;
+        }
         Command::Analyze(args) => {
             let exe_dir = std::env::current_exe()
                 .ok()

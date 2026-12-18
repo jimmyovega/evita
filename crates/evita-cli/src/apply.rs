@@ -1,10 +1,14 @@
 //! `evita apply`: decode → render the edit list → encode, for each input.
+//! A preset whose layers use AI mask sources runs scene analysis on each
+//! photo first (#83), as the editor does.
 
 use anyhow::{Context, Result, bail};
-use evita_core::{EditOp, EditStack, Preset};
-use evita_effects::{Gpu, render, validate};
+use evita_core::{AiMasks, AiSource, EditOp, EditStack, ImageF32, MaskSource, NoAiMasks, Preset};
+use evita_effects::{Gpu, RenderOptions, render_with, validate};
 use evita_gpu::{GpuContext, Kernels};
 use evita_io::{DecodeLimits, EncodeOptions, ExifPolicy, OutFormat, decode_file, encode_file};
+use evita_ml::{Manifest, ModelStore};
+use evita_vision::{CancelToken, ImageId, Photo, Runner, Stage, VisionMasks, analyze_scenes};
 use std::{
     collections::HashMap,
     fs,
@@ -47,7 +51,9 @@ pub struct ApplyArgs {
     overwrite: bool,
 }
 
-pub fn run(a: ApplyArgs) -> Result<()> {
+/// `manifest`: the model manifest, needed only when a layer uses an AI mask
+/// source (Subject, Background, Skin), which runs scene analysis per photo.
+pub fn run(a: ApplyArgs, manifest: Result<PathBuf>) -> Result<()> {
     let Some(format) = OutFormat::parse(&a.format, a.quality) else {
         bail!("unknown format {:?}; use jpg, png, png8 or tiff", a.format);
     };
@@ -79,6 +85,13 @@ pub fn run(a: ApplyArgs) -> Result<()> {
         }
     }
 
+    let analysis = if uses_ai(&ops) {
+        let manifest = manifest.context("the preset uses AI masks, which need the models")?;
+        Some(Analysis::new(&manifest)?)
+    } else {
+        None
+    };
+
     let gpu = if a.cpu { None } else { open_gpu() };
     let gpu_ref = gpu.as_ref().map(|(ctx, kernels)| Gpu { ctx, kernels });
     let exif = if a.no_exif {
@@ -92,7 +105,16 @@ pub fn run(a: ApplyArgs) -> Result<()> {
     let mut failed = 0;
     for (input, output) in &jobs {
         let t = Instant::now();
-        match process(input, output, &ops, gpu_ref, format, exif, a.overwrite) {
+        match process(
+            input,
+            output,
+            &ops,
+            gpu_ref,
+            analysis.as_ref(),
+            format,
+            exif,
+            a.overwrite,
+        ) {
             Ok(note) => println!(
                 "{} -> {} ({note}, {:.2}s)",
                 input.display(),
@@ -202,18 +224,94 @@ fn open_gpu() -> Option<(GpuContext, Kernels)> {
     }
 }
 
+/// The AI mask sources the edits use.
+fn ai_sources(ops: &EditStack) -> Vec<AiSource> {
+    let mut v: Vec<AiSource> = ops
+        .layers
+        .iter()
+        .flat_map(|l| &l.mask.sources)
+        .filter_map(|s| match s.source {
+            MaskSource::Ai(a) => Some(a),
+            MaskSource::Brush(_) => None,
+        })
+        .collect();
+    v.sort_by_key(|a| a.label());
+    v.dedup();
+    v
+}
+
+fn uses_ai(ops: &EditStack) -> bool {
+    !ai_sources(ops).is_empty()
+}
+
+/// Scene analysis for presets with AI mask sources (#83): the same masks
+/// the editor previews and exports with.
+struct Analysis {
+    runner: Runner,
+    store: ModelStore,
+}
+
+impl Analysis {
+    fn new(manifest: &Path) -> Result<Self> {
+        let m = Manifest::load(manifest)?;
+        let models = manifest
+            .parent()
+            .context("manifest path has no folder")?
+            .join("cache");
+        Ok(Self {
+            runner: Runner::from_env()?,
+            store: ModelStore::new(m, models),
+        })
+    }
+
+    /// The photo's AI masks; an error if a source the edits need could not
+    /// be computed (a photo without a face simply has an empty skin mask).
+    fn masks(&self, bytes: &[u8], img: &ImageF32, ops: &EditStack) -> Result<VisionMasks> {
+        let id = ImageId::of_bytes(bytes);
+        let photo = Photo {
+            id: &id,
+            image: img,
+        };
+        let r = analyze_scenes(
+            &self.runner,
+            &self.store,
+            None,
+            &[photo],
+            &CancelToken::default(),
+            |_| {},
+        );
+        let scene = r.scenes.into_iter().next().unwrap_or_default();
+        for a in ai_sources(ops) {
+            let stage = match a {
+                AiSource::Subject | AiSource::Background => Stage::Matte,
+                AiSource::Skin => Stage::Parsing,
+            };
+            if let Some((_, why)) = scene.failures.iter().find(|(s, _)| *s == stage) {
+                bail!("the {} mask needs {}: {why}", a.label(), stage.name());
+            }
+        }
+        Ok(scene.masks())
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "one call site")]
 fn process(
     input: &Path,
     output: &Path,
     ops: &EditStack,
     gpu: Option<Gpu<'_>>,
+    analysis: Option<&Analysis>,
     format: OutFormat,
     exif: ExifPolicy,
     overwrite: bool,
 ) -> Result<String> {
     let d = decode_file(input, &DecodeLimits::default())?;
     let software = gpu.is_some_and(|g| g.ctx.is_software());
-    let (img, rep) = render(ops, d.image, gpu)?;
+    let ai: Box<dyn AiMasks> = match analysis {
+        Some(a) => Box::new(a.masks(&fs::read(input)?, &d.image, ops)?),
+        None => Box::new(NoAiMasks),
+    };
+    let (img, rep) = render_with(ops, d.image, gpu, RenderOptions::default(), &*ai)?;
     let opts = EncodeOptions {
         exif,
         source_exif: d.exif,

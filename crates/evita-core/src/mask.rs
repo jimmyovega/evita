@@ -121,6 +121,29 @@ impl Mask {
         self.rasterize_region(Frame::whole(width, height))
     }
 
+    /// Rasterise the part of the mask that `frame` covers, together with its
+    /// *keep* plane: what fraction of a mask underneath survives the strokes
+    /// (`Π (1 - s·opacity)` over every stroke, paint or erase).
+    ///
+    /// Each stroke maps the mask under it affinely (paint: `m(1-s) + s`,
+    /// erase: `m(1-s)`), so the whole brush maps `m` to `keep·m + value`.
+    /// That is how a brush paints on top of an AI source and erases from it
+    /// (#83) while it is still stored as strokes.
+    pub fn rasterize_region_with_keep(&self, frame: Frame) -> (Vec<f32>, Vec<f32>) {
+        let mut out = vec![0f32; frame.len()];
+        let mut keep = vec![1f32; frame.len()];
+        let mut stroke = vec![0f32; frame.len()];
+        for s in &self.strokes {
+            stroke.fill(0.0);
+            let mut r = StrokeRaster::new(s, frame);
+            if let Some(rect) = r.add_points(&mut stroke, &s.points) {
+                composite(&mut out, &stroke, frame, rect, s.erase, s.opacity);
+                composite_keep(&mut keep, &stroke, frame, rect, s.opacity);
+            }
+        }
+        (out, keep)
+    }
+
     /// Rasterise the part of the mask that `frame` covers.
     pub fn rasterize_region(&self, frame: Frame) -> Vec<f32> {
         let mut out = vec![0f32; frame.len()];
@@ -283,6 +306,24 @@ pub fn falloff(d: f32, hardness: f32) -> f32 {
     }
     let t = (d - hardness) / (1.0 - hardness);
     1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Multiply a stroke into a keep plane over `rect` (see
+/// [`Mask::rasterize_region_with_keep`]).
+pub fn composite_keep(
+    keep: &mut [f32],
+    stroke: &[f32],
+    frame: Frame,
+    rect: PixelRect,
+    opacity: f32,
+) {
+    for y in rect.y0..rect.y1 {
+        let i0 = (y * frame.w + rect.x0) as usize;
+        let i1 = (y * frame.w + rect.x1) as usize;
+        for (k, s) in keep[i0..i1].iter_mut().zip(&stroke[i0..i1]) {
+            *k *= 1.0 - s * opacity;
+        }
+    }
 }
 
 /// Composite a stroke's coverage into `mask` over `rect`.

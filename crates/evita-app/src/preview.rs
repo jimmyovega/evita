@@ -13,8 +13,9 @@
 
 use crate::proxy;
 use evita_core::{
-    AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSpec, NoAiMasks, Stroke,
-    mask::{Frame, PixelRect, StrokeRaster, composite},
+    AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSpec, NoAiMasks, SourceRaster,
+    SourceRows, Stroke,
+    mask::{Frame, PixelRect, StrokeRaster, composite, composite_keep},
 };
 use evita_effects::{Gpu, Step, layer_rasters, steps};
 use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, Overlay, wgpu};
@@ -172,7 +173,7 @@ impl DisplayTex {
 /// strokes) and the combined raster on the GPU.
 struct MaskCache {
     spec: MaskSpec,
-    sources: Vec<Option<Vec<f32>>>,
+    sources: Vec<Option<SourceRaster>>,
     gpu: GpuMask,
 }
 
@@ -330,6 +331,11 @@ impl Preview {
         &*self.ai
     }
 
+    /// The same, shared (export renders with them too).
+    pub fn ai_shared(&self) -> Arc<dyn AiMasks + Send + Sync> {
+        Arc::clone(&self.ai)
+    }
+
     /// New AI mask sources (analysis finished): masks that use them are
     /// rasterised again on the next render.
     pub fn set_ai(&mut self, ai: Arc<dyn AiMasks + Send + Sync>) {
@@ -352,7 +358,10 @@ impl Preview {
         }
         let frame = self.frame();
         let sources = layer.mask.source_rasters(frame, &*self.ai);
-        let refs: Vec<Option<&[f32]>> = sources.iter().map(|r| r.as_deref()).collect();
+        let refs: Vec<Option<SourceRows<'_>>> = sources
+            .iter()
+            .map(|r| r.as_ref().map(SourceRaster::rows))
+            .collect();
         let mut raster = vec![0.0; frame.len()];
         layer.mask.combine_into(&refs, &mut raster);
         let gpu = self
@@ -500,26 +509,32 @@ impl Preview {
         };
         let w = frame.w as usize;
         let rows_range = rect.y0 as usize * w..rect.y1 as usize * w;
-        // The brush source's rows with the stroke so far...
+        // The brush source's rows (value and keep) with the stroke so far...
         let empty;
-        let base = match cache.sources[live.source].as_deref() {
+        let base = match cache.sources[live.source].as_ref() {
             Some(b) => b,
             None => {
-                empty = vec![0.0; frame.len()];
+                empty = SourceRaster {
+                    value: vec![0.0; frame.len()],
+                    keep: Some(vec![1.0; frame.len()]),
+                };
                 &empty
             }
         };
-        let brush = live_rows(base, &live.buf, frame, rect, live.erase, live.opacity);
+        let (brush, keep) = live_rows(base, &live.buf, frame, rect, live.erase, live.opacity);
         // ...combined with the other sources' rows.
-        let srcs: Vec<Option<&[f32]>> = cache
+        let srcs: Vec<Option<SourceRows<'_>>> = cache
             .sources
             .iter()
             .enumerate()
             .map(|(i, r)| {
                 if i == live.source {
-                    Some(&brush[..])
+                    Some(SourceRows {
+                        value: &brush,
+                        keep: keep.as_deref(),
+                    })
                 } else {
-                    r.as_deref().map(|r| &r[rows_range.clone()])
+                    r.as_ref().map(|r| r.window(rows_range.clone()))
                 }
             })
             .collect();
@@ -661,17 +676,19 @@ impl Preview {
 /// the committed mask (`base`) with the stroke's coverage (`stroke`)
 /// composited over whole rows. (Whole rows, not just the columns this segment
 /// touched: earlier segments of the same stroke may share those rows.)
+/// The brush source's rows `rect` covers with the live stroke composited:
+/// its value and, if it has one, its keep plane.
 fn live_rows(
-    base: &[f32],
+    base: &SourceRaster,
     stroke: &[f32],
     frame: Frame,
     rect: PixelRect,
     erase: bool,
     opacity: f32,
-) -> Vec<f32> {
+) -> (Vec<f32>, Option<Vec<f32>>) {
     let w = frame.w as usize;
     let (y0, y1) = (rect.y0 as usize, rect.y1 as usize);
-    let mut rows = base[y0 * w..y1 * w].to_vec();
+    let mut rows = base.value[y0 * w..y1 * w].to_vec();
     let local = Frame {
         h: rect.y1 - rect.y0,
         ..frame
@@ -683,7 +700,12 @@ fn live_rows(
         y1: rect.y1 - rect.y0,
     };
     composite(&mut rows, &stroke[y0 * w..y1 * w], local, r, erase, opacity);
-    rows
+    let keep = base.keep.as_ref().map(|k| {
+        let mut k = k[y0 * w..y1 * w].to_vec();
+        composite_keep(&mut k, &stroke[y0 * w..y1 * w], local, r, opacity);
+        k
+    });
+    (rows, keep)
 }
 
 #[cfg(test)]
@@ -727,31 +749,47 @@ mod tests {
         let base_mask = Mask {
             strokes: vec![first.clone()],
         };
-        let base = base_mask.rasterize_region(frame);
+        let (value, keep) = base_mask.rasterize_region_with_keep(frame);
+        let base = SourceRaster {
+            value,
+            keep: Some(keep),
+        };
         for erase in [false, true] {
             let pts = vec![[0.1, 0.5], [0.3, 0.45], [0.5, 0.3], [0.8, 0.2], [0.9, 0.55]];
             let s = stroke(erase, pts.clone());
-            let mut gpu_view = base.clone();
+            let mut gpu_view = base.value.clone();
+            let mut keep_view = base.keep.clone().unwrap();
             let mut raster = StrokeRaster::new(&s, frame);
             let mut buf = vec![0.0; frame.len()];
             for chunk in pts.chunks(2) {
                 if let Some(rect) = raster.add_points(&mut buf, chunk) {
-                    let rows = live_rows(&base, &buf, frame, rect, s.erase, s.opacity);
+                    let (rows, keep) = live_rows(&base, &buf, frame, rect, s.erase, s.opacity);
                     let w = frame.w as usize;
-                    gpu_view[rect.y0 as usize * w..rect.y1 as usize * w].copy_from_slice(&rows);
+                    let range = rect.y0 as usize * w..rect.y1 as usize * w;
+                    gpu_view[range.clone()].copy_from_slice(&rows);
+                    keep_view[range].copy_from_slice(&keep.unwrap());
                 }
             }
-            let want = Mask {
+            let (want, want_keep) = Mask {
                 strokes: vec![first.clone(), s],
             }
-            .rasterize_region(frame);
+            .rasterize_region_with_keep(frame);
+            let worst_keep = keep_view
+                .iter()
+                .zip(&want_keep)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst_keep < 1e-5,
+                "erase={erase}: live keep differs by {worst_keep}"
+            );
             let worst = gpu_view
                 .iter()
                 .zip(&want)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(worst < 1e-5, "erase={erase}: live differs by {worst}");
-            assert_ne!(gpu_view, base, "the stroke changed nothing");
+            assert_ne!(gpu_view, base.value, "the stroke changed nothing");
         }
     }
 }

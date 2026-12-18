@@ -6,6 +6,7 @@
 //! - [`landmarks`]: 478 face landmarks + iris (MediaPipe Face Landmarker).
 //! - [`parsing`]: face and skin parsing, 19 classes (BiSeNet), and the skin mask.
 //! - [`matte`]: person matte, soft subject alpha (MODNet).
+//! - [`pose`]: whole-body pose, 133 keypoints per person (DWPose).
 //! - [`ai_masks`]: the cached results as layer-mask sources ([`VisionMasks`]).
 //! - [`geom`]: coordinate mapping (EXIF orientation, letterbox, aligned crops).
 //! - [`preprocess`]: image → model input tensor through one tested warp.
@@ -22,6 +23,7 @@ pub mod landmarks;
 pub mod mask;
 pub mod matte;
 pub mod parsing;
+pub mod pose;
 pub mod preprocess;
 pub mod runner;
 
@@ -38,6 +40,10 @@ pub use matte::{MATTE_MODEL, MATTE_TASK, Matte, MatteAnalyzer, REF_SIDE, matte_m
 pub use parsing::{
     FaceParser, FaceParsing, PARSE_CROP_SCALE, PARSING_MODEL, PARSING_TASK, ParsedFace, Region,
     SKIN, parse_crop, region_mask,
+};
+pub use pose::{
+    POSE_MODEL, POSE_POINTS, POSE_TASK, PersonPose, PersonRegion, PoseEstimator, Poses, VISIBLE,
+    person_boxes, pose_crop,
 };
 pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{

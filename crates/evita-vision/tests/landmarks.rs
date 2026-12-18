@@ -9,7 +9,7 @@ use evita_vision::{
     ImageId, LANDMARKER_MODEL, MESH_POINTS, Photo, Point, RunCtx, YUNET_MODEL,
 };
 mod common;
-use common::{jpeg_with_orientation, stored_for};
+use common::{jpeg_with_orientation, kinds, store_with_fp16, stored_for, tolerance as tol};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -27,7 +27,10 @@ fn store() -> ModelStore {
 type Sessions = (Box<dyn Session>, Box<dyn Session>, String);
 
 fn sessions(kind: BackendKind) -> Option<Sessions> {
-    let s = store();
+    sessions_in(&store(), kind)
+}
+
+fn sessions_in(s: &ModelStore, kind: BackendKind) -> Option<Sessions> {
     let (Ok(det), Ok(lm)) = (s.load(YUNET_MODEL), s.load(LANDMARKER_MODEL)) else {
         eprintln!("skipped: models not available; run `cargo xtask fetch-models`");
         return None;
@@ -231,7 +234,10 @@ fn all_exif_orientations_give_the_same_mesh() {
         assert_eq!(l.meshes.len(), 1, "orientation {code}");
         let e = nme(&l.meshes[0], &base.meshes[0]);
         eprintln!("orientation {code}: NME {e:.4}");
-        assert!(e < 0.01, "orientation {code}: NME {e:.4}");
+        assert!(
+            e < tol::landmarks::ORIENTATION_NME,
+            "orientation {code}: NME {e:.4}"
+        );
     }
 }
 
@@ -281,7 +287,7 @@ fn matches_golden_meshes() {
                 / g.len() as f32
                 / iod;
             eprintln!("{id}: NME vs golden {e:.5}");
-            assert!(e < 0.005, "{id}: NME vs golden {e:.5}");
+            assert!(e < tol::landmarks::GOLDEN_NME, "{id}: NME vs golden {e:.5}");
         }
     }
 }
@@ -307,11 +313,48 @@ fn gpu_matches_cpu() {
         assert_eq!(a.meshes.len(), b.meshes.len(), "{id}");
         for (x, y) in a.meshes.iter().zip(&b.meshes) {
             worst = worst.max(nme(y, x));
-            assert!((x.presence - y.presence).abs() < 0.01, "{id}: presence");
+            assert!(
+                (x.presence - y.presence).abs() < tol::landmarks::PRESENCE,
+                "{id}: presence"
+            );
         }
     }
     eprintln!("{}: worst NME vs CPU {worst:.6}", kind.name());
-    assert!(worst < 0.001);
+    assert!(worst < tol::landmarks::GPU_NME);
+}
+
+/// #39: the landmarker's local fp16 copy against fp32 (detector in fp32), on
+/// the CPU and EVITA_BACKEND.
+#[test]
+#[ignore = "measurement over the fixtures: run in release with --ignored"]
+fn fp16_matches_fp32() {
+    let Some(half) = store_with_fp16(LANDMARKER_MODEL, &[YUNET_MODEL]) else {
+        return;
+    };
+    for kind in kinds() {
+        let (Some((mut ad, mut al, sha)), Some((mut bd, mut bl, _))) =
+            (sessions(kind), sessions_in(&half.store, kind))
+        else {
+            return;
+        };
+        let (mut worst, mut presence) = (0.0f32, 0.0f32);
+        for id in fixture_ids() {
+            let Some(img) = load(&id) else { continue };
+            let (_, x) = analyse(ad.as_mut(), al.as_mut(), &sha, &img);
+            let (_, y) = analyse(bd.as_mut(), bl.as_mut(), &sha, &img);
+            assert_eq!(x.meshes.len(), y.meshes.len(), "{id}");
+            for (p, q) in x.meshes.iter().zip(&y.meshes) {
+                worst = worst.max(nme(q, p));
+                presence = presence.max((p.presence - q.presence).abs());
+            }
+        }
+        eprintln!(
+            "fp16 on {}: worst NME vs fp32 {worst:.6}, presence {presence:.4}",
+            kind.name()
+        );
+        let ok = worst < tol::landmarks::FP16_NME && presence < tol::landmarks::PRESENCE;
+        tol::fp16_verdict(tol::landmarks::FP16, kind.name(), ok);
+    }
 }
 
 #[test]

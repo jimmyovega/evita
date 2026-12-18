@@ -13,7 +13,7 @@ use evita_vision::{
     YUNET_MODEL, region_mask,
 };
 mod common;
-use common::{jpeg_with_orientation, stored_for};
+use common::{jpeg_with_orientation, kinds, store_with_fp16, stored_for, tolerance as tol};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -35,7 +35,10 @@ struct Sessions {
 }
 
 fn sessions(kind: BackendKind) -> Option<Sessions> {
-    let s = store();
+    sessions_in(&store(), kind)
+}
+
+fn sessions_in(s: &ModelStore, kind: BackendKind) -> Option<Sessions> {
     let (Ok(det), Ok(lm), Ok(parse)) = (
         s.load(YUNET_MODEL),
         s.load(LANDMARKER_MODEL),
@@ -283,7 +286,10 @@ fn all_exif_orientations_give_the_same_parse() {
         }
         let iou = inter as f32 / uni.max(1) as f32;
         eprintln!("orientation {code}: skin IoU {iou:.4}");
-        assert!(iou > 0.97, "orientation {code}: skin IoU {iou:.4}");
+        assert!(
+            iou > tol::parsing::ORIENTATION_SKIN_IOU,
+            "orientation {code}: skin IoU {iou:.4}"
+        );
     }
 }
 
@@ -372,7 +378,48 @@ fn gpu_matches_cpu() {
         kind.name(),
         mean
     );
-    assert!(mean > 0.995 && worst > 0.98);
+    assert!(mean > tol::parsing::GPU_SAME_MEAN && worst > tol::parsing::GPU_SAME_WORST);
+}
+
+/// #39: the parser's local fp16 copy against fp32 (detector and landmarker
+/// in fp32), on the CPU and EVITA_BACKEND.
+#[test]
+#[ignore = "measurement over the fixtures: run in release with --ignored"]
+fn fp16_matches_fp32() {
+    let Some(half) = store_with_fp16(PARSING_MODEL, &[YUNET_MODEL, LANDMARKER_MODEL]) else {
+        return;
+    };
+    for kind in kinds() {
+        let (Some(mut a), Some(mut b)) = (sessions(kind), sessions_in(&half.store, kind)) else {
+            return;
+        };
+        let (mut worst, mut sum, mut n) = (1.0f32, 0.0, 0);
+        for id in fixture_ids() {
+            let Some(img) = load(&id) else { continue };
+            let (x, _) = analyse(&mut a, &img);
+            let (y, _) = analyse(&mut b, &img);
+            assert_eq!(x.meta.faces.len(), y.meta.faces.len(), "{id}");
+            for (p, q) in x.planes.iter().zip(&y.planes) {
+                let same = p
+                    .data()
+                    .iter()
+                    .zip(q.data())
+                    .filter(|(u, v)| u == v)
+                    .count() as f32
+                    / p.data().len() as f32;
+                worst = worst.min(same);
+                sum += same;
+                n += 1;
+            }
+        }
+        let mean = sum / n.max(1) as f32;
+        eprintln!(
+            "fp16 on {}: labels equal to fp32 on {mean:.4} of pixels (worst face {worst:.4})",
+            kind.name()
+        );
+        let ok = mean > tol::parsing::FP16_SAME_MEAN && worst > tol::parsing::FP16_SAME_WORST;
+        tol::fp16_verdict(tol::parsing::FP16, kind.name(), ok);
+    }
 }
 
 #[test]

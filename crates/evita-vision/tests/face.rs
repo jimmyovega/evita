@@ -11,7 +11,7 @@ use evita_vision::{
     Analyzer, CancelToken, FaceDetections, FaceDetector, ImageId, Photo, Point, RunCtx, YUNET_MODEL,
 };
 mod common;
-use common::{jpeg_with_orientation, stored_for};
+use common::{jpeg_with_orientation, kinds, store_with_fp16, stored_for, tolerance as tol};
 use std::path::PathBuf;
 
 fn root() -> PathBuf {
@@ -20,7 +20,13 @@ fn root() -> PathBuf {
 
 fn session(kind: BackendKind) -> Option<Box<dyn Session>> {
     let manifest = Manifest::load(&root().join("models/manifest.toml")).unwrap();
-    let store = ModelStore::new(manifest, root().join("models/cache"));
+    session_in(
+        &ModelStore::new(manifest, root().join("models/cache")),
+        kind,
+    )
+}
+
+fn session_in(store: &ModelStore, kind: BackendKind) -> Option<Box<dyn Session>> {
     let model = match store.load(YUNET_MODEL) {
         Ok(m) => m,
         Err(e) => {
@@ -154,16 +160,20 @@ fn public_portraits_recall() {
     }
     eprintln!("recall {found}/{expected} on {photos} photos, {extra} extra faces");
     assert!(
-        found * 100 >= expected * 95,
-        "recall {found}/{expected} below 95%"
+        found as f32 >= expected as f32 * tol::face::RECALL,
+        "recall {found}/{expected} below {}",
+        tol::face::RECALL
     );
-    assert!(extra <= 1, "{extra} false positives");
+    assert!(extra <= tol::face::MAX_EXTRA, "{extra} false positives");
     if gpu.is_some() {
         eprintln!(
             "{}: worst box IoU {parity_worst_iou:.4}, worst keypoint {parity_worst_px:.2} px",
             gpu_kind.name()
         );
-        assert!(parity_worst_iou >= 0.95 && parity_worst_px <= 2.0);
+        assert!(
+            parity_worst_iou >= tol::face::GPU_BOX_IOU
+                && parity_worst_px <= tol::face::GPU_KEYPOINT_PX
+        );
     }
 }
 
@@ -344,4 +354,103 @@ fn results_go_through_the_analysis_cache() {
         "a cache hit must not load the model"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Worst box IoU and keypoint distance between two detections of one photo
+/// (`None` if the face counts differ).
+fn compare(a: &FaceDetections, b: &FaceDetections) -> Option<(f32, f32)> {
+    (a.faces.len() == b.faces.len()).then(|| {
+        let (mut iou, mut px) = (1.0f32, 0.0f32);
+        for (x, y) in a.faces.iter().zip(&b.faces) {
+            iou = iou.min(x.rect.iou(&y.rect));
+            for (p, q) in x.keypoints.iter().zip(&y.keypoints) {
+                px = px.max(p.dist(*q));
+            }
+        }
+        (iou, px)
+    })
+}
+
+/// #38: golden detections from public fixtures (committed, coordinates
+/// rounded to 0.1 px, scores to 0.01). `EVITA_UPDATE_GOLDEN=1` rewrites them.
+#[test]
+fn matches_golden_detections() {
+    let Some(mut s) = session(BackendKind::Cpu) else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    for id in [
+        "face-portrait-unsplash",
+        "bride-leans-into-husband-unsplash",
+        "woman-knitwear-car-unsplash",
+    ] {
+        let Ok(bytes) = std::fs::read(fixture_path(id)) else {
+            eprintln!("skipped: no fixtures");
+            return;
+        };
+        let d = detect(s.as_mut(), &decode(&bytes));
+        let file = dir.join(format!("face-{id}.json"));
+        if std::env::var_os("EVITA_UPDATE_GOLDEN").is_some() {
+            let r = |v: f32, k: f32| (v * k).round() / k;
+            let mut g = d.clone();
+            for f in &mut g.faces {
+                f.rect.x = r(f.rect.x, 10.0);
+                f.rect.y = r(f.rect.y, 10.0);
+                f.rect.w = r(f.rect.w, 10.0);
+                f.rect.h = r(f.rect.h, 10.0);
+                f.score = r(f.score, 100.0);
+                for k in &mut f.keypoints {
+                    k.x = r(k.x, 10.0);
+                    k.y = r(k.y, 10.0);
+                }
+            }
+            std::fs::write(&file, serde_json::to_string(&g).unwrap()).unwrap();
+            continue;
+        }
+        let g: FaceDetections =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((g.width, g.height), (d.width, d.height), "{id}");
+        let (iou, px) = compare(&g, &d).unwrap_or_else(|| panic!("{id}: face count"));
+        eprintln!("{id}: vs golden box IoU {iou:.4}, keypoint {px:.2} px");
+        assert!(
+            iou >= tol::face::GOLDEN_BOX_IOU && px <= tol::face::GOLDEN_KEYPOINT_PX,
+            "{id}"
+        );
+    }
+}
+
+/// #39: YuNet's local fp16 copy against fp32, on the CPU and EVITA_BACKEND.
+#[test]
+#[ignore = "measurement over the fixtures: run in release with --ignored"]
+fn fp16_matches_fp32() {
+    let Some(half) = store_with_fp16(YUNET_MODEL, &[]) else {
+        return;
+    };
+    for kind in kinds() {
+        let (Some(mut a), Some(mut b)) = (session(kind), session_in(&half.store, kind)) else {
+            return;
+        };
+        let (mut iou, mut px, mut differ, mut n) = (1.0f32, 0.0f32, 0, 0);
+        for (id, _, _) in fixtures() {
+            let Ok(bytes) = std::fs::read(fixture_path(&id)) else {
+                continue;
+            };
+            let img = decode(&bytes);
+            n += 1;
+            match compare(&detect(a.as_mut(), &img), &detect(b.as_mut(), &img)) {
+                Some((i, p)) => {
+                    iou = iou.min(i);
+                    px = px.max(p);
+                }
+                None => differ += 1,
+            }
+        }
+        eprintln!(
+            "fp16 on {}: {differ} of {n} photos with a different face count; \
+             worst box IoU {iou:.4}, keypoint {px:.2} px",
+            kind.name()
+        );
+        let ok = differ == 0 && iou >= tol::face::FP16_BOX_IOU && px <= tol::face::FP16_KEYPOINT_PX;
+        tol::fp16_verdict(tol::face::FP16, kind.name(), ok);
+    }
 }

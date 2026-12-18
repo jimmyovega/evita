@@ -50,8 +50,12 @@ const MIN_REGION: f32 = 0.01;
 /// Faces below this score don't split a region.
 const FACE_SCORE: f32 = 0.8;
 const MAX_PEOPLE: usize = 16;
-/// Bump when the boxes, the crop or the decoding change.
-const PREPROC_VERSION: u32 = 2;
+/// A pose needs at least this many of the 17 body points visible; fewer is
+/// a matte false positive (#38: a 4000x60 grey strip gave a "person" with
+/// 0 of 133 points visible).
+const MIN_BODY_POINTS: usize = 3;
+/// Bump when the boxes, the crop, the decoding or the filtering change.
+const PREPROC_VERSION: u32 = 3;
 
 /// Keypoint index ranges in COCO-WholeBody order.
 pub mod parts {
@@ -354,6 +358,9 @@ impl Analyzer for PoseEstimator {
                 });
             }
         }
+        people.retain(|p| {
+            p.points[..17].iter().filter(|q| q[2] >= VISIBLE).count() >= MIN_BODY_POINTS
+        });
         people.truncate(MAX_PEOPLE);
         Ok(Entry {
             meta: Poses {

@@ -9,7 +9,7 @@ use evita_vision::{
     MatteAnalyzer, POSE_MODEL, POSE_POINTS, Photo, PoseEstimator, Poses, RunCtx, YUNET_MODEL,
 };
 mod common;
-use common::{jpeg_with_orientation, stored_for};
+use common::{jpeg_with_orientation, kinds, store_with_fp16, stored_for, tolerance as tol};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -31,7 +31,10 @@ struct Sessions {
 }
 
 fn sessions(kind: BackendKind) -> Option<Sessions> {
-    let s = store();
+    sessions_in(&store(), kind)
+}
+
+fn sessions_in(s: &ModelStore, kind: BackendKind) -> Option<Sessions> {
     let (Ok(d), Ok(m), Ok(p)) = (s.load(YUNET_MODEL), s.load(MATTE_MODEL), s.load(POSE_MODEL))
     else {
         eprintln!("skipped: models not available; run `cargo xtask fetch-models`");
@@ -216,7 +219,7 @@ fn all_exif_orientations_give_the_same_pose() {
         let (_, p) = analyse(&mut s, &img);
         let e = error(&base.meta, &p.meta);
         eprintln!("orientation {code}: error {e:.4} of the person's height");
-        assert!(e < 0.01, "orientation {code}: {e:.4}");
+        assert!(e < tol::pose::ORIENTATION, "orientation {code}: {e:.4}");
     }
 }
 
@@ -255,7 +258,7 @@ fn matches_golden_poses() {
         assert_eq!(g.people.len(), p.meta.people.len(), "{id}: people");
         let e = error(&g, &p.meta);
         eprintln!("{id}: error vs golden {e:.5} of the person's height");
-        assert!(e < 0.005, "{id}: {e:.5}");
+        assert!(e < tol::pose::GOLDEN, "{id}: {e:.5}");
     }
 }
 
@@ -282,7 +285,43 @@ fn gpu_matches_cpu() {
         "{}: worst error vs CPU {worst:.6} of the person's height",
         kind.name()
     );
-    assert!(worst < 0.002);
+    assert!(worst < tol::pose::GPU);
+}
+
+/// #39: DWPose's local fp16 copy against fp32 (detector and matte in fp32),
+/// on the CPU and EVITA_BACKEND.
+#[test]
+#[ignore = "measurement over the fixtures: run in release with --ignored"]
+fn fp16_matches_fp32() {
+    let Some(half) = store_with_fp16(POSE_MODEL, &[YUNET_MODEL, MATTE_MODEL]) else {
+        return;
+    };
+    for kind in kinds() {
+        let (Some(mut a), Some(mut b)) = (sessions(kind), sessions_in(&half.store, kind)) else {
+            return;
+        };
+        let (mut worst, mut differ, mut n) = (0.0f32, 0, 0);
+        for (id, _) in fixtures() {
+            let Some(img) = load(&id) else { continue };
+            let (_, x) = analyse(&mut a, &img);
+            let (_, y) = analyse(&mut b, &img);
+            n += 1;
+            if x.meta.people.len() == y.meta.people.len() {
+                worst = worst.max(error(&x.meta, &y.meta));
+            } else {
+                // People are split by face; a nose near a face box's edge
+                // can flip that decision.
+                differ += 1;
+            }
+        }
+        eprintln!(
+            "fp16 on {}: {differ} of {n} photos with a different person count; \
+             elsewhere worst error vs fp32 {worst:.6} of the person's height",
+            kind.name()
+        );
+        let ok = differ == 0 && worst < tol::pose::FP16_ERROR;
+        tol::fp16_verdict(tol::pose::FP16, kind.name(), ok);
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ use evita_vision::{
     LANDMARKER_MODEL, MATTE_MODEL, Matte, MatteAnalyzer, Photo, RunCtx, YUNET_MODEL, matte_mask,
 };
 mod common;
-use common::{jpeg_with_orientation, stored_for};
+use common::{jpeg_with_orientation, kinds, store_with_fp16, stored_for, tolerance as tol};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -24,7 +24,11 @@ fn store() -> ModelStore {
 }
 
 fn session(kind: BackendKind, model: &str) -> Option<Box<dyn Session>> {
-    let Ok(m) = store().load(model) else {
+    session_in(&store(), kind, model)
+}
+
+fn session_in(store: &ModelStore, kind: BackendKind, model: &str) -> Option<Box<dyn Session>> {
+    let Ok(m) = store.load(model) else {
         eprintln!("skipped: {model} not available; run `cargo xtask fetch-models`");
         return None;
     };
@@ -214,7 +218,10 @@ fn all_exif_orientations_give_the_same_matte() {
         let e = matte(m.as_mut(), &img);
         let (v, d) = (iou(&base, &e), mean_abs(&base, &e));
         eprintln!("orientation {code}: IoU {v:.4}, mean |diff| {d:.4}");
-        assert!(v > 0.97 && d < 0.03, "orientation {code}: {v:.4} / {d:.4}");
+        assert!(
+            v > tol::matte::ORIENTATION_IOU && d < tol::matte::ORIENTATION_DIFF,
+            "orientation {code}: {v:.4} / {d:.4}"
+        );
     }
 }
 
@@ -272,7 +279,10 @@ fn matches_golden_mattes() {
         }
         let v = i as f32 / u.max(1) as f32;
         eprintln!("{id}: IoU vs golden {v:.4}, mean |diff| {d:.4}");
-        assert!(v > 0.98 && d < 0.03, "{id}: {v:.4} / {d:.4}");
+        assert!(
+            v > tol::matte::GOLDEN_IOU && d < tol::matte::GOLDEN_DIFF,
+            "{id}: {v:.4} / {d:.4}"
+        );
     }
 }
 
@@ -301,7 +311,37 @@ fn gpu_matches_cpu() {
         "{}: worst IoU vs CPU {worst_iou:.5}, worst mean |diff| {worst_diff:.5}",
         kind.name()
     );
-    assert!(worst_iou > 0.99 && worst_diff < 0.005);
+    assert!(worst_iou > tol::matte::GPU_IOU && worst_diff < tol::matte::GPU_DIFF);
+}
+
+/// #39: the local fp16 copy against fp32, on the CPU and EVITA_BACKEND.
+#[test]
+#[ignore = "measurement over the fixtures: run in release with --ignored"]
+fn fp16_matches_fp32() {
+    let Some(half) = store_with_fp16(MATTE_MODEL, &[]) else {
+        return;
+    };
+    for kind in kinds() {
+        let (Some(mut a), Some(mut b)) = (
+            session(kind, MATTE_MODEL),
+            session_in(&half.store, kind, MATTE_MODEL),
+        ) else {
+            return;
+        };
+        let (mut worst_iou, mut worst_diff) = (1.0f32, 0.0f32);
+        for (id, _) in fixtures() {
+            let Some(img) = load(&id) else { continue };
+            let (x, y) = (matte(a.as_mut(), &img), matte(b.as_mut(), &img));
+            worst_iou = worst_iou.min(iou(&x, &y));
+            worst_diff = worst_diff.max(mean_abs(&x, &y));
+        }
+        eprintln!(
+            "fp16 on {}: worst IoU vs fp32 {worst_iou:.5}, worst mean |diff| {worst_diff:.5}",
+            kind.name()
+        );
+        let ok = worst_iou > tol::matte::FP16_IOU && worst_diff < tol::matte::FP16_DIFF;
+        tol::fp16_verdict(tol::matte::FP16, kind.name(), ok);
+    }
 }
 
 #[test]

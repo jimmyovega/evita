@@ -6,6 +6,12 @@
 //! (GPU) path and once with `--cpu`, then prints an aggregate Markdown table to
 //! paste into the charter's session notes.
 //!
+//! Then `evita analyze` (scene analysis, #106) over the same files, on the GPU
+//! backend (`EVITA_BACKEND`, else DirectML on Windows; set
+//! `EVITA_BACKEND=webgpu` on Linux, which builds with the `webgpu` feature)
+//! and on the CPU, and a second table: time per photo, model loading, failed
+//! stages and peak RAM, against the M3 targets (#106).
+//!
 //! Privacy: outputs go to the system temp folder and are deleted at the end
 //! (pass `--keep` to keep them for viewing). The table holds only file types,
 //! sizes, timings and pass/fail. File names appear only in the "local only"
@@ -42,7 +48,11 @@ struct Run {
 
 pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let keep = args.iter().any(|a| a == "--keep");
-    let exe = build(root)?;
+    let gpu_backend = std::env::var("EVITA_BACKEND")
+        .ok()
+        .filter(|b| !b.is_empty() && !b.eq_ignore_ascii_case("cpu"))
+        .or_else(|| cfg!(windows).then(|| "directml".to_owned()));
+    let exe = build(root, gpu_backend.as_deref() == Some("webgpu"))?;
     let info = Command::new(&exe).arg("info").output()?;
     let adapter = String::from_utf8_lossy(&info.stdout)
         .lines()
@@ -124,6 +134,21 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     }
 
     print_table(&adapter, &groups);
+
+    eprintln!("gate-smoke: scene analysis …");
+    let decodable: Vec<PathBuf> = inputs
+        .iter()
+        .filter(|p| !failures.iter().any(|(f, _)| f == *p))
+        .cloned()
+        .collect();
+    let mut rows = Vec::new();
+    for backend in gpu_backend.iter().map(String::as_str).chain(["cpu"]) {
+        match analyze(&exe, root, &decodable, backend) {
+            Ok(r) => rows.push(r),
+            Err(e) => failures.push((PathBuf::from("(analysis)"), format!("{backend}: {e}"))),
+        }
+    }
+    print_analysis(gpu_backend.as_deref(), &rows);
     if !failures.is_empty() {
         println!("\nFailures by message:");
         let mut by_msg: BTreeMap<&str, usize> = BTreeMap::new();
@@ -145,10 +170,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn build(root: &Path) -> Result<PathBuf> {
+fn build(root: &Path, webgpu: bool) -> Result<PathBuf> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut args = vec!["build", "--release", "-p", "evita-cli"];
+    if webgpu {
+        args.extend(["--features", "webgpu"]);
+    }
     let ok = Command::new(cargo)
-        .args(["build", "--release", "-p", "evita-cli"])
+        .args(&args)
         .current_dir(root)
         .status()?
         .success();
@@ -326,5 +355,160 @@ fn print_table(adapter: &str, groups: &BTreeMap<String, Group>) {
             g.failed,
             g.bad_output,
         );
+    }
+}
+
+/// One `evita analyze` run over every photo.
+struct Analysis {
+    backend: String,
+    /// (megapixels, seconds) per analysed photo.
+    photos: Vec<(f64, f64)>,
+    load_s: f64,
+    /// Backends that created sessions, with counts (shows CPU fallbacks).
+    sessions: BTreeMap<String, usize>,
+    failed_stages: BTreeMap<String, usize>,
+    peak_ram_mb: Option<f64>,
+    /// Failure reasons from stderr (no file names).
+    reasons: Vec<String>,
+}
+
+fn analyze(exe: &Path, root: &Path, inputs: &[PathBuf], backend: &str) -> Result<Analysis> {
+    let o = Command::new(exe)
+        .arg("analyze")
+        .args(inputs)
+        .args(["--backend", backend])
+        .current_dir(root)
+        .output()?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        bail!(
+            "evita analyze failed: {}",
+            err.lines().last().unwrap_or("").trim()
+        );
+    }
+    let mut a = Analysis {
+        backend: backend.to_owned(),
+        photos: Vec::new(),
+        load_s: 0.0,
+        sessions: BTreeMap::new(),
+        failed_stages: BTreeMap::new(),
+        peak_ram_mb: None,
+        reasons: String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    };
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            ["photo", _, mp, s, _, _, failed] => {
+                if *failed == "decode" {
+                    continue;
+                }
+                a.photos.push((mp.parse()?, s.parse()?));
+                for st in failed.split(',').filter(|x| *x != "-") {
+                    *a.failed_stages.entry(st.to_owned()).or_default() += 1;
+                }
+            }
+            ["load", _, s, backends] => {
+                a.load_s += s.parse::<f64>()?;
+                for b in backends.split(',').filter(|b| !b.is_empty()) {
+                    *a.sessions.entry(b.to_owned()).or_default() += 1;
+                }
+            }
+            ["peak_ram_mb", mb] => a.peak_ram_mb = mb.parse().ok(),
+            _ => {}
+        }
+    }
+    Ok(a)
+}
+
+fn p95(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v.get(((v.len() as f64 * 0.95).ceil() as usize).saturating_sub(1))
+        .copied()
+        .unwrap_or(f64::NAN)
+}
+
+fn print_analysis(gpu: Option<&str>, rows: &[Analysis]) {
+    println!(
+        "
+Scene analysis (faces, landmarks, parsing, matte, pose), per photo, model loading excluded:\n"
+    );
+    println!(
+        "| Backend | Photos | MP median (max) | s per photo (median / p95 / max) | 20+ MP photos: s (median / max) | Model loading s (sessions) | Failed stages | Peak RAM MB |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
+    for a in rows {
+        let mp: Vec<f64> = a.photos.iter().map(|p| p.0).collect();
+        let s: Vec<f64> = a.photos.iter().map(|p| p.1).collect();
+        let big: Vec<f64> = a
+            .photos
+            .iter()
+            .filter(|p| p.0 >= 20.0)
+            .map(|p| p.1)
+            .collect();
+        let big = if big.is_empty() {
+            "none".into()
+        } else {
+            format!("{:.2} / {:.2} ({})", median(&big), max(&big), big.len())
+        };
+        let (mp, times) = if s.is_empty() {
+            ("—".into(), "—".into())
+        } else {
+            (
+                format!("{:.1} ({:.1})", median(&mp), max(&mp)),
+                format!("{:.2} / {:.2} / {:.2}", median(&s), p95(&s), max(&s)),
+            )
+        };
+        let failed = if a.failed_stages.is_empty() {
+            "0".into()
+        } else {
+            counts(&a.failed_stages)
+        };
+        println!(
+            "| {} | {} | {mp} | {times} | {big} | {:.1} ({}) | {failed} | {} |",
+            a.backend,
+            s.len(),
+            a.load_s,
+            counts(&a.sessions),
+            a.peak_ram_mb.map_or("—".into(), |m| format!("{m:.0}")),
+        );
+    }
+    if gpu.is_none() {
+        println!(
+            "\nNo GPU backend for analysis: set EVITA_BACKEND (webgpu on Linux, directml on Windows)."
+        );
+    }
+    let target = if cfg!(windows) { 1.5 } else { 6.0 };
+    if let Some(a) = rows.first() {
+        let big: Vec<f64> = a
+            .photos
+            .iter()
+            .filter(|p| p.0 >= 20.0)
+            .map(|p| p.1)
+            .collect();
+        let verdict = if big.is_empty() {
+            "no 20+ MP photos to judge it".to_owned()
+        } else if max(&big) <= target {
+            format!("met (max {:.2} s on {})", max(&big), a.backend)
+        } else {
+            format!("NOT met (max {:.2} s on {})", max(&big), a.backend)
+        };
+        println!(
+            "\nTarget: ≤{target} s per 24 MP photo, model loading excluded ({}): {verdict}.",
+            std::env::consts::OS
+        );
+    }
+    let reasons: BTreeMap<&str, ()> = rows
+        .iter()
+        .flat_map(|a| a.reasons.iter().map(|r| (r.as_str(), ())))
+        .collect();
+    if !reasons.is_empty() {
+        println!("\nAnalysis failures (count × stage: reason):");
+        for r in reasons.keys() {
+            println!("- {r}");
+        }
     }
 }

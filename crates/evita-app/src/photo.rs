@@ -34,6 +34,8 @@ pub struct Photo {
     pub thumb: Option<egui::TextureHandle>,
     pub status: Status,
     pub dims: Option<[u32; 2]>,
+    /// Scene analysis (#106); kept while the session lasts.
+    pub analysis: crate::analysis::State,
 }
 
 impl std::fmt::Debug for Photo {
@@ -57,6 +59,7 @@ impl Photo {
             thumb: None,
             status: Status::NotLoaded,
             dims: None,
+            analysis: crate::analysis::State::default(),
         }
     }
 }

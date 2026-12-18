@@ -250,7 +250,7 @@ pub struct Preview {
     live: Option<LiveStroke>,
     checkpoint: Option<Checkpoint>,
     last_stages: Vec<StageKey>,
-    /// AI mask sources for this photo (scene analysis, #83). None yet.
+    /// AI mask sources for this photo (scene analysis, #106).
     ai: Arc<dyn AiMasks + Send + Sync>,
     pub detail: Option<Detail>,
     /// Stages the last render ran (of how many), for timing reports.
@@ -328,6 +328,17 @@ impl Preview {
     /// The AI mask sources this preview renders with.
     pub fn ai(&self) -> &dyn AiMasks {
         &*self.ai
+    }
+
+    /// New AI mask sources (analysis finished): masks that use them are
+    /// rasterised again on the next render.
+    pub fn set_ai(&mut self, ai: Arc<dyn AiMasks + Send + Sync>) {
+        self.ai = ai;
+        let live = self.live.as_ref().map(|l| l.layer);
+        self.masks.retain(|id, _| live == Some(*id));
+        self.checkpoint = None;
+        self.last_stages.clear();
+        self.detail = None;
     }
 
     /// Make sure `layer`'s cached mask matches its spec (re-rasterise if not).

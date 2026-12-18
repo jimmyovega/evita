@@ -7,6 +7,7 @@
 //! - [`parsing`]: face and skin parsing, 19 classes (BiSeNet), and the skin mask.
 //! - [`matte`]: person matte, soft subject alpha (MODNet).
 //! - [`pose`]: whole-body pose, 133 keypoints per person (DWPose).
+//! - [`scene`]: all of the above for a batch of photos, one model at a time.
 //! - [`ai_masks`]: the cached results as layer-mask sources ([`VisionMasks`]).
 //! - [`geom`]: coordinate mapping (EXIF orientation, letterbox, aligned crops).
 //! - [`preprocess`]: image → model input tensor through one tested warp.
@@ -26,6 +27,7 @@ pub mod parsing;
 pub mod pose;
 pub mod preprocess;
 pub mod runner;
+pub mod scene;
 
 pub use ai_masks::VisionMasks;
 pub use cache::{AnalysisCache, CacheKey, Entry, ImageId, Lookup};
@@ -49,3 +51,4 @@ pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{
     AnalyzeError, Analyzed, Analyzer, BatchReport, CancelToken, Photo, RunCtx, Runner, Source,
 };
+pub use scene::{MIN_PRESENCE, Scene, SceneReport, Stage, StageLoad, StageRun, analyze_scenes};

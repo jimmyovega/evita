@@ -22,6 +22,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Instant;
 use thiserror::Error;
 
 /// A photo to analyse: its content id and the upright decoded pixels.
@@ -113,6 +114,9 @@ pub enum Source {
 pub struct Analyzed<T> {
     pub entry: Entry<T>,
     pub source: Source,
+    /// Wall time for this photo, model loading excluded (see
+    /// [`BatchReport::load_seconds`]).
+    pub seconds: f64,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,8 @@ pub struct BatchReport<T> {
     pub results: Vec<Result<Analyzed<T>, AnalyzeError>>,
     /// Backend names of every session created, in order (for tests and logs).
     pub loads: Vec<&'static str>,
+    /// Time spent verifying the model and creating sessions, over the batch.
+    pub load_seconds: f64,
 }
 
 #[derive(Debug)]
@@ -165,12 +171,15 @@ impl Runner {
             tile_floor: 0,
             cpu: None,
             loads: Vec::new(),
+            load_seconds: 0.0,
         };
         let sha = store.sha256_of(analyzer.model());
         let results = photos
             .iter()
             .map(|photo| {
                 cancel.check()?;
+                let t = Instant::now();
+                let loads_before = b.load_seconds;
                 let key = match &sha {
                     Ok(sha) => CacheKey {
                         image: photo.id.clone(),
@@ -186,6 +195,7 @@ impl Runner {
                     return Ok(Analyzed {
                         entry,
                         source: Source::Cache,
+                        seconds: t.elapsed().as_secs_f64(),
                     });
                 }
                 let (entry, source) = b.compute(analyzer, photo, cancel)?;
@@ -194,13 +204,20 @@ impl Runner {
                 {
                     log::warn!("analysis cache: could not store {} result: {e}", key.task);
                 }
-                Ok(Analyzed { entry, source })
+                let seconds =
+                    (t.elapsed().as_secs_f64() - (b.load_seconds - loads_before)).max(0.0);
+                Ok(Analyzed {
+                    entry,
+                    source,
+                    seconds,
+                })
             })
             .collect();
         // `b` drops here with every session: nothing stays resident.
         BatchReport {
             results,
             loads: std::mem::take(&mut b.loads),
+            load_seconds: b.load_seconds,
         }
     }
 }
@@ -218,15 +235,18 @@ struct Batch<'r> {
     tile_floor: usize,
     cpu: Option<Box<dyn Session>>,
     loads: Vec<&'static str>,
+    load_seconds: f64,
 }
 
 impl Batch<'_> {
     fn model(&mut self, name: &str) -> Result<&VerifiedModel, AnalyzeError> {
         if self.model.is_none() && self.model_err.is_none() {
+            let t = Instant::now();
             match self.store.load(name) {
                 Ok(m) => self.model = Some(m),
                 Err(e) => self.model_err = Some(e.to_string()),
             }
+            self.load_seconds += t.elapsed().as_secs_f64();
         }
         match (&self.model, &self.model_err) {
             (Some(m), _) => Ok(m),
@@ -250,7 +270,10 @@ impl Batch<'_> {
             for (i, &tile) in a.tiles().iter().enumerate().skip(self.tile_floor) {
                 if self.gpu.is_none() {
                     let model = self.model.as_ref().expect("loaded above");
-                    match backend.load(model) {
+                    let t = Instant::now();
+                    let loaded = backend.load(model);
+                    self.load_seconds += t.elapsed().as_secs_f64();
+                    match loaded {
                         Ok(s) => {
                             self.loads.push(backend.name());
                             self.gpu = Some(s);
@@ -316,7 +339,10 @@ impl Batch<'_> {
         cancel.check()?;
         if self.cpu.is_none() {
             let model = self.model.as_ref().expect("loaded above");
-            let s = self.runner.cpu.load(model)?;
+            let t = Instant::now();
+            let s = self.runner.cpu.load(model);
+            self.load_seconds += t.elapsed().as_secs_f64();
+            let s = s?;
             self.loads.push(self.runner.cpu.name());
             self.cpu = Some(s);
         }

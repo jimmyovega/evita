@@ -977,3 +977,185 @@ fn gate_ui_local_layers() {
         ))
     });
 }
+
+/// Screen pixels (RGBA8) of the whole window and its width.
+fn screen(h: &mut H) -> Result<(Vec<u8>, u32), String> {
+    let img = h.render().map_err(|e| format!("render: {e}"))?;
+    Ok((img.as_raw().clone(), img.width()))
+}
+
+/// Mean absolute RGB difference of two screens inside `r` (points).
+fn screen_diff(h: &H, a: &(Vec<u8>, u32), b: &(Vec<u8>, u32), r: Rect) -> f64 {
+    let ppp = h.ctx.pixels_per_point();
+    let (w, hh) = (a.1 as i32, (a.0.len() / 4) as i32 / a.1 as i32);
+    let (x0, y0) = ((r.min.x * ppp) as i32, (r.min.y * ppp) as i32);
+    let (x1, y1) = ((r.max.x * ppp) as i32, (r.max.y * ppp) as i32);
+    let (mut sum, mut n) = (0u64, 0u64);
+    for y in y0.max(0)..y1.min(hh) {
+        for x in x0.max(0)..x1.min(w) {
+            let i = ((y * w + x) * 4) as usize;
+            for c in 0..3 {
+                sum += u64::from(a.0[i + c].abs_diff(b.0[i + c]));
+            }
+            n += 3;
+        }
+    }
+    sum as f64 / n.max(1) as f64
+}
+
+/// Step frames until a scroll animation has finished.
+fn settle(h: &mut H) {
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Analysis overlay (#106): analysis starts on open in the background, shows
+/// its status, never crashes; overlays draw; the AI mask sources appear; a
+/// slider or switching photos runs no model.
+#[test]
+fn gate_ui_analysis_overlay() {
+    run("analysis_overlay", |dir| {
+        use crate::analysis::State;
+        use evita_core::{AiSource, Combine};
+        let mut h = harness();
+        // A public portrait when the fixtures are fetched; else a synthetic
+        // photo (no face: the mission then checks status and stability).
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/cache/face-portrait-unsplash.jpg");
+        let mut paths = photos(dir, 1, 900, 600);
+        let source = if fixture.is_file() {
+            paths.insert(0, fixture);
+            "public portrait"
+        } else {
+            "synthetic photo"
+        };
+        let t = Instant::now();
+        open(&mut h, paths)?;
+        wait(&mut h, "analysis", 300.0, |a| {
+            matches!(
+                a.photos[0].analysis,
+                State::Done(..) | State::Unavailable(_)
+            )
+        })?;
+        let secs = t.elapsed().as_secs_f64();
+        let summary = h.state().photos[0].analysis.summary();
+        check!(
+            h.query_all(by().label_contains("Analysis")).count() > 0,
+            "no analysis status in the panel"
+        );
+        let (scene, timing) = match &h.state().photos[0].analysis {
+            State::Done(s, t) => (Arc::clone(s), *t),
+            State::Unavailable(why) => {
+                return Ok(format!(
+                    "{source}: analysis unavailable, shown in the panel ({why}); editor kept running"
+                ));
+            }
+            _ => unreachable!("waited for it"),
+        };
+        let faces = scene.faces.as_ref().map_or(0, |f| f.faces.len());
+        if source == "public portrait" {
+            check!(faces >= 1, "no face found in the portrait: {summary}");
+            check!(scene.matte.is_some(), "no matte: {summary}");
+        }
+
+        // Overlays draw something on the photo.
+        wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        let before = screen(&mut h)?;
+        let mut drawn = Vec::new();
+        for (label, has) in [
+            ("Face boxes", faces > 0),
+            (
+                "Landmarks",
+                scene
+                    .landmarks
+                    .as_ref()
+                    .is_some_and(|l| !l.meshes.is_empty()),
+            ),
+            ("Matte", scene.matte.is_some()),
+            (
+                "Pose",
+                scene.poses.as_ref().is_some_and(|p| !p.people.is_empty()),
+            ),
+        ] {
+            if !has {
+                continue;
+            }
+            h.get(by().label(label)).scroll_to_me();
+            settle(&mut h);
+            h.get(by().label(label)).click();
+            h.step();
+            h.step();
+            let after = screen(&mut h)?;
+            let d = screen_diff(&h, &before, &after, canvas);
+            check!(d > 0.05, "{label} overlay drew nothing (diff {d:.3})");
+            drawn.push(label);
+            h.get(by().label(label)).click();
+            h.step();
+        }
+
+        // The AI mask sources: Subject from the matte.
+        let ai_subject = h
+            .state()
+            .current
+            .as_ref()
+            .is_some_and(|c| c.preview.ai().has(AiSource::Subject));
+        check!(
+            ai_subject == scene.matte.is_some(),
+            "Subject source available = {ai_subject}, matte = {}",
+            scene.matte.is_some()
+        );
+        // Back to the top of the panel (the checkboxes scrolled it down).
+        first(&h, "Add mask").scroll_to_me();
+        settle(&mut h);
+        if ai_subject {
+            first(&h, "Add mask").click();
+            h.step();
+            let id = h.state().photos[0]
+                .edits
+                .selected_layer()
+                .ok_or("Add mask didn't select the new mask")?
+                .id;
+            h.state_mut().photos[0]
+                .edits
+                .add_ai_source(id, AiSource::Background, Combine::Add);
+            h.state_mut().needs_render = true;
+            set_exposure(&mut h, -1.0);
+            wait(&mut h, "render the background mask", 30.0, |a| ready(a, 0))?;
+        } else {
+            set_exposure(&mut h, 0.5);
+            wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        }
+        // A slider ran no model: the same result object.
+        check!(
+            h.state().photos[0]
+                .analysis
+                .scene()
+                .is_some_and(|s| Arc::ptr_eq(s, &scene)),
+            "the analysis changed after a slider"
+        );
+
+        // Switching away and back reuses the result.
+        h.state_mut().select(1);
+        wait(&mut h, "open the second photo", 60.0, |a| ready(a, 1))?;
+        h.state_mut().select(0);
+        wait(&mut h, "reopen the first photo", 60.0, |a| ready(a, 0))?;
+        check!(
+            h.state().photos[0]
+                .analysis
+                .scene()
+                .is_some_and(|s| Arc::ptr_eq(s, &scene)),
+            "reopening the photo analysed it again"
+        );
+        let failed = scene.failures.len();
+        Ok(format!(
+            "{source}: analysis {secs:.1} s after open ({:.2} s + {:.1} s models{}), {faces} face(s), {failed} stage(s) failed, overlays drawn: {}",
+            timing.seconds,
+            timing.load_seconds,
+            if timing.cached { ", cached" } else { "" },
+            drawn.join(", ")
+        ))
+    });
+}

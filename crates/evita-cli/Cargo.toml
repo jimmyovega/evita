@@ -17,8 +17,13 @@ evita-gpu.workspace = true
 evita-core.workspace = true
 evita-io.workspace = true
 evita-effects.workspace = true
+evita-vision.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+
+[features]
+# ONNX Runtime WebGPU EP for `evita analyze --backend webgpu` (Linux, #106).
+webgpu = ["evita-ml/webgpu"]
 
 [lints]
 workspace = true

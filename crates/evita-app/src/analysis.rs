@@ -1,0 +1,354 @@
+//! Scene analysis in the editor (#106).
+//!
+//! When a photo opens, one worker thread runs the whole scene analysis on it
+//! (faces, landmarks, parsing, matte, pose; one model at a time) and sends the
+//! result back. Opening another photo cancels the run. Results go through the
+//! analysis cache, so a photo is analysed once; sliders never run a model.
+//!
+//! Failures never crash the editor: a stage that fails leaves a short reason
+//! (shown in the Analysis panel) and the others still run. File names never
+//! reach the log; only the photo's hash id does.
+
+use crate::privacy;
+use evita_core::ImageF32;
+use evita_ml::{Manifest, ModelStore};
+use evita_vision::{AnalysisCache, CancelToken, ImageId, Photo, Runner, Scene, Stage};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::Instant,
+};
+
+const MANIFEST_REL: &str = "models/manifest.toml";
+
+/// Where a photo's analysis stands.
+#[derive(Debug, Clone, Default)]
+pub enum State {
+    #[default]
+    NotStarted,
+    Queued,
+    Running(Stage),
+    Done(Arc<Scene>, Timing),
+    /// Analysis could not start (no models, no backend).
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    /// Analysis time, model loading excluded.
+    pub seconds: f64,
+    /// Model loading for this run.
+    pub load_seconds: f64,
+    /// Every stage came from the analysis cache.
+    pub cached: bool,
+}
+
+impl State {
+    pub fn scene(&self) -> Option<&Arc<Scene>> {
+        match self {
+            State::Done(s, _) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// One line for the status area.
+    pub fn summary(&self) -> String {
+        match self {
+            State::NotStarted => "Analysis: not started".into(),
+            State::Queued => "Analysis: starting …".into(),
+            State::Running(s) => format!("Analysis: {} …", s.name()),
+            State::Done(scene, t) => {
+                let faces = scene.faces.as_ref().map_or(0, |f| f.faces.len());
+                let people = scene.poses.as_ref().map_or(0, |p| p.people.len());
+                let how = if t.cached {
+                    "from cache".to_owned()
+                } else {
+                    format!(
+                        "{:.1} s + {:.1} s loading models",
+                        t.seconds, t.load_seconds
+                    )
+                };
+                let failed = scene.failures.len();
+                let failed = if failed == 0 {
+                    String::new()
+                } else {
+                    format!(", {failed} stage(s) failed")
+                };
+                format!("Analysis: {faces} face(s), {people} person(s) ({how}){failed}")
+            }
+            State::Unavailable(why) => format!("Analysis unavailable: {why}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Update {
+    Stage {
+        index: usize,
+        path: PathBuf,
+        stage: Stage,
+    },
+    Done {
+        index: usize,
+        path: PathBuf,
+        state: State,
+    },
+}
+
+struct Request {
+    index: usize,
+    path: PathBuf,
+    image: Arc<ImageF32>,
+    cancel: CancelToken,
+}
+
+/// The analysis worker.
+pub struct Analyst {
+    tx: mpsc::Sender<Request>,
+    pub rx: mpsc::Receiver<Update>,
+    current: Mutex<Option<CancelToken>>,
+}
+
+impl std::fmt::Debug for Analyst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Analyst")
+    }
+}
+
+/// `models/manifest.toml` in the current folder, the executable's folder, or
+/// one of their parents (a dev build runs from `target/release`).
+pub fn find_manifest() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    [cwd, exe]
+        .into_iter()
+        .flatten()
+        .flat_map(|d| d.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+        .map(|d| d.join(MANIFEST_REL))
+        .find(|p| p.is_file())
+}
+
+/// The analysis cache folder: `EVITA_ANALYSIS_CACHE`, else the platform's
+/// per-user cache folder (`%LOCALAPPDATA%\\Evita\\analysis`,
+/// `$XDG_CACHE_HOME/evita/analysis`).
+pub fn cache_dir() -> Option<PathBuf> {
+    // Tests and gate missions never touch the user's cache: a fresh folder
+    // per test process, so every mission computes its analysis.
+    #[cfg(test)]
+    {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        return Some(
+            DIR.get_or_init(|| {
+                let d = std::env::temp_dir()
+                    .join(format!("evita-analysis-test-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&d);
+                d
+            })
+            .clone(),
+        );
+    }
+    #[cfg_attr(test, allow(unreachable_code))]
+    if let Some(d) = std::env::var_os("EVITA_ANALYSIS_CACHE") {
+        return Some(d.into());
+    }
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Evita").join("analysis"))
+    } else if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        Some(PathBuf::from(d).join("evita").join("analysis"))
+    } else {
+        std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".cache/evita/analysis"))
+    }
+}
+
+struct Engine {
+    runner: Runner,
+    store: ModelStore,
+    cache: Option<AnalysisCache>,
+}
+
+fn engine() -> Result<Engine, String> {
+    let manifest_path = find_manifest()
+        .ok_or_else(|| format!("no model manifest ({MANIFEST_REL}) next to the app"))?;
+    let manifest = Manifest::load(&manifest_path).map_err(|e| e.to_string())?;
+    let models = manifest_path
+        .parent()
+        .expect("a file has a parent")
+        .join("cache");
+    let store = ModelStore::new(manifest, models);
+    let runner = Runner::from_env().map_err(|e| e.to_string())?;
+    let cache = cache_dir().and_then(|d| match AnalysisCache::open(&d) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            privacy::log(&format!("analysis cache unavailable: {e}"));
+            None
+        }
+    });
+    Ok(Engine {
+        runner,
+        store,
+        cache,
+    })
+}
+
+impl Analyst {
+    pub fn new(repaint: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel::<Request>();
+        let (utx, urx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("evita-analysis".into())
+            .spawn(move || worker(&rx, &utx, &repaint))
+            .expect("spawn analysis thread");
+        Self {
+            tx,
+            rx: urx,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// Analyse this photo next; cancels the run in progress.
+    pub fn request(&self, index: usize, path: PathBuf, image: Arc<ImageF32>) {
+        let cancel = CancelToken::default();
+        if let Some(old) = self
+            .current
+            .lock()
+            .expect("analysis lock")
+            .replace(cancel.clone())
+        {
+            old.cancel();
+        }
+        let _ = self.tx.send(Request {
+            index,
+            path,
+            image,
+            cancel,
+        });
+    }
+}
+
+fn worker(rx: &mpsc::Receiver<Request>, tx: &mpsc::Sender<Update>, repaint: &egui::Context) {
+    let mut ready: Option<Result<Engine, String>> = None;
+    while let Ok(mut req) = rx.recv() {
+        // Only the newest request matters: the others were cancelled.
+        while let Ok(newer) = rx.try_recv() {
+            req = newer;
+        }
+        if req.cancel.is_cancelled() {
+            continue;
+        }
+        let e = ready.get_or_insert_with(|| {
+            let e = engine();
+            if let Err(why) = &e {
+                privacy::log(&format!("analysis unavailable: {why}"));
+            }
+            e
+        });
+        let state = match e {
+            Err(why) => State::Unavailable(why.clone()),
+            Ok(e) => run(e, &req, tx, repaint),
+        };
+        if req.cancel.is_cancelled() {
+            continue;
+        }
+        let _ = tx.send(Update::Done {
+            index: req.index,
+            path: req.path,
+            state,
+        });
+        repaint.request_repaint();
+    }
+}
+
+fn run(e: &Engine, req: &Request, tx: &mpsc::Sender<Update>, repaint: &egui::Context) -> State {
+    let t = Instant::now();
+    let bytes = match std::fs::read(&req.path) {
+        Ok(b) => b,
+        Err(err) => return State::Unavailable(format!("could not read the photo: {}", err.kind())),
+    };
+    let id = ImageId::of_bytes(&bytes);
+    drop(bytes);
+    let photo = Photo {
+        id: &id,
+        image: &req.image,
+    };
+    let report = evita_vision::analyze_scenes(
+        &e.runner,
+        &e.store,
+        e.cache.as_ref(),
+        &[photo],
+        &req.cancel,
+        |stage| {
+            let _ = tx.send(Update::Stage {
+                index: req.index,
+                path: req.path.clone(),
+                stage,
+            });
+            repaint.request_repaint();
+        },
+    );
+    let scene = report.scenes.into_iter().next().unwrap_or_default();
+    let timing = Timing {
+        seconds: scene.seconds(),
+        load_seconds: report.loads.iter().map(|l| l.seconds).sum(),
+        cached: !scene.runs.is_empty()
+            && scene
+                .runs
+                .iter()
+                .all(|r| r.source == evita_vision::Source::Cache),
+    };
+    let backends: Vec<&str> = report
+        .loads
+        .iter()
+        .flat_map(|l| l.backends.iter().copied())
+        .collect();
+    privacy::log(&format!(
+        "analysed {} in {:.2}s (models {:.2}s on {backends:?}, total {:.2}s); failures: {}",
+        id.as_str().get(..12).unwrap_or(""),
+        timing.seconds,
+        timing.load_seconds,
+        t.elapsed().as_secs_f64(),
+        scene
+            .failures
+            .iter()
+            .map(|(s, why)| format!("{}: {why}", s.name()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ));
+    State::Done(Arc::new(scene), timing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_repo_manifest_is_found_from_the_crate_folder() {
+        // Tests run in crates/evita-app; the manifest is two folders up.
+        let m = find_manifest().expect("manifest found");
+        assert!(m.ends_with("models/manifest.toml"));
+    }
+
+    #[test]
+    fn summaries_are_one_line() {
+        let done = State::Done(
+            Arc::new(Scene::default()),
+            Timing {
+                seconds: 1.234,
+                load_seconds: 2.0,
+                cached: false,
+            },
+        );
+        for s in [
+            State::NotStarted,
+            State::Queued,
+            State::Running(Stage::Matte),
+            done,
+            State::Unavailable("no models".into()),
+        ] {
+            let t = s.summary();
+            assert!(!t.contains('\n'), "{t}");
+            assert!(t.starts_with("Analysis"), "{t}");
+        }
+    }
+}

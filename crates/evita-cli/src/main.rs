@@ -1,6 +1,7 @@
 //! `evita` — headless command line. `analyze` and `bench` land in M3.
 #![forbid(unsafe_code)]
 
+mod analyze;
 mod apply;
 
 use anyhow::{Result, bail};
@@ -37,6 +38,11 @@ enum Command {
     ///
     /// Example: evita apply photos/*.jpg -o out --exposure 0.5 --format png
     Apply(apply::ApplyArgs),
+    /// Run scene analysis (faces, landmarks, parsing, matte, pose) and print
+    /// timings as tab-separated lines, without file names.
+    ///
+    /// Example: evita analyze photos/*.jpg --backend directml
+    Analyze(analyze::AnalyzeArgs),
 }
 
 /// Picks the manifest: an explicit path wins; otherwise the first existing
@@ -83,6 +89,17 @@ fn main() -> Result<()> {
             }
         }
         Command::Apply(args) => apply::run(args)?,
+        Command::Analyze(args) => {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let path = resolve_manifest(
+                args.manifest.clone(),
+                &std::env::current_dir()?,
+                exe_dir.as_deref(),
+            )?;
+            analyze::run(args, path)?;
+        }
         Command::Models { manifest } => {
             let exe_dir = std::env::current_exe()
                 .ok()

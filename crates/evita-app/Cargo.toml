@@ -11,6 +11,7 @@ publish.workspace = true
 evita-core.workspace = true
 evita-gpu.workspace = true
 evita-io.workspace = true
+evita-ml.workspace = true
 evita-vision.workspace = true
 evita-effects.workspace = true
 eframe.workspace = true

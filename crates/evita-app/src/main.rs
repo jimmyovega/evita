@@ -3,12 +3,14 @@
 //! `evita-app [photos or folders…]` opens them in the filmstrip.
 #![forbid(unsafe_code)]
 
+mod analysis;
 mod app;
 mod edits;
 mod export;
 mod layout;
 mod logging;
 mod masks;
+mod overlay;
 mod photo;
 mod preview;
 mod privacy;
@@ -18,8 +20,6 @@ mod view;
 use evita_gpu::wgpu;
 use std::sync::Arc;
 
-// Linked so the dependency graph stays exercised; analysis arrives in M3.
-use evita_vision as _;
 // Only here to choose winit features (see Cargo.toml).
 use winit as _;
 

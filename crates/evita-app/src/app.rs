@@ -1,7 +1,10 @@
 //! The editor window: canvas, panels, filmstrip, shortcuts.
 
 use crate::{
-    export, masks, photo,
+    analysis::{self, Analyst},
+    export, masks, overlay,
+    overlay::Overlays,
+    photo,
     photo::{Job, Loaded, Loader, Photo, Status},
     preview::{Preview, Shared},
     privacy,
@@ -105,7 +108,18 @@ pub struct EditorApp {
     probe: Probe,
     /// Last `pixels_per_point` seen, so a scale change is logged once.
     last_ppp: Option<f32>,
+    analyst: Analyst,
+    pub(crate) overlays: Overlays,
+    /// The matte and region overlay texture, keyed by photo, result and
+    /// toggles.
+    overlay_tex: Option<(OverlayKey, Option<egui::TextureHandle>)>,
 }
+
+type OverlayKey = (
+    usize,
+    usize,
+    (bool, [bool; evita_vision::Region::ALL.len()]),
+);
 
 impl std::fmt::Debug for EditorApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,6 +186,9 @@ impl EditorApp {
             report: None,
             probe: Probe::default(),
             last_ppp: None,
+            analyst: Analyst::new(cc.egui_ctx.clone()),
+            overlays: Overlays::default(),
+            overlay_tex: None,
         };
         app.add_paths(files);
         app
@@ -261,7 +278,22 @@ impl EditorApp {
                     if let Some(old) = self.current.take() {
                         old.preview.free();
                     }
-                    let preview = Preview::new(sh, r, &loaded.proxy, dims);
+                    let mut preview = Preview::new(sh, r, &loaded.proxy, dims);
+                    // Analyse once per session; a reopened photo reuses it.
+                    match &p.analysis {
+                        analysis::State::Done(scene, _) => {
+                            preview.set_ai(Arc::new(scene.masks()));
+                        }
+                        analysis::State::Unavailable(_) => {}
+                        _ => {
+                            p.analysis = analysis::State::Queued;
+                            self.analyst.request(
+                                done.index,
+                                p.path.clone(),
+                                Arc::clone(&loaded.full),
+                            );
+                        }
+                    }
                     self.current = Some(Current {
                         index: done.index,
                         loaded,
@@ -279,6 +311,24 @@ impl EditorApp {
                     p.status = Status::Failed(e);
                 }
             }
+        }
+        while let Ok(u) = self.analyst.rx.try_recv() {
+            let (index, path, state) = match u {
+                analysis::Update::Stage { index, path, stage } => {
+                    (index, path, analysis::State::Running(stage))
+                }
+                analysis::Update::Done { index, path, state } => (index, path, state),
+            };
+            let Some(p) = self.photos.get_mut(index).filter(|p| p.path == path) else {
+                continue;
+            };
+            if let analysis::State::Done(scene, _) = &state
+                && let Some(cur) = self.current.as_mut().filter(|c| c.index == index)
+            {
+                cur.preview.set_ai(Arc::new(scene.masks()));
+                self.needs_render = true;
+            }
+            p.analysis = state;
         }
         if let Some(rx) = &self.export_rx
             && let Ok(f) = rx.try_recv()
@@ -693,6 +743,11 @@ impl EditorApp {
         for _ in 0..redo_n {
             self.redo();
         }
+
+        // Debug views of the analysis, below the editing controls (#106).
+        ui.add_space(8.0);
+        let i = self.current.as_ref().map_or(i, |c| c.index);
+        overlay::panel(ui, &mut self.overlays, &self.photos[i].analysis);
     }
 
     fn filmstrip(&mut self, ui: &mut egui::Ui) {
@@ -942,6 +997,34 @@ impl EditorApp {
                 egui::FontId::proportional(13.0),
                 Color32::WHITE,
             );
+        }
+        // ---- analysis overlays (#106) ----
+        if let Some(scene) = self.photos[cur.index].analysis.scene() {
+            if self.overlays.any_mask() {
+                let key: OverlayKey = (
+                    cur.index,
+                    Arc::as_ptr(scene) as usize,
+                    self.overlays.mask_key(),
+                );
+                if self.overlay_tex.as_ref().is_none_or(|(k, _)| *k != key) {
+                    let t = Instant::now();
+                    let tex =
+                        overlay::mask_image(scene, &self.overlays, cur.preview.w, cur.preview.h)
+                            .map(|img| {
+                                ui.ctx().load_texture(
+                                    "analysis-overlay",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                    log::debug!("overlay mask in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+                    self.overlay_tex = Some((key, tex));
+                }
+                if let Some((_, Some(t))) = &self.overlay_tex {
+                    painter.image(t.id(), img_rect, uv, Color32::WHITE);
+                }
+            }
+            overlay::draw(&painter, &self.view, canvas, scene, &self.overlays);
         }
         if brushing && let Some(hp) = hover.filter(|p| canvas.contains(*p)) {
             let r = self.brush.size / 2.0 * self.view.zoom;

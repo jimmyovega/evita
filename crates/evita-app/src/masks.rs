@@ -36,10 +36,10 @@ impl Outcome {
 pub fn ai_missing_reason(s: AiSource) -> &'static str {
     match s {
         AiSource::Subject | AiSource::Background => {
-            "Not computed yet: subject and background masks come with scene analysis (#83). Until then this source is empty."
+            "Not computed yet: subject and background come from the matte in scene analysis (see Analysis below). Until then this source is empty."
         }
         AiSource::Skin => {
-            "Not computed yet: the skin mask comes with face parsing (#103). Until then this source is empty."
+            "Not computed yet, or no face found: the skin mask comes from face parsing in scene analysis (see Analysis below). Until then this source is empty."
         }
     }
 }

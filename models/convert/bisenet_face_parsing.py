@@ -2,9 +2,12 @@
 
 The weights are trained on CelebAMask-HQ (non-commercial research and
 education), so Evita never publishes them or the converted file
-(ADR-0004, `hosting = "convert"`). Each machine converts its own copy:
+(ADR-0004, `hosting = "convert"`). Each machine converts its own copy.
+`evita-models` (release zips) and `cargo xtask fetch-models` (source) do all
+of this automatically when Python 3.9-3.12 is installed. By hand:
 
-    cargo xtask fetch-models          # downloads and checks the checkpoint
+    # download the manifest's `url` for this model to
+    # models/cache/upstream/bisenet_face_parsing.src, then:
     python -m venv .venv-convert
     .venv-convert/Scripts/pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
     .venv-convert/Scripts/pip install onnx==1.16.2 onnxruntime==1.20.1 numpy

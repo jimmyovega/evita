@@ -179,11 +179,66 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
 }
 
-/// Shown when the `models/cache` folder next to the app holds no models.
-pub const NOT_INSTALLED: &str = "the AI models aren't installed. Put the model files in the \
-     models/cache folder next to evita-app (copy one from another install, or run \
-     `cargo xtask fetch-models` in a source checkout), then restart Evita. Editing works \
-     without them.";
+/// Shown when no AI model is found, locally or in the shared folder.
+pub const NOT_INSTALLED: &str = "the AI models aren't installed. Choose Help > Install AI \
+     models… (or run evita-models next to evita-app). They go in one folder that every \
+     Evita release uses, so this is needed once. Editing works without them.";
+
+/// Help > Install AI models…: start `evita-models` (next to this program) in
+/// its own terminal window. The editor itself never downloads anything: it
+/// has no network code (#41); the installer is a separate program.
+pub fn launch_installer() -> Result<(), String> {
+    let name = if cfg!(windows) {
+        "evita-models.exe"
+    } else {
+        "evita-models"
+    };
+    let tool = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            format!(
+                "{name} isn't next to evita-app. Download the full release zip, which includes it."
+            )
+        })?;
+    privacy::log("starting the model installer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        std::process::Command::new(&tool)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("couldn't start {name}: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        // A terminal so the progress is visible: the desktop's choice
+        // (xdg-terminal-exec, as on Omarchy), then $TERMINAL.
+        let mut tried = Vec::new();
+        let terminals = ["xdg-terminal-exec".to_owned()]
+            .into_iter()
+            .chain(std::env::var("TERMINAL").ok().filter(|t| !t.is_empty()));
+        for t in terminals {
+            let spawned = if t == "xdg-terminal-exec" {
+                std::process::Command::new(&t).arg(&tool).spawn()
+            } else {
+                std::process::Command::new(&t).arg("-e").arg(&tool).spawn()
+            };
+            match spawned {
+                Ok(_) => return Ok(()),
+                Err(_) => tried.push(t),
+            }
+        }
+        Err(format!(
+            "no terminal found to run {name} in (tried {}). Run it from a terminal: {}",
+            tried.join(", "),
+            tool.display()
+        ))
+    }
+}
 
 fn check_models(store: &ModelStore) -> Result<(), String> {
     let missing = evita_vision::missing_models(store);
@@ -210,7 +265,7 @@ fn engine() -> Result<Engine, String> {
         .parent()
         .expect("a file has a parent")
         .join("cache");
-    let store = ModelStore::new(manifest, models);
+    let store = ModelStore::with_shared(manifest, models);
     // No models at all (a release zip ships none, ADR-0004): one message that
     // says what to do, instead of five per-stage failures. Some missing:
     // analysis runs and the panel names the stages without a model.
@@ -278,6 +333,11 @@ fn worker(rx: &mpsc::Receiver<Request>, tx: &mpsc::Sender<Update>, repaint: &egu
         }
         if req.cancel.is_cancelled() {
             continue;
+        }
+        // A failed start (no models yet) is retried on the next photo, so
+        // models installed while the editor is open are picked up.
+        if matches!(ready, Some(Err(_))) {
+            ready = None;
         }
         let e = ready.get_or_insert_with(|| {
             let e = engine();
@@ -396,7 +456,7 @@ mod tests {
         let line = State::Unavailable(why).summary();
         assert!(line.starts_with("Analysis unavailable: the AI models aren't installed"));
         assert!(
-            line.contains("models/cache") && line.contains("restart"),
+            line.contains("Install AI models") && line.contains("evita-models"),
             "{line}"
         );
         assert!(!line.contains('\n'), "{line}");

@@ -5,11 +5,14 @@
 use anyhow::{Context, Result, bail};
 use std::{collections::BTreeSet, path::Path, process::Command};
 
-/// Shipped binaries whose dependency trees are checked.
+/// Shipped binaries whose dependency trees are checked. `evita-models` ships
+/// too but is the one program meant to download (the model installer); it is
+/// listed in [`NETWORK`] so the app and CLI can never depend on it.
 const SHIPPED: &[&str] = &["evita-app", "evita-cli"];
 
 /// Crates that exist to talk to the network.
 const NETWORK: &[&str] = &[
+    "evita-models",
     "reqwest",
     "hyper",
     "hyper-util",

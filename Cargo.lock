@@ -1537,6 +1537,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "evita-models"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "evita-ml",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "evita-vision"
 version = "0.0.1"
 dependencies = [
@@ -5712,6 +5721,7 @@ dependencies = [
  "evita-core",
  "evita-io",
  "evita-ml",
+ "evita-models",
  "serde",
  "serde_json",
  "sha2",

@@ -45,3 +45,10 @@ Choices that follow:
 - CI never converts: `cargo xtask fetch-models --skip-convert` leaves `convert` models out, and their tests skip without them. Their checks run locally, on each machine.
 - CI runs `fetch-models`: `upstream` downloads hit third-party hosts from public CI. That's acceptable, since only public files are fetched and no credentials are sent.
 - Changing a model's `redistribute` from `false` to `true` needs a recorded reason in the manifest comment and the PR.
+
+## Addendum 2026-12-18: installing on each computer (user decision)
+Release zips ship no models. Each computer installs its own, once, with the `evita-models` program shipped in every release zip (also Help > Install AI models… in the editor, which only launches it). It does what `cargo xtask fetch-models` does (both use the `evita-models` crate): downloads each `ready` model, runs the `convert` conversions, and checks every SHA-256 pin.
+
+- Models go to **one shared per-user folder** that every release reads: `%LOCALAPPDATA%\Evita\models` on Windows, `$XDG_DATA_HOME/evita/models` (`~/.local/share/evita/models`) on Linux, or `EVITA_MODELS_DIR`. Each file sits under `<name>/<first 16 hex of its sha256>/`, so releases that pin different versions of a model share the folder without overwriting each other. A `models/cache` folder next to the manifest (a source checkout, or a copied one) is checked first.
+- `convert` models need Python 3.9–3.12 on the machine. `evita-models` creates a temporary environment, installs the pinned packages (`evita_models::TORCH` and `CONVERT_PACKAGES`, kept in step with each converter's instructions by a test), converts, checks the result against `sha256`, and removes the environment.
+- The editor and CLI stay offline (T7): `cargo xtask check-offline` fails if either depends on `evita-models` or on any network crate.

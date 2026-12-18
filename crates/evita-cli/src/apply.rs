@@ -260,7 +260,7 @@ impl Analysis {
             .join("cache");
         Ok(Self {
             runner: Runner::preferred()?,
-            store: ModelStore::new(m, models),
+            store: ModelStore::with_shared(m, models),
         })
     }
 

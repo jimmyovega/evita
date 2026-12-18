@@ -22,7 +22,9 @@ pub enum ModelError {
     Unknown(String),
     #[error("model `{0}` is still planned (no published file or checksum yet)")]
     NotReady(String),
-    #[error("model `{name}` is missing at {path}; {FIX}")]
+    // What to do comes first: the app shortens long reasons, and the path is
+    // the part that can go (v0.3.0-explore cut off everything after it).
+    #[error("model `{name}` is not installed; {FIX} (expected at {path})")]
     Missing { name: String, path: PathBuf },
     #[error("reading model `{name}` at {path}")]
     Io {

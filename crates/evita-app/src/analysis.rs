@@ -179,6 +179,23 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
 }
 
+/// Shown when the `models/cache` folder next to the app holds no models.
+pub const NOT_INSTALLED: &str = "the AI models aren't installed. Put the model files in the \
+     models/cache folder next to evita-app (copy one from another install, or run \
+     `cargo xtask fetch-models` in a source checkout), then restart Evita. Editing works \
+     without them.";
+
+fn check_models(store: &ModelStore) -> Result<(), String> {
+    let missing = evita_vision::missing_models(store);
+    if missing.len() == evita_vision::SCENE_MODELS.len() {
+        return Err(NOT_INSTALLED.to_owned());
+    }
+    if !missing.is_empty() {
+        privacy::log(&format!("models not installed: {}", missing.join(", ")));
+    }
+    Ok(())
+}
+
 struct Engine {
     runner: Runner,
     store: ModelStore,
@@ -194,6 +211,10 @@ fn engine() -> Result<Engine, String> {
         .expect("a file has a parent")
         .join("cache");
     let store = ModelStore::new(manifest, models);
+    // No models at all (a release zip ships none, ADR-0004): one message that
+    // says what to do, instead of five per-stage failures. Some missing:
+    // analysis runs and the panel names the stages without a model.
+    check_models(&store)?;
     // DirectML on Windows unless EVITA_BACKEND says otherwise (M3 gate: the
     // editor analysed on the CPU while gate-smoke measured DirectML).
     let runner = Runner::preferred().map_err(|e| e.to_string())?;
@@ -308,10 +329,11 @@ fn run(e: &Engine, req: &Request, tx: &mpsc::Sender<Update>, repaint: &egui::Con
             repaint.request_repaint();
         },
     );
+    let load_seconds = report.load_seconds();
     let scene = report.scenes.into_iter().next().unwrap_or_default();
     let timing = Timing {
         seconds: scene.seconds(),
-        load_seconds: report.loads.iter().map(|l| l.seconds).sum(),
+        load_seconds,
         cached: !scene.runs.is_empty()
             && scene
                 .runs
@@ -361,6 +383,36 @@ mod tests {
         // Tests run in crates/evita-app; the manifest is two folders up.
         let m = find_manifest().expect("manifest found");
         assert!(m.ends_with("models/manifest.toml"));
+    }
+
+    /// v0.3.0-explore without models: five truncated per-stage errors and
+    /// "-0.0 s". Now one message that says what to do, and no negative zero.
+    #[test]
+    fn no_models_gives_one_message_that_says_what_to_do() {
+        let manifest = find_manifest().expect("manifest found");
+        let empty = std::env::temp_dir().join(format!("evita-no-models-{}", std::process::id()));
+        let store = ModelStore::new(Manifest::load(&manifest).unwrap(), &empty);
+        let why = check_models(&store).expect_err("no models installed");
+        let line = State::Unavailable(why).summary();
+        assert!(line.starts_with("Analysis unavailable: the AI models aren't installed"));
+        assert!(
+            line.contains("models/cache") && line.contains("restart"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
+
+        let scene = Scene::default();
+        let done = State::Done(
+            Arc::new(Scene::default()),
+            Timing {
+                seconds: scene.seconds(),
+                load_seconds: evita_vision::SceneReport::default().load_seconds(),
+                cached: false,
+            },
+        );
+        let line = done.summary();
+        assert!(line.contains("(0.0 s + 0.0 s loading models)"), "{line}");
+        assert!(!line.contains("-0.0"), "{line}");
     }
 
     #[test]

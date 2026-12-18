@@ -86,7 +86,7 @@ impl Scene {
 
     /// Analysis time for this photo, model loading excluded.
     pub fn seconds(&self) -> f64 {
-        self.runs.iter().map(|r| r.seconds).sum()
+        add_up(self.runs.iter().map(|r| r.seconds))
     }
 }
 
@@ -110,8 +110,32 @@ pub struct SceneReport {
 
 impl SceneReport {
     pub fn load_seconds(&self) -> f64 {
-        self.loads.iter().map(|l| l.seconds).sum()
+        add_up(self.loads.iter().map(|l| l.seconds))
     }
+}
+
+/// Sum of seconds that is `0.0`, not `-0.0`, when nothing ran: `f64`'s `Sum`
+/// starts from `-0.0`, which the editor showed as "-0.0 s" (v0.3.0-explore).
+fn add_up(secs: impl Iterator<Item = f64>) -> f64 {
+    secs.fold(0.0, |a, b| a + b)
+}
+
+/// Every model the scene analysis uses, in stage order.
+pub const SCENE_MODELS: [&str; 5] = [
+    crate::face::YUNET_MODEL,
+    crate::landmarks::LANDMARKER_MODEL,
+    crate::parsing::PARSING_MODEL,
+    crate::matte::MATTE_MODEL,
+    crate::pose::POSE_MODEL,
+];
+
+/// The scene models whose file isn't in the store's cache folder. Checks
+/// presence only; [`ModelStore::load`] still verifies the hash.
+pub fn missing_models(store: &ModelStore) -> Vec<&'static str> {
+    SCENE_MODELS
+        .into_iter()
+        .filter(|m| !store.path_of(m).is_ok_and(|p| p.is_file()))
+        .collect()
 }
 
 /// Short, user-facing reason a stage has no result.
@@ -342,6 +366,30 @@ mod tests {
         assert!(r.chars().count() <= 161);
         assert!(r.ends_with('…'));
         assert_eq!(reason(&AnalyzeError::Cancelled), "cancelled");
+    }
+
+    #[test]
+    fn nothing_ran_is_zero_not_negative_zero() {
+        assert!(Scene::default().seconds().is_sign_positive());
+        assert!(SceneReport::default().load_seconds().is_sign_positive());
+        assert_eq!(format!("{:.1}", Scene::default().seconds()), "0.0");
+    }
+
+    #[test]
+    fn missing_models_lists_what_the_folder_lacks() {
+        let manifest =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/manifest.toml");
+        let manifest = evita_ml::Manifest::load(&manifest).unwrap();
+        let dir = std::env::temp_dir().join(format!("evita-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ModelStore::new(manifest, &dir);
+        assert_eq!(missing_models(&store), SCENE_MODELS);
+        // Presence only: a placeholder counts as installed here; `load`
+        // still rejects it on the hash.
+        std::fs::write(store.path_of(crate::face::YUNET_MODEL).unwrap(), b"x").unwrap();
+        assert_eq!(missing_models(&store), &SCENE_MODELS[1..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

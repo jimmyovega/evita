@@ -51,4 +51,7 @@ pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{
     AnalyzeError, Analyzed, Analyzer, BatchReport, CancelToken, Photo, RunCtx, Runner, Source,
 };
-pub use scene::{MIN_PRESENCE, Scene, SceneReport, Stage, StageLoad, StageRun, analyze_scenes};
+pub use scene::{
+    MIN_PRESENCE, SCENE_MODELS, Scene, SceneReport, Stage, StageLoad, StageRun, analyze_scenes,
+    missing_models,
+};

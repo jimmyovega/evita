@@ -229,6 +229,27 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
     Ok((w, h))
 }
 
+/// The embedded preview (a JPEG the camera rendered) and the EXIF
+/// orientation to apply to it; `None` if the file has none.
+pub(crate) fn preview(bytes: &[u8]) -> Result<Option<(DynamicImage, Orientation)>, DecodeError> {
+    guarded(|| {
+        let src = RawSource::new_from_slice(bytes);
+        let decoder = rawler::get_decoder(&src)?;
+        let params = RawDecodeParams::default();
+        let Some(img) = decoder.preview_image(&src, &params)? else {
+            return Ok(None);
+        };
+        let o = decoder
+            .raw_metadata(&src, &params)
+            .ok()
+            .and_then(|m| m.exif.orientation)
+            .and_then(|o| u8::try_from(o).ok())
+            .and_then(Orientation::from_exif)
+            .unwrap_or(Orientation::NoTransforms);
+        Ok(Some((img, o)))
+    })
+}
+
 /// Decode and develop a RAW file to linear-light RGBA (sRGB primaries).
 pub(crate) fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, DecodeError> {
     let (w, h) = dimensions(bytes)?;

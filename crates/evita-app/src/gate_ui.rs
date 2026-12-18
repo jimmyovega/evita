@@ -287,6 +287,51 @@ fn write_jpeg(path: &Path, img: &ImageF32, gps: bool) {
     std::fs::write(path, bytes).expect("write JPEG");
 }
 
+/// Index of the two 24 MP photos in [`switch_folder`].
+const BIG: [usize; 2] = [40, 41];
+
+/// #88: a 100-photo folder from the public fixtures (copied as they are,
+/// cycling), with two of them upscaled to 6000x4000 at [`BIG`]. `None`
+/// without `cargo xtask fetch-fixtures`.
+fn switch_folder(dir: &Path) -> Option<()> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/cache");
+    let mut jpgs: Vec<PathBuf> = std::fs::read_dir(src)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")))
+        .collect();
+    jpgs.sort();
+    if jpgs.is_empty() {
+        return None;
+    }
+    for i in 0..100 {
+        let from = &jpgs[i % jpgs.len()];
+        let to = dir.join(format!("p{i:03}.jpg"));
+        if BIG.contains(&i) {
+            let d = evita_io::decode_file(from, &Default::default()).ok()?;
+            write_jpeg(&to, &upscale(&d.image, 6000, 4000), false);
+        } else {
+            std::fs::copy(from, to).ok()?;
+        }
+    }
+    Some(())
+}
+
+/// Nearest-neighbour resize (only to make big test files).
+fn upscale(img: &ImageF32, w: u32, h: u32) -> ImageF32 {
+    let (sw, sh) = (img.width(), img.height());
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let sy = (u64::from(y) * u64::from(sh) / u64::from(h)) as u32;
+        for x in 0..w {
+            let sx = (u64::from(x) * u64::from(sw) / u64::from(w)) as u32;
+            px.extend_from_slice(&img.get(sx, sy));
+        }
+    }
+    ImageF32::from_raw(w, h, px).expect("valid size")
+}
+
 fn photos(dir: &Path, n: usize, w: u32, h: u32) -> Vec<PathBuf> {
     (0..n)
         .map(|i| {
@@ -708,6 +753,11 @@ fn gate_ui_big_folder() {
     run("big-folder", |dir| {
         let (folder, synthetic_n) = match std::env::var_os("EVITA_GATE_UI_PHOTOS") {
             Some(d) => (PathBuf::from(d), None),
+            // Release builds only (`cargo xtask gate-ui`): in a debug build
+            // encoding the 24 MP files alone takes minutes.
+            None if !cfg!(debug_assertions) && switch_folder(dir).is_some() => {
+                (dir.to_path_buf(), Some(0))
+            }
             None => {
                 let n = std::env::var("EVITA_GATE_UI_BIG")
                     .ok()
@@ -722,6 +772,44 @@ fn gate_ui_big_folder() {
         let first = open(&mut h, vec![folder])?;
         let n = h.state().photos.len();
         check!(n >= 2, "only {n} photos found");
+        // #88: open a 24 MP photo while thumbnails still load, go to another,
+        // then back to the first (now cached).
+        let mut speed = String::new();
+        if synthetic_n == Some(0) {
+            let loading = |a: &EditorApp| a.photos.iter().filter(|p| p.thumb.is_none()).count();
+            let pending = loading(h.state());
+            h.state_mut().select(BIG[0]);
+            let cold = wait(&mut h, "open a 24 MP photo", 60.0, |a| ready(a, BIG[0]))?;
+            h.state_mut().select(BIG[1]);
+            let cold2 = wait(&mut h, "open another 24 MP photo", 60.0, |a| {
+                ready(a, BIG[1])
+            })?;
+            h.state_mut().select(BIG[0]);
+            let warm = wait(&mut h, "reopen a cached photo", 60.0, |a| ready(a, BIG[0]))?;
+            check!(pending > 0, "all thumbnails were done before the click");
+            // Timing targets hold on a real GPU (a software adapter takes
+            // seconds to render); otherwise reported only.
+            let timed = h.state().gpu.as_ref().is_some_and(|g| !g.ctx.is_software());
+            if timed {
+                check!(
+                    warm <= 0.1,
+                    "a cached photo took {warm:.2} s to show (target 0.1 s)"
+                );
+            }
+            // The 0.6 s target is the RTX laptop's; other machines report it.
+            if timed && cfg!(windows) {
+                check!(
+                    cold <= 0.6,
+                    "a 24 MP photo took {cold:.2} s to show (target 0.6 s)"
+                );
+            }
+            speed = format!(
+                "; 24 MP click-to-preview {cold:.2} s / {cold2:.2} s with {pending} thumbnails pending, \
+                 cached {warm:.2} s"
+            );
+            h.state_mut().select(0);
+            wait(&mut h, "back to the first photo", 60.0, |a| ready(a, 0))?;
+        }
         let thumbs = wait(&mut h, "all thumbnails", 600.0, |a| {
             a.photos
                 .iter()
@@ -754,11 +842,11 @@ fn gate_ui_big_folder() {
         );
         Ok(format!(
             "{n} photos ({}), {failed} unreadable; first photo {first:.2} s; all thumbnails {thumbs:.1} s; \
-             switch median {:.2} s p95 {:.2} s over {steps}; filmstrip followed {followed}/{steps}",
-            if synthetic_n.is_some() {
-                "synthetic 800x533"
-            } else {
-                "--photos folder"
+             switch median {:.2} s p95 {:.2} s over {steps}; filmstrip followed {followed}/{steps}{speed}",
+            match synthetic_n {
+                Some(0) => "public fixtures, two at 24 MP",
+                Some(_) => "synthetic 800x533",
+                None => "--photos folder",
             },
             median(&mut switch),
             p95(&mut switch)

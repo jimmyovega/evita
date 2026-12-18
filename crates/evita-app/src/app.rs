@@ -5,7 +5,7 @@ use crate::{
     export, masks, overlay,
     overlay::Overlays,
     photo,
-    photo::{Job, Loaded, Loader, Photo, Status},
+    photo::{Job, Loaded, Loader, OpenCache, Output, Photo, Status},
     preview::{Preview, Shared},
     privacy,
     view::View,
@@ -73,7 +73,7 @@ struct Painting {
 #[derive(Debug)]
 struct Current {
     index: usize,
-    loaded: Loaded,
+    loaded: Arc<Loaded>,
     preview: Preview,
 }
 
@@ -82,6 +82,12 @@ pub struct EditorApp {
     gpu_note: String,
     proxy_px: u32,
     loader: Loader,
+    /// Recently opened photos (#88).
+    open_cache: OpenCache,
+    /// The photo being opened and when it was clicked (for the log).
+    opening: Option<(usize, std::time::Instant)>,
+    /// A cache hit waiting for the next frame to be shown.
+    from_cache: Option<(usize, Arc<Loaded>, [u32; 2])>,
     photos: Vec<Photo>,
     current: Option<Current>,
     selected: Option<usize>,
@@ -153,12 +159,17 @@ impl EditorApp {
             None => (None, "no GPU".into()),
         };
         privacy::log(&format!("GPU: {gpu_note}"));
+        let loader = Loader::new(cc.egui_ctx.clone());
+        privacy::log(&format!("decoders: {} threads", loader.threads));
         let proxy_px = proxy_size(gpu.as_deref());
         let mut app = Self {
             gpu,
             gpu_note,
             proxy_px,
-            loader: Loader::new(cc.egui_ctx.clone()),
+            loader,
+            open_cache: OpenCache::from_env(),
+            opening: None,
+            from_cache: None,
             photos: Vec::new(),
             current: None,
             selected: None,
@@ -228,16 +239,86 @@ impl EditorApp {
         self.reveal_selected = true;
         let p = &mut self.photos[index];
         p.status = Status::Loading;
+        self.opening = Some((index, std::time::Instant::now()));
+        self.status = format!("Opening {} …", p.name);
+        if let Some((loaded, dims)) = self.open_cache.get(&p.path) {
+            // Shown next frame (it needs the renderer); no decode.
+            self.from_cache = Some((index, loaded, dims));
+            return;
+        }
+        self.from_cache = None;
         self.loader.push(Job::Open {
             index,
             path: p.path.clone(),
             proxy_px: self.proxy_px,
         });
-        self.status = format!("Opening {} …", p.name);
+    }
+
+    /// Make `loaded` the current photo: preview, analysis, log line.
+    fn show(
+        &mut self,
+        index: usize,
+        loaded: Arc<Loaded>,
+        dims: [u32; 2],
+        renderer: Option<&mut egui_wgpu::Renderer>,
+        how: &str,
+    ) {
+        let Some(p) = self.photos.get_mut(index) else {
+            return;
+        };
+        if let Some((i, clicked)) = self.opening.take_if(|(i, _)| *i == index) {
+            debug_assert_eq!(i, index);
+            privacy::log(&format!(
+                "opened {} {}x{}: {how}, ready {:.2}s",
+                p.id,
+                dims[0],
+                dims[1],
+                clicked.elapsed().as_secs_f32()
+            ));
+        }
+        p.status = Status::Ready;
+        let (Some(sh), Some(r)) = (self.gpu.clone(), renderer) else {
+            self.error = Some("No GPU available: the editor needs one to preview.".into());
+            return;
+        };
+        if let Some(old) = self.current.take() {
+            old.preview.free();
+        }
+        let mut preview = Preview::new(sh, r, &loaded.proxy, dims);
+        // Analyse once per session; a reopened photo reuses it.
+        match &p.analysis {
+            analysis::State::Done(scene, _) => {
+                preview.set_ai(Arc::new(scene.masks()));
+            }
+            analysis::State::Unavailable(_) => {}
+            _ => {
+                p.analysis = analysis::State::Queued;
+                self.analyst
+                    .request(index, p.path.clone(), Arc::clone(&loaded.full));
+            }
+        }
+        self.status = format!("{} — {}×{}", p.name, dims[0], dims[1]);
+        self.current = Some(Current {
+            index,
+            loaded,
+            preview,
+        });
+        self.view.fit = true;
+        self.needs_render = true;
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context, renderer: Option<&mut egui_wgpu::Renderer>) {
         let mut renderer = renderer;
+        if let Some((index, loaded, dims)) = self.from_cache.take()
+            && self.selected == Some(index)
+        {
+            let how = format!(
+                "from cache ({} photos, {} MB)",
+                self.open_cache.len(),
+                self.open_cache.bytes() >> 20
+            );
+            self.show(index, loaded, dims, renderer.as_deref_mut(), &how);
+        }
         while let Ok(done) = self.loader.rx.try_recv() {
             let Some(p) = self
                 .photos
@@ -247,61 +328,32 @@ impl EditorApp {
                 continue;
             };
             match done.result {
-                Ok((loaded, thumb, dims)) => {
+                Ok((out, dims)) => {
                     p.dims = Some(dims);
-                    p.thumb = Some(ctx.load_texture(
-                        format!("thumb-{}", p.id),
-                        thumb,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                    if p.status != Status::Loading || loaded.is_none() {
-                        if p.status == Status::NotLoaded {
+                    let (thumb, loaded) = match out {
+                        Output::Opened(l, t) => (t, Some(l)),
+                        Output::Thumb(t) => (t, None),
+                    };
+                    // A thumbnail from the open replaces the fast one; a late
+                    // fast one never replaces an existing thumbnail.
+                    if loaded.is_some() || p.thumb.is_none() {
+                        p.thumb = Some(ctx.load_texture(
+                            format!("thumb-{}", p.id),
+                            thumb,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    let Some(loaded) = loaded else { continue };
+                    let path = p.path.clone();
+                    self.open_cache.put(path, Arc::clone(&loaded), dims);
+                    if self.selected != Some(done.index) || p.status != Status::Loading {
+                        if p.status == Status::Loading {
                             p.status = Status::NotLoaded;
                         }
                         continue;
                     }
-                    let loaded = loaded.expect("checked");
-                    privacy::log(&format!(
-                        "opened {} {}x{} in {:.2}s",
-                        p.id, dims[0], dims[1], done.seconds
-                    ));
-                    if self.selected != Some(done.index) {
-                        p.status = Status::NotLoaded;
-                        continue;
-                    }
-                    p.status = Status::Ready;
-                    let (Some(sh), Some(r)) = (self.gpu.clone(), renderer.as_deref_mut()) else {
-                        self.error =
-                            Some("No GPU available: the editor needs one to preview.".into());
-                        continue;
-                    };
-                    if let Some(old) = self.current.take() {
-                        old.preview.free();
-                    }
-                    let mut preview = Preview::new(sh, r, &loaded.proxy, dims);
-                    // Analyse once per session; a reopened photo reuses it.
-                    match &p.analysis {
-                        analysis::State::Done(scene, _) => {
-                            preview.set_ai(Arc::new(scene.masks()));
-                        }
-                        analysis::State::Unavailable(_) => {}
-                        _ => {
-                            p.analysis = analysis::State::Queued;
-                            self.analyst.request(
-                                done.index,
-                                p.path.clone(),
-                                Arc::clone(&loaded.full),
-                            );
-                        }
-                    }
-                    self.current = Some(Current {
-                        index: done.index,
-                        loaded,
-                        preview,
-                    });
-                    self.view.fit = true;
-                    self.needs_render = true;
-                    self.status = format!("{} — {}×{}", p.name, dims[0], dims[1]);
+                    let how = format!("wait {:.2}s, decode {:.2}s", done.wait, done.seconds);
+                    self.show(done.index, loaded, dims, renderer.as_deref_mut(), &how);
                 }
                 Err(e) => {
                     privacy::log(&format!("could not open {}: {e}", p.id));

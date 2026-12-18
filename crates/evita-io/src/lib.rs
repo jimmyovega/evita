@@ -22,10 +22,12 @@ use thiserror::Error;
 pub mod encode;
 pub mod exif;
 mod raw;
+pub mod thumb;
 
 pub use encode::{
     EncodeError, EncodeOptions, EncodeReport, ExifPolicy, OutFormat, encode, encode_file,
 };
+pub use thumb::{ThumbSource, Thumbnail, decode_thumbnail};
 
 /// Size limits applied before decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

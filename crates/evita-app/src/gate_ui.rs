@@ -1003,6 +1003,72 @@ fn screen_diff(h: &H, a: &(Vec<u8>, u32), b: &(Vec<u8>, u32), r: Rect) -> f64 {
     sum as f64 / n.max(1) as f64
 }
 
+/// Export the current photo and compare it, shrunk to the preview's size,
+/// with the preview (#83): mean |diff| over the image and over the matte's
+/// edge (alpha 0.1..0.9, hair), in 8-bit levels.
+fn preview_matches_export(
+    h: &mut H,
+    dir: &Path,
+    scene: &evita_vision::Scene,
+) -> Result<(f64, f64), String> {
+    // The mask tint is drawn into the preview; compare without it.
+    h.state_mut().show_mask = false;
+    h.state_mut().needs_render = true;
+    wait(h, "render without the mask tint", 30.0, |a| ready(a, 0))?;
+    let out = dir.join("export-ai.png");
+    let ctx = h.ctx.clone();
+    h.state_mut().export_to(&ctx, out.clone());
+    wait(h, "export", 120.0, |a| a.export_rx.is_none())?;
+    let full = evita_io::decode_file(&out, &Default::default())
+        .map_err(|e| e.to_string())?
+        .image;
+    let (px, w) = after_pixels(h);
+    let ph = (px.len() / 4) as u32 / w;
+    // Shrunk the way the preview proxy is made from the photo.
+    let small = crate::proxy::downscale(&full, w.max(ph));
+    if small.width() != w || small.height() != ph {
+        return Err(format!(
+            "export shrinks to {}x{}, preview is {w}x{ph}",
+            small.width(),
+            small.height()
+        ));
+    }
+    let matte = scene
+        .matte
+        .as_ref()
+        .map(|m| evita_vision::matte_mask(m, evita_core::mask::Frame::whole(w, ph)));
+    let enc = |v: f32| f64::from(evita_core::color::linear_to_srgb(v.clamp(0.0, 1.0))) * 255.0;
+    let (mut sum, mut n, mut esum, mut en) = (0.0, 0u64, 0.0, 0u64);
+    for y in 0..ph.min(small.height()) {
+        for x in 0..w.min(small.width()) {
+            let i = (y * w + x) as usize;
+            let e = small.get(x, y);
+            let d: f64 = (0..3)
+                .map(|c| (enc(e[c]) - f64::from(px[i * 4 + c])).abs())
+                .sum::<f64>()
+                / 3.0;
+            sum += d;
+            n += 1;
+            if matte.as_ref().is_some_and(|m| (0.1..0.9).contains(&m[i])) {
+                esum += d;
+                en += 1;
+            }
+        }
+    }
+    let (all, edge) = (sum / n.max(1) as f64, esum / en.max(1) as f64);
+    h.state_mut().show_mask = true;
+    h.state_mut().needs_render = true;
+    check!(
+        all < 3.0,
+        "preview and export differ by {all:.2}/255 on average"
+    );
+    check!(
+        en == 0 || edge < 6.0,
+        "preview and export differ by {edge:.2}/255 at the matte edge"
+    );
+    Ok((edge, all))
+}
+
 /// Step frames until a scroll animation has finished.
 fn settle(h: &mut H) {
     for _ in 0..30 {
@@ -1107,6 +1173,7 @@ fn gate_ui_analysis_overlay() {
             "Subject source available = {ai_subject}, matte = {}",
             scene.matte.is_some()
         );
+        let mut export_note = String::new();
         // Back to the top of the panel (the checkboxes scrolled it down).
         first(&h, "Add mask").scroll_to_me();
         settle(&mut h);
@@ -1124,6 +1191,8 @@ fn gate_ui_analysis_overlay() {
             h.state_mut().needs_render = true;
             set_exposure(&mut h, -1.0);
             wait(&mut h, "render the background mask", 30.0, |a| ready(a, 0))?;
+            let (edge, all) = preview_matches_export(&mut h, dir, &scene)?;
+            export_note = format!(", preview vs export {all:.1}/255 (matte edge {edge:.1})");
         } else {
             set_exposure(&mut h, 0.5);
             wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
@@ -1151,7 +1220,7 @@ fn gate_ui_analysis_overlay() {
         );
         let failed = scene.failures.len();
         Ok(format!(
-            "{source}: analysis {secs:.1} s after open ({:.2} s + {:.1} s models{}), {faces} face(s), {failed} stage(s) failed, overlays drawn: {}",
+            "{source}: analysis {secs:.1} s after open ({:.2} s + {:.1} s models{}), {faces} face(s), {failed} stage(s) failed, overlays drawn: {}{export_note}",
             timing.seconds,
             timing.load_seconds,
             if timing.cached { ", cached" } else { "" },

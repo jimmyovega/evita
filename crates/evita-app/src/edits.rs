@@ -6,8 +6,7 @@
 //! drag, one stroke or one layer action is one step in History.
 
 use evita_core::{
-    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskItem, MaskSource,
-    MaskSpec, Stroke,
+    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Stroke,
 };
 
 /// Effects the panels show, in render order within a target.
@@ -221,10 +220,8 @@ impl Edits {
         if let Some(m) = self.mask_mut(id)
             && m.sources.len() < evita_core::layer::MAX_MASK_SOURCES
         {
-            m.sources.push(MaskItem {
-                combine,
-                source: MaskSource::Ai(source),
-            });
+            // Below the brush, so painting and erasing act on it (#83).
+            m.add_ai(source, combine);
         }
     }
 

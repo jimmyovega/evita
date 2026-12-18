@@ -240,3 +240,83 @@ fn one_bad_input_does_not_stop_the_rest() {
     assert!(d.join("out/good.jpg").is_file());
     assert!(!d.join("out/bad.jpg").exists());
 }
+
+/// A preset that darkens the background only (#83): one layer whose mask is
+/// the AI Background source.
+const BACKGROUND_PRESET: &str = r#"{"version":2,"name":"bg","ops":[],"layers":[{"id":1,"name":"Background","mask":{"sources":[{"combine":"add","source":{"ai":"background"}}]},"ops":[{"effect":"exposure","params":{"ev":-1}}]}]}"#;
+
+/// Without models, a preset with AI masks fails clearly and writes nothing,
+/// rather than exporting with empty masks.
+#[test]
+fn ai_masks_without_models_fail_clearly() {
+    let d = temp("ai-no-models");
+    grey_png(&d.join("a.png"));
+    fs::write(d.join("bg.json"), BACKGROUND_PRESET).unwrap();
+    // The temp folder has no models/manifest.toml; the test binary's folder
+    // neither.
+    let out = evita(&d, &["a.png", "-o", "out", "--preset", "bg.json", "--cpu"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("AI masks"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!d.join("out/a.jpg").exists());
+}
+
+/// With the models and the public fixtures: the background gets darker by a
+/// stop, the face doesn't change. Skipped when either is missing.
+#[test]
+fn background_preset_darkens_only_the_background() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let photo = root.join("tests/fixtures/cache/face-portrait-unsplash.jpg");
+    let has_matte = fs::read_dir(root.join("models/cache")).is_ok_and(|mut d| {
+        d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().contains("modnet")))
+    });
+    if !photo.is_file() || !has_matte {
+        eprintln!("skipped: needs `cargo xtask fetch-fixtures` and `fetch-models`");
+        return;
+    }
+    let d = temp("ai-background");
+    fs::write(d.join("bg.json"), BACKGROUND_PRESET).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_evita"))
+        .arg("apply")
+        .arg(&photo)
+        .args(["-o"])
+        .arg(d.join("out"))
+        .args(["--preset"])
+        .arg(d.join("bg.json"))
+        .args(["--cpu", "--format", "png"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let before = decode_file(&photo, &DecodeLimits::default()).unwrap().image;
+    let after = decode_file(
+        &d.join("out/face-portrait-unsplash.png"),
+        &DecodeLimits::default(),
+    )
+    .unwrap()
+    .image;
+    let (w, h) = (before.width(), before.height());
+    let ratio = |x: u32, y: u32| {
+        let (a, b) = (before.get(x, y), after.get(x, y));
+        (a[0] + a[1] + a[2]) / (b[0] + b[1] + b[2]).max(1e-6) * 0.5
+    };
+    // Top corners are backdrop: about one stop darker (ratio ~1 after the
+    // 0.5 factor). The face centre stays within a few per cent.
+    for (x, y) in [(w / 50, h / 50), (w - w / 50, h / 50)] {
+        let r = ratio(x, y);
+        assert!(
+            (r - 1.0).abs() < 0.1,
+            "corner ({x}, {y}): before/after {:.3}",
+            r * 2.0
+        );
+    }
+    let r = ratio(w / 2, h / 2) * 2.0;
+    assert!(
+        (r - 1.0).abs() < 0.05,
+        "face centre changed: before/after {r:.3}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}

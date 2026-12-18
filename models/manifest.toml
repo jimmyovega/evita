@@ -71,8 +71,10 @@ milestone = "M3"
 source = "https://github.com/IDEA-Research/DWPose"
 license = "Apache-2.0 code; weights licence not stated by the authors (mirrors tag apache-2.0); COCO-WholeBody + UBody data"
 redistribute = false  # until the authors' weights licence is confirmed
-hosting = "upstream"  # the authors publish ONNX (#105)
-status = "planned"
+hosting = "upstream"  # the authors' own ONNX on their Hugging Face repo (DWPose-l, 384x288) (#105)
+url = "https://huggingface.co/yzd-v/DWPose/resolve/1a7144101628d69ee7a3768d1ee3a094070dc388/dw-ll_ucoco_384.onnx"
+sha256 = "724f4ff2439ed61afb86fb8a1951ec39c6220682803b4a8bd4f598cd913b1843"
+status = "ready"
 
 [[model]]
 name = "modnet_photographic"

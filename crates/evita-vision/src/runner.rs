@@ -153,6 +153,24 @@ impl Runner {
         Ok(Self::new(gpu, cpu))
     }
 
+    /// The app's runner: [`BackendKind::preferred`], with the CPU as the
+    /// fallback. A platform default that can't start (no DirectML device)
+    /// leaves CPU only; an explicit `EVITA_BACKEND` that can't start is an
+    /// error.
+    pub fn preferred() -> Result<Self, InferError> {
+        let (kind, explicit) = BackendKind::preferred()?;
+        let cpu = BackendKind::Cpu.create()?;
+        let gpu = match kind {
+            BackendKind::Cpu => None,
+            k => match k.create() {
+                Ok(b) => Some(b),
+                Err(e) if explicit => return Err(e),
+                Err(_) => None,
+            },
+        };
+        Ok(Self::new(gpu, cpu))
+    }
+
     pub fn run_batch<A: Analyzer>(
         &self,
         analyzer: &A,

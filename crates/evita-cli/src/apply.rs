@@ -259,7 +259,7 @@ impl Analysis {
             .context("manifest path has no folder")?
             .join("cache");
         Ok(Self {
-            runner: Runner::from_env()?,
+            runner: Runner::preferred()?,
             store: ModelStore::new(m, models),
         })
     }

@@ -142,6 +142,27 @@ impl BackendKind {
         Self::parse(&std::env::var(BACKEND_ENV).unwrap_or_default())
     }
 
+    /// This platform's default GPU backend (ADR-0002): DirectML on Windows,
+    /// WebGPU on Linux when built with the `webgpu` feature, else CPU.
+    pub fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::DirectMl
+        } else if cfg!(feature = "webgpu") {
+            Self::WebGpu
+        } else {
+            Self::Cpu
+        }
+    }
+
+    /// What the app uses: `EVITA_BACKEND` when set (explicitly `true` in the
+    /// result), else [`Self::platform_default`].
+    pub fn preferred() -> Result<(Self, bool), InferError> {
+        match std::env::var(BACKEND_ENV) {
+            Ok(v) if !v.trim().is_empty() => Ok((Self::parse(&v)?, true)),
+            _ => Ok((Self::platform_default(), false)),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
@@ -322,5 +343,20 @@ mod tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod platform_default_tests {
+    use super::BackendKind;
+
+    #[test]
+    fn windows_defaults_to_directml() {
+        let d = BackendKind::platform_default();
+        if cfg!(windows) {
+            assert_eq!(d, BackendKind::DirectMl);
+        } else if !cfg!(feature = "webgpu") {
+            assert_eq!(d, BackendKind::Cpu);
+        }
     }
 }

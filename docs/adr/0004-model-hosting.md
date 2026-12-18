@@ -39,5 +39,7 @@ Choices that follow:
 ## Consequences
 - **Upstream URLs can rot.** The SHA-256 pin makes a changed or missing file fail loudly, and the fix is a new pinned URL. Release-hosted models don't have this risk.
 - `convert` models need a one-time conversion toolchain on each machine (Python + the upstream framework). This is a development dependency only; the app itself still loads verified ONNX bytes (T3).
+- Upstream checkpoints are often Python pickles. Converters check the pinned `upstream_sha256` before loading and load with `torch.load(weights_only=True)`, which refuses anything but tensors and plain containers, so a swapped file can't run code on the machine. Conversions must be byte-reproducible (pinned framework versions, no timestamps), so `sha256` pins the result on both machines.
+- CI never converts: `cargo xtask fetch-models --skip-convert` leaves `convert` models out, and their tests skip without them. Their checks run locally, on each machine.
 - CI runs `fetch-models`: `upstream` downloads hit third-party hosts from public CI. That's acceptable, since only public files are fetched and no credentials are sent.
 - Changing a model's `redistribute` from `false` to `true` needs a recorded reason in the manifest comment and the PR.

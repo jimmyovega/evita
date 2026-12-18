@@ -1,5 +1,6 @@
 //! `cargo xtask <command>`
 //!   fetch-models   download every `ready` model into models/cache/ and verify SHA-256
+//!                  (`--skip-convert`: don't fetch upstream files for local conversion)
 //!   verify-models  re-hash cached models against the manifest
 //!   fetch-fixtures download test portraits into tests/fixtures/cache/; pins SHA-256 in fixtures.lock
 //!   check-unsafe   enforce the unsafe-code policy (forbid outside FFI crates)
@@ -63,7 +64,15 @@ fn main() -> Result<()> {
     let manifest = Manifest::load(&root().join("models/manifest.toml"))?;
     let cache = root().join("models/cache");
     match cmd.as_str() {
-        "fetch-models" => fetch(&manifest, &cache),
+        "fetch-models" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            let skip_convert = match rest.as_slice() {
+                [] => false,
+                [f] if f == "--skip-convert" => true,
+                _ => bail!("usage: cargo xtask fetch-models [--skip-convert]"),
+            };
+            fetch(&manifest, &cache, skip_convert)
+        }
         "verify-models" => verify(&manifest, &cache),
         _ => {
             eprintln!(
@@ -101,7 +110,8 @@ fn download(name: &str, url: &str, want: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
+/// `skip_convert`: leave `convert` models alone (CI can't convert them).
+fn fetch(m: &Manifest, cache: &Path, skip_convert: bool) -> Result<()> {
     fs::create_dir_all(cache)?;
     let (mut n, mut to_convert) = (0, Vec::new());
     for e in m.ready() {
@@ -113,6 +123,10 @@ fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
         }
         let url = e.url.as_deref().unwrap_or_default();
         if e.hosting == Hosting::Convert {
+            if skip_convert {
+                println!("skip    {} (local conversion only)", e.name);
+                continue;
+            }
             // Restricted weights: fetch the upstream file, convert on this machine.
             let src_dir = cache.join("upstream");
             fs::create_dir_all(&src_dir)?;
@@ -131,10 +145,13 @@ fn fetch(m: &Manifest, cache: &Path) -> Result<()> {
     println!("{n} downloaded; {planned} model(s) still planned (not yet published)");
     if !to_convert.is_empty() {
         println!(
-            "{} model(s) need a local conversion from their upstream file (ADR-0004): {}",
-            to_convert.len(),
-            to_convert.join(", ")
+            "{} model(s) need a local conversion from their upstream file (ADR-0004); \
+             run each converter, then `cargo xtask verify-models`:",
+            to_convert.len()
         );
+        for name in to_convert {
+            println!("  {name}: see models/convert/{name}.py (instructions at the top)");
+        }
     }
     Ok(())
 }

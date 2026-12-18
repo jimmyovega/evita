@@ -12,6 +12,7 @@ Evita is for personal, non-commercial use, so non-commercial licences are fine t
 | SCRFD (InsightFace) | Code MIT, but all InsightFace pretrained weights are non-commercial research only, and converted copies carry the same limit; trained on WIDER FACE |
 | BiSeNet face parsing | Code MIT; weights trained on CelebAMask-HQ (non-commercial research and education) |
 | SCHP (LIP) | LIP data research-only |
+| BiRefNet lite matting | Code and weights MIT; trained on P3M-10k, AM-2k, AIM-500, Distinctions-646 and others (research or non-commercial terms) |
 | DWPose | Code Apache-2.0; the authors state no licence for the weights (mirrors tag them apache-2.0) |
 | MediaPipe Face Landmarker | Apache-2.0 according to the model card; Google hasn't stated that this covers every file in the `.task` bundle |
 
@@ -32,7 +33,8 @@ Further rules:
 
 Choices that follow:
 - **YuNet (MIT) is the primary face detector**; SCRFD becomes optional (`face-detect-optional`, upstream).
-- BiSeNet and SCHP use `convert`. Each brings its converter with its own feature PR (#103 for BiSeNet, #108 for SCHP), so the conversion is reproducible on both machines.
+- BiSeNet, SCHP and BiRefNet lite matting use `convert` (#104 for BiRefNet: upstream publishes no ONNX for the lite matting weights, and the training data rules out redistribution).
+  Each brings its converter with its own feature PR (#103 for BiSeNet, #108 for SCHP), so the conversion is reproducible on both machines.
 - MediaPipe Face Landmarker: our conversion is published with Apache LICENSE + NOTICE and a link to the model card (#102).
 - DWPose stays `redistribute = false` until the authors' weights licence is confirmed.
 

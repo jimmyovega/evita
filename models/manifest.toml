@@ -75,14 +75,20 @@ hosting = "upstream"  # the authors publish ONNX (#105)
 status = "planned"
 
 [[model]]
-name = "birefnet_lite"
+name = "birefnet_lite_matting"
 task = "matting"
 milestone = "M3"
-source = "https://github.com/ZhengPeng7/BiRefNet"
-license = "MIT"
-redistribute = true
-hosting = "upstream"  # upstream publishes ONNX exports (#104)
-status = "planned"
+source = "https://huggingface.co/ZhengPeng7/BiRefNet_lite-matting"
+license = "MIT code and weights (code vendored in models/convert/birefnet); trained on P3M-10k, AM-2k, AIM-500, Distinctions-646 and others, whose terms are research or non-commercial only"
+# Not redistributed because of the training data (ADR-0004). Upstream has no
+# ONNX for the lite matting weights, so each machine converts its own copy.
+redistribute = false
+hosting = "convert"   # safetensors -> ONNX locally: models/convert/birefnet_lite_matting.py (#104)
+url = "https://huggingface.co/ZhengPeng7/BiRefNet_lite-matting/resolve/99c33412e3f58e1f33187abdc8c435c645243690/model.safetensors"
+upstream_sha256 = "ce8bcfc045e336322c0424a5863dcfb7e9ce8fed0a5fd4d1b2b20adf12d97243"
+# The converted ONNX (torch 2.5.1, opset 17, fp32, 1024²); byte-identical across runs.
+sha256 = "eedba3b80596ea43bdfdc4ebdb4d3d6fe9d1de10215e14a605889ec2b2a59b9c"
+status = "ready"
 
 [[model]]
 name = "schp_lip"

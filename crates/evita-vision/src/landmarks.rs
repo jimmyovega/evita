@@ -1,5 +1,5 @@
 //! 478 face landmarks + iris (#102) with MediaPipe Face Landmarker (Apache-2.0),
-//! converted to ONNX by `models/convert/face_landmarker.py`.
+//! converted to ONNX on each computer by `models/convert/mediapipe_face_landmarker.py`.
 //!
 //! Each detected face (#101) becomes one short run: a 256×256 crop centred on
 //! the face box, `CROP_SCALE` times its longer side, rotated so the eyes are

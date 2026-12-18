@@ -1,11 +1,17 @@
 """Converts MediaPipe Face Landmarker (478 landmarks + iris) from TFLite to ONNX (#102).
 
-Development tool only: the app loads the published, sha256-pinned ONNX file
-(models/manifest.toml, ADR-0004). Run it to reproduce or update that file:
+Each computer converts its own copy (ADR-0004 addendum: no model is hosted by
+Evita). `evita-models` (release zips) and `cargo xtask fetch-models` (source)
+do this automatically when Python 3.9-3.12 is installed. By hand:
 
     python -m venv .venv-convert
-    .venv-convert/Scripts/pip install tensorflow==2.16.2 tf2onnx==1.16.1 onnx==1.16.2 onnxruntime==1.20.1
-    .venv-convert/Scripts/python -I models/convert/face_landmarker.py <face_landmarker.task> <out-dir>
+    .venv-convert/Scripts/pip install -r models/convert/mediapipe_face_landmarker.requirements.txt
+    .venv-convert/Scripts/python -I models/convert/mediapipe_face_landmarker.py \
+        <face_landmarker.task> models/cache/mediapipe_face_landmarker.onnx
+
+The output is byte-reproducible: tf2onnx names folded constants in a random
+order, so they are renamed by first use and stored in that order, and the
+manifest's sha256 pins the result.
 
 Source: https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
 (Apache-2.0). The .task bundle is a zip; we convert only
@@ -18,6 +24,7 @@ Runtime on the same random inputs and fails if they disagree.
 """
 
 import hashlib
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -63,11 +70,51 @@ def to_nchw_input(path: Path) -> None:
     onnx.save(m, str(path))
 
 
+def canonicalize(path: Path) -> None:
+    """Make the file byte-reproducible: tf2onnx numbers its folded constants
+    (`const_fold_opt__N`) in a run-dependent order. Rename every initializer
+    by its first use in the (deterministic) node order and store them in that
+    order. The graph computes exactly the same thing."""
+    import onnx
+
+    m = onnx.load(str(path))
+    g = m.graph
+    inits = {t.name: t for t in g.initializer}
+    order: list[str] = []
+    for node in g.node:
+        for name in node.input:
+            if name in inits and name not in order:
+                order.append(name)
+    order += sorted(n for n in inits if n not in order)
+    rename = {old: f"w{i:04d}" for i, old in enumerate(order)}
+    for node in g.node:
+        for i, name in enumerate(node.input):
+            if name in rename:
+                node.input[i] = rename[name]
+    for t in g.initializer:
+        t.name = rename[t.name]
+    kept = sorted(g.initializer, key=lambda t: t.name)
+    del g.initializer[:]
+    g.initializer.extend(kept)
+    # Symbolic dims are numbered from a run-dependent counter (`unk__2004`).
+    k = 0
+    for v in list(g.input) + list(g.output) + list(g.value_info):
+        for d in v.type.tensor_type.shape.dim:
+            if d.dim_param:
+                d.dim_param = f"dim{k}"
+                k += 1
+    # tf2onnx records the converting computer's folder path here.
+    g.doc_string = ""
+    m.doc_string = ""
+    onnx.save(m, str(path))
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         print(__doc__)
         return 2
-    task, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
+    task, out_file = Path(sys.argv[1]), Path(sys.argv[2])
+    out_dir = out_file.parent / (out_file.name + ".work")
     out_dir.mkdir(parents=True, exist_ok=True)
     if sha256(task) != TASK_SHA256:
         raise SystemExit(f"{task.name}: sha256 mismatch; download {TASK_URL}")
@@ -99,6 +146,7 @@ def main() -> int:
     import tensorflow as tf
 
     to_nchw_input(onnx_path)
+    canonicalize(onnx_path)
     onnx.checker.check_model(str(onnx_path))
     interp = tf.lite.Interpreter(model_path=str(tflite))
     interp.allocate_tensors()
@@ -127,7 +175,10 @@ def main() -> int:
     print(f"tflite vs onnx: worst abs diff {worst:.2e} (tolerance {TOLERANCE})")
     if worst > TOLERANCE:
         raise SystemExit("conversion drifted")
+    del interp, sess
     print(f"{OUT_NAME} sha256 {sha256(onnx_path)} size {onnx_path.stat().st_size}")
+    onnx_path.replace(out_file)
+    shutil.rmtree(out_dir, ignore_errors=True)
     return 0
 
 

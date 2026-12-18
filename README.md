@@ -15,7 +15,7 @@ Windows needs Visual Studio Build Tools with the C++ tools and a Windows SDK. Li
 ## Models
 Weights are not stored in git or in the release zips: each computer downloads and installs its own, once.
 
-- **From a release zip:** run `evita-models` in the unzipped folder (or Help > Install AI models… in the editor). It downloads every model pinned in `models/manifest.toml` (about 170 MB), checks each one's SHA-256, and puts them in one per-user folder that every Evita release reads: `%LOCALAPPDATA%\Evita\models` on Windows, `~/.local/share/evita/models` on Linux (`EVITA_MODELS_DIR` overrides). The face-parsing model (BiSeNet) may not be redistributed, so it is converted on your computer; that needs Python 3.9–3.12 and installs PyTorch (CPU) into a temporary environment, removed afterwards. `evita-models --verify` re-checks what is installed.
+- **From a release zip:** run `evita-models` in the unzipped folder (or Help > Install AI models… in the editor). It downloads every model pinned in `models/manifest.toml` (about 170 MB), checks each one's SHA-256, and puts them in one per-user folder that every Evita release reads: `%LOCALAPPDATA%\Evita\models` on Windows, `~/.local/share/evita/models` on Linux (`EVITA_MODELS_DIR` overrides). Two models aren't published as ONNX by their authors, so they're converted on your computer: face parsing (BiSeNet, PyTorch) and face landmarks (MediaPipe, TensorFlow). That needs Python 3.9–3.12; the pinned packages go into temporary environments that are removed afterwards. `evita-models --verify` re-checks what is installed.
 - **From source:** `cargo xtask fetch-models` does the same into `models/cache/`, which is checked before the shared folder.
 
 ## Repo tasks (`cargo xtask …`)

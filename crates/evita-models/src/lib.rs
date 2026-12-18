@@ -19,14 +19,24 @@ use std::{
     time::Duration,
 };
 
-/// Python packages for the local conversions, pinned: the converted file must
-/// hash to the manifest's `sha256`, and other versions export other bytes.
-/// Keep in step with the instructions at the top of each converter.
-pub const TORCH: &str = "torch==2.5.1";
-pub const TORCH_INDEX: &str = "https://download.pytorch.org/whl/cpu";
-pub const CONVERT_PACKAGES: &[&str] = &["onnx==1.16.2", "onnxruntime==1.20.1", "numpy"];
-/// Python versions torch 2.5.1 publishes CPU wheels for on Windows and Linux.
+/// Python versions the pinned converter packages (torch 2.5.1, tensorflow
+/// 2.16.2) publish wheels for on Windows and Linux.
 const PYTHONS: std::ops::RangeInclusive<u32> = 9..=12;
+
+/// A local conversion: `models/convert/<name>.py <source> <output>`, run in a
+/// temporary environment with `models/convert/<name>.requirements.txt`. The
+/// packages are pinned because the converted file must hash to the manifest's
+/// `sha256`, and other versions export other bytes.
+fn converter(convert_dir: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+    let script = convert_dir.join(format!("{name}.py"));
+    let reqs = convert_dir.join(format!("{name}.requirements.txt"));
+    for f in [&script, &reqs] {
+        if !f.is_file() {
+            bail!("{} not found", f.display());
+        }
+    }
+    Ok((script, reqs))
+}
 
 const ATTEMPTS: u32 = 3;
 const UA: &str = concat!("evita-models/", env!("CARGO_PKG_VERSION"));
@@ -143,7 +153,7 @@ pub fn install(
     let dir = target.dir();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut report = Report::default();
-    let mut python: Option<Result<Python, String>> = None;
+    let mut python: Option<Result<Vec<String>, String>> = None;
     for e in manifest.ready() {
         let outcome = match install_one(e, target, convert_dir, opts, &mut python, out) {
             Ok(o) => o,
@@ -159,11 +169,6 @@ pub fn install(
         writeln!(out, "  {:<28} {line}", e.name)?;
         report.models.push((e.name.clone(), outcome));
     }
-    if let Some(Ok(py)) = &python
-        && !opts.keep_venv
-    {
-        let _ = fs::remove_dir_all(&py.venv);
-    }
     Ok(report)
 }
 
@@ -172,7 +177,7 @@ fn install_one(
     target: &Target,
     convert_dir: &Path,
     opts: Options,
-    python: &mut Option<Result<Python, String>>,
+    python: &mut Option<Result<Vec<String>, String>>,
     out: &mut dyn Write,
 ) -> Result<Outcome> {
     let dest = target.path(e);
@@ -191,15 +196,12 @@ fn install_one(
     if !opts.convert {
         return Ok(Outcome::Skipped("needs a local conversion".into()));
     }
-    // Weights that may not be redistributed: download the authors' file and
-    // convert it here (ADR-0004).
-    let converter = convert_dir.join(format!("{}.py", e.name));
-    if !converter.is_file() {
-        bail!("converter {} not found", converter.display());
-    }
-    let src_dir = target.work_dir();
-    fs::create_dir_all(&src_dir)?;
-    let src = src_dir.join(format!("{}.src", e.name));
+    // Not published as ONNX by its authors, and not hosted by us: download
+    // the authors' file and convert it here (ADR-0004).
+    let (script, reqs) = converter(convert_dir, &e.name)?;
+    let work = target.work_dir();
+    fs::create_dir_all(&work)?;
+    let src = work.join(format!("{}.src", e.name));
     let src_want = e
         .upstream_sha256
         .as_deref()
@@ -208,21 +210,80 @@ fn install_one(
     if !(src.is_file() && sha256_file(&src)? == src_want) {
         download(&format!("{} (source)", e.name), url, &src_want, &src, out)?;
     }
-    let py = match python
-        .get_or_insert_with(|| Python::prepare(&src_dir, out).map_err(|e| format!("{e:#}")))
-    {
-        Ok(p) => p,
+    let base = match python.get_or_insert_with(|| {
+        find_python().ok_or_else(|| {
+            "a local conversion needs Python 3.9–3.12 (python.org), which wasn't found; \
+             install it and run evita-models again"
+                .to_owned()
+        })
+    }) {
+        Ok(b) => b.clone(),
         Err(why) => bail!("{why}"),
     };
-    writeln!(out, "convert {} (a minute or two)", e.name)?;
+    // One environment per converter: their packages conflict (tensorflow
+    // and torch pin different numpy versions).
+    let env = work.join(format!("{}-env", e.name));
+    let result = convert(
+        &base, &env, &reqs, &script, &src, &dest, &want, &e.name, out,
+    );
+    if !opts.keep_venv {
+        let _ = fs::remove_dir_all(&env);
+    }
+    result?;
+    // The source is only needed to convert; a later version re-downloads it.
+    let _ = fs::remove_file(&src);
+    Ok(Outcome::Converted)
+}
+
+#[expect(clippy::too_many_arguments, reason = "a local helper")]
+fn convert(
+    base: &[String],
+    env: &Path,
+    reqs: &Path,
+    script: &Path,
+    src: &Path,
+    dest: &Path,
+    want: &str,
+    name: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let py = if cfg!(windows) {
+        env.join("Scripts").join("python.exe")
+    } else {
+        env.join("bin").join("python")
+    };
+    if !py.is_file() {
+        writeln!(out, "python  creating an environment for {name}")?;
+        run(
+            Command::new(&base[0])
+                .args(&base[1..])
+                .args(["-m", "venv"])
+                .arg(env),
+            "python -m venv",
+        )?;
+    }
+    writeln!(
+        out,
+        "python  installing the pinned converter packages (several hundred MB; removed afterwards)"
+    )?;
+    run(
+        Command::new(&py)
+            .args([
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "-q",
+                "-r",
+            ])
+            .arg(reqs),
+        "pip install",
+    )?;
+    writeln!(out, "convert {name} (a minute or two)")?;
     let tmp = dest.with_extension("part");
     let _ = fs::remove_file(&tmp);
     run(
-        Command::new(&py.exe)
-            .arg("-I")
-            .arg(&converter)
-            .arg(&src)
-            .arg(&tmp),
+        Command::new(&py).arg("-I").arg(script).arg(src).arg(&tmp),
         "the converter",
     )?;
     let got = sha256_file(&tmp).context("the converter wrote no file")?;
@@ -230,61 +291,11 @@ fn install_one(
         let _ = fs::remove_file(&tmp);
         bail!(
             "the converted file doesn't match the manifest (sha256 {got}, expected {want}); \
-             other Python package versions export other bytes"
+             other package versions export other bytes"
         );
     }
-    fs::rename(&tmp, &dest)?;
-    // The source is only needed to convert; a later version re-downloads it.
-    let _ = fs::remove_file(&src);
-    Ok(Outcome::Converted)
-}
-
-/// A Python environment with the conversion packages.
-struct Python {
-    venv: PathBuf,
-    exe: PathBuf,
-}
-
-impl Python {
-    fn prepare(work: &Path, out: &mut dyn Write) -> Result<Self> {
-        let base = find_python().context(
-            "a local conversion needs Python 3.9–3.12 (python.org), which wasn't found; \
-             install it and run evita-models again",
-        )?;
-        let venv = work.join("convert-env");
-        let exe = if cfg!(windows) {
-            venv.join("Scripts").join("python.exe")
-        } else {
-            venv.join("bin").join("python")
-        };
-        if !exe.is_file() {
-            writeln!(out, "python  creating a conversion environment")?;
-            run(
-                Command::new(&base[0])
-                    .args(&base[1..])
-                    .args(["-m", "venv"])
-                    .arg(&venv),
-                "python -m venv",
-            )?;
-        }
-        writeln!(
-            out,
-            "python  installing {TORCH} (CPU) and {} (about 1 GB, once)",
-            CONVERT_PACKAGES.join(" ")
-        )?;
-        let pip = |args: &[&str]| {
-            let mut c = Command::new(&exe);
-            c.args(["-m", "pip", "install", "--disable-pip-version-check", "-q"])
-                .args(args);
-            c
-        };
-        run(
-            &mut pip(&[TORCH, "--index-url", TORCH_INDEX]),
-            "pip install torch",
-        )?;
-        run(&mut pip(CONVERT_PACKAGES), "pip install onnx")?;
-        Ok(Self { venv, exe })
-    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
 }
 
 /// A Python 3.9–3.12 command line, e.g. `["py", "-3.12"]`.
@@ -437,38 +448,46 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    /// The pins here and the converter's own instructions must agree, or a
-    /// hand conversion and an `evita-models` one export different bytes.
+    /// Every `convert` model has a converter and a requirements file where
+    /// `install` looks for them, the framework packages are pinned exactly
+    /// (other versions export other bytes), and the converter's own
+    /// instructions use the same requirements file.
     #[test]
-    fn converter_pins_match_the_instructions() {
-        let doc =
-            fs::read_to_string(repo().join("models/convert/bisenet_face_parsing.py")).unwrap();
-        for pin in [TORCH, TORCH_INDEX].iter().chain(CONVERT_PACKAGES) {
-            assert!(
-                doc.contains(pin),
-                "bisenet_face_parsing.py doesn't mention {pin}"
-            );
-        }
-    }
-
-    /// Every `convert` model has a converter where `install` looks for it.
-    #[test]
-    fn every_convert_model_has_a_converter() {
+    fn every_convert_model_has_a_pinned_converter() {
         let m = Manifest::load(&repo().join("models/manifest.toml")).unwrap();
+        let dir = repo().join("models/convert");
+        let mut n = 0;
         for e in m.ready().filter(|e| e.hosting == Hosting::Convert) {
-            let c = repo().join("models/convert").join(format!("{}.py", e.name));
-            assert!(
-                c.is_file(),
-                "{} has no converter at {}",
-                e.name,
-                c.display()
-            );
+            let (script, reqs) = converter(&dir, &e.name).unwrap();
             assert!(
                 e.upstream_sha256.is_some(),
                 "{} has no upstream_sha256",
                 e.name
             );
+            let r = fs::read_to_string(&reqs).unwrap();
+            for line in r.lines().map(str::trim) {
+                if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
+                    continue;
+                }
+                let pkg = line.split(['=', '<', '>', '~', '+']).next().unwrap_or("");
+                if ["torch", "tensorflow", "tf2onnx", "onnx", "onnxruntime"].contains(&pkg) {
+                    assert!(
+                        line.contains("=="),
+                        "{}: {line} isn't pinned",
+                        reqs.display()
+                    );
+                }
+            }
+            let doc = fs::read_to_string(&script).unwrap();
+            let rel = format!("models/convert/{}.requirements.txt", e.name);
+            assert!(
+                doc.contains(&rel),
+                "{} doesn't point at {rel}",
+                script.display()
+            );
+            n += 1;
         }
+        assert!(n >= 1, "no convert models in the manifest");
     }
 
     /// Without conversion, `convert` models are skipped and the rest are

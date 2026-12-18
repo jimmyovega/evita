@@ -116,9 +116,10 @@ jobs:
           for c in $crates; do cargo +nightly miri test -p "$c" --lib; done
       # Type-check the Windows build on Linux minutes so the linux track can't
       # break Windows unnoticed (ADR-0003). No linking, so no MSVC needed.
-      # xtask is excluded: its TLS stack compiles C code, which needs MSVC.
+      # xtask and evita-models are excluded: their TLS stack (ring) compiles C
+      # code, which needs MSVC. The Windows job builds and tests both for real.
       - name: Check Windows target
         # Type-check only: skip fetching the Windows ONNX Runtime we'd never link.
         env:
           ORT_SKIP_DOWNLOAD: "1"
-        run: cargo clippy --workspace --exclude xtask --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo clippy --workspace --exclude xtask --exclude evita-models --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings

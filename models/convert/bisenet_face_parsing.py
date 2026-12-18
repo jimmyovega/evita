@@ -9,8 +9,7 @@ of this automatically when Python 3.9-3.12 is installed. By hand:
     # download the manifest's `url` for this model to
     # models/cache/upstream/bisenet_face_parsing.src, then:
     python -m venv .venv-convert
-    .venv-convert/Scripts/pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-    .venv-convert/Scripts/pip install onnx==1.16.2 onnxruntime==1.20.1 numpy
+    .venv-convert/Scripts/pip install -r models/convert/bisenet_face_parsing.requirements.txt
     .venv-convert/Scripts/python -I models/convert/bisenet_face_parsing.py \
         models/cache/upstream/bisenet_face_parsing.src models/cache/bisenet_face_parsing.onnx
 

@@ -1,6 +1,7 @@
 //! Prints a ready model's input/output tensor specs and times a few runs on
-//! zero inputs, on the backend from `EVITA_BACKEND` (default cpu). Dynamic
-//! dimensions are set to 1, or to `--dim N` when given.
+//! zero inputs, on the backend from `EVITA_BACKEND` (default cpu). A dynamic
+//! batch (first) dimension is 1; other dynamic dimensions are 1, or `--dim N`
+//! when given.
 //!
 //! Usage: cargo run --release -p evita-ml --example model_io -- <model-name> [--dim N] [--runs N]
 use evita_ml::{BackendKind, Manifest, ModelStore, Tensor};
@@ -41,7 +42,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .inputs()
         .iter()
         .map(|s| {
-            let shape: Vec<usize> = s.shape.iter().map(|d| d.unwrap_or(dim)).collect();
+            let shape: Vec<usize> = s
+                .shape
+                .iter()
+                .enumerate()
+                .map(|(i, d)| d.unwrap_or(if i == 0 { 1 } else { dim }))
+                .collect();
             Tensor::new(shape.clone(), vec![0.0; shape.iter().product()])
         })
         .collect::<Result<Vec<_>, _>>()?;

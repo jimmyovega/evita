@@ -4,6 +4,7 @@
 //!
 //! - [`face`]: face detection (YuNet): boxes, five keypoints, scores.
 //! - [`landmarks`]: 478 face landmarks + iris (MediaPipe Face Landmarker).
+//! - [`parsing`]: face and skin parsing, 19 classes (BiSeNet), and the skin mask.
 //! - [`geom`]: coordinate mapping (EXIF orientation, letterbox, aligned crops).
 //! - [`preprocess`]: image → model input tensor through one tested warp.
 //! - [`mask`]: soft masks stored as u8 at analysis resolution.
@@ -16,6 +17,7 @@ pub mod face;
 pub mod geom;
 pub mod landmarks;
 pub mod mask;
+pub mod parsing;
 pub mod preprocess;
 pub mod runner;
 
@@ -27,6 +29,10 @@ pub use landmarks::{
     MESH_POINTS, face_crop,
 };
 pub use mask::MaskPlane;
+pub use parsing::{
+    FaceParser, FaceParsing, PARSE_CROP_SCALE, PARSING_MODEL, PARSING_TASK, ParsedFace, Region,
+    SKIN, VisionMasks, parse_crop, region_mask,
+};
 pub use preprocess::{InputSpec, box_downscale, warp_to_tensor};
 pub use runner::{
     AnalyzeError, Analyzed, Analyzer, BatchReport, CancelToken, Photo, RunCtx, Runner, Source,

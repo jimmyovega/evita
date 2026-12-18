@@ -12,3 +12,7 @@
 /fuzz/target/
 /fuzz/Cargo.lock
 /fuzz/coverage/
+
+# Python bytecode from the model converters
+__pycache__/
+*.pyc

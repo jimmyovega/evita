@@ -54,10 +54,15 @@ name = "bisenet_face_parsing"
 task = "face-parsing-19class"
 milestone = "M3"
 source = "https://github.com/zllrunning/face-parsing.PyTorch"
-license = "MIT code; weights trained on CelebAMask-HQ (non-commercial research and education)"
+license = "MIT code (vendored in models/convert/bisenet); weights trained on CelebAMask-HQ (non-commercial research and education)"
 redistribute = false
-hosting = "convert"   # PyTorch checkpoint -> ONNX locally (#103)
-status = "planned"
+hosting = "convert"   # PyTorch checkpoint -> ONNX locally: models/convert/bisenet_face_parsing.py (#103)
+# The authors' own upload (README "pre-trained model", 79999_iter.pth).
+url = "https://drive.usercontent.google.com/download?id=154JgKpzCPW82qINcVieuPH3fZ2e0P812&export=download&confirm=t"
+upstream_sha256 = "468e13ca13a9b43cc0881a9f99083a430e9c0a38abd935431d1c28ee94b26567"
+# The converted ONNX (torch 2.5.1, opset 17); byte-identical across runs.
+sha256 = "cc1c8022efd4d7162dbf031a03948d8e3bc7ade505934eb82073785fc55ef9f8"
+status = "ready"
 
 [[model]]
 name = "dwpose_wholebody"

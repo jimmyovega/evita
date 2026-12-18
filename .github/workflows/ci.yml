@@ -83,14 +83,13 @@ jobs:
         with:
           path: ~/.cache/ort.pyke.io
           key: ort-linux-${{ hashFiles('Cargo.lock') }}
-      # Published models (none yet; the harness uses generated ones), keyed by the manifest.
+      # Published and upstream models, keyed by the manifest. Convert-only models
+      # (restricted weights, ADR-0004) are skipped: their tests skip without them.
       - uses: actions/cache@v4
         with:
           path: models/cache
           key: models-${{ hashFiles('models/manifest.toml') }}
-      - run: cargo xtask fetch-models
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: cargo xtask fetch-models --skip-convert
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Model-integration harness (#37) runs on the CPU backend here.

@@ -423,6 +423,21 @@ fn analyze(exe: &Path, root: &Path, inputs: &[PathBuf], backend: &str) -> Result
     Ok(a)
 }
 
+/// The 24 MP speed verdict. A run where any stage failed is not judged:
+/// failed stages cost nothing, so their times would pass any target (M3
+/// gate, 2026-12-18: models missing, every stage failed, "met").
+fn verdict(big: &[f64], failed: &BTreeMap<String, usize>, target: f64, backend: &str) -> String {
+    if !failed.is_empty() {
+        format!("not judged ({} failed; see below)", counts(failed))
+    } else if big.is_empty() {
+        "no 20+ MP photos to judge it".to_owned()
+    } else if max(big) <= target {
+        format!("met (max {:.2} s on {backend})", max(big))
+    } else {
+        format!("NOT met (max {:.2} s on {backend})", max(big))
+    }
+}
+
 fn p95(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -489,13 +504,7 @@ Scene analysis (faces, landmarks, parsing, matte, pose), per photo, model loadin
             .filter(|p| p.0 >= 20.0)
             .map(|p| p.1)
             .collect();
-        let verdict = if big.is_empty() {
-            "no 20+ MP photos to judge it".to_owned()
-        } else if max(&big) <= target {
-            format!("met (max {:.2} s on {})", max(&big), a.backend)
-        } else {
-            format!("NOT met (max {:.2} s on {})", max(&big), a.backend)
-        };
+        let verdict = verdict(&big, &a.failed_stages, target, &a.backend);
         println!(
             "\nTarget: ≤{target} s per 24 MP photo, model loading excluded ({}): {verdict}.",
             std::env::consts::OS
@@ -510,5 +519,20 @@ Scene analysis (faces, landmarks, parsing, matte, pose), per photo, model loadin
         for r in reasons.keys() {
             println!("- {r}");
         }
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    #[test]
+    fn failed_stages_are_never_met() {
+        let mut failed = BTreeMap::new();
+        failed.insert("faces".to_owned(), 3);
+        let v = verdict(&[0.0, 0.0], &failed, 1.5, "directml");
+        assert!(v.starts_with("not judged"), "{v}");
+        assert!(verdict(&[0.4], &BTreeMap::new(), 1.5, "directml").starts_with("met"));
+        assert!(verdict(&[2.0], &BTreeMap::new(), 1.5, "directml").starts_with("NOT met"));
     }
 }

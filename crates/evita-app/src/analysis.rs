@@ -104,9 +104,26 @@ struct Request {
 
 /// The analysis worker.
 pub struct Analyst {
-    tx: mpsc::Sender<Request>,
+    /// `None` once dropping.
+    tx: Option<mpsc::Sender<Request>>,
     pub rx: mpsc::Receiver<Update>,
     current: Mutex<Option<CancelToken>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Closing the app mid-analysis: cancel the run and wait for the worker to
+/// drop its inference sessions. A detached worker still running DirectML
+/// when the process exits crashes it (0xc0000005, M3 gate 2026-12-18).
+impl Drop for Analyst {
+    fn drop(&mut self) {
+        if let Some(c) = self.current.lock().map_or(None, |mut c| c.take()) {
+            c.cancel();
+        }
+        self.tx = None;
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for Analyst {
@@ -177,7 +194,9 @@ fn engine() -> Result<Engine, String> {
         .expect("a file has a parent")
         .join("cache");
     let store = ModelStore::new(manifest, models);
-    let runner = Runner::from_env().map_err(|e| e.to_string())?;
+    // DirectML on Windows unless EVITA_BACKEND says otherwise (M3 gate: the
+    // editor analysed on the CPU while gate-smoke measured DirectML).
+    let runner = Runner::preferred().map_err(|e| e.to_string())?;
     let cache = cache_dir().and_then(|d| match AnalysisCache::open(&d) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -196,14 +215,15 @@ impl Analyst {
     pub fn new(repaint: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel::<Request>();
         let (utx, urx) = mpsc::channel();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("evita-analysis".into())
             .spawn(move || worker(&rx, &utx, &repaint))
             .expect("spawn analysis thread");
         Self {
-            tx,
+            tx: Some(tx),
             rx: urx,
             current: Mutex::new(None),
+            worker: Some(worker),
         }
     }
 
@@ -218,7 +238,8 @@ impl Analyst {
         {
             old.cancel();
         }
-        let _ = self.tx.send(Request {
+        let Some(tx) = &self.tx else { return };
+        let _ = tx.send(Request {
             index,
             path,
             image,
@@ -321,6 +342,19 @@ fn run(e: &Engine, req: &Request, tx: &mpsc::Sender<Update>, repaint: &egui::Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing the app during an analysis cancels it and waits for the
+    /// worker (M3 gate: a detached DirectML worker crashed the process at
+    /// exit). The drop must finish, not hang.
+    #[test]
+    fn dropping_mid_analysis_joins_the_worker() {
+        let a = Analyst::new(egui::Context::default());
+        let img = std::sync::Arc::new(evita_core::ImageF32::new(640, 480).unwrap());
+        a.request(0, std::path::PathBuf::from("x.jpg"), img);
+        let t = std::time::Instant::now();
+        drop(a);
+        assert!(t.elapsed().as_secs() < 60, "drop took {:?}", t.elapsed());
+    }
 
     #[test]
     fn the_repo_manifest_is_found_from_the_crate_folder() {

@@ -8,6 +8,7 @@
 //! layer). Every action is one undo step.
 
 use crate::edits::{EXPOSURE, Edits, SKIN, Target};
+use evita_core::edge::{self, Edge};
 use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource};
 
 /// What a panel did this frame.
@@ -240,6 +241,9 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
                 remove = Some(i);
             }
         });
+        if let MaskSource::Ai(a) = item.source {
+            out.merge(edge_controls(ui, e, id, i, a, item.edge));
+        }
     }
     if let Some(i) = remove
         && let Some(m) = e.mask_mut(id)
@@ -368,6 +372,90 @@ fn skin_target(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcome {
         "No skin detected: smoothing would apply everywhere, so it changes nothing until you tick Everywhere or add a mask."
     };
     ui.label(egui::RichText::new(note).weak());
+    out
+}
+
+/// Edge controls of one AI source in a mask (#131): they work on the cached
+/// analysis, so moving them never re-runs a model.
+fn edge_controls(
+    ui: &mut egui::Ui,
+    e: &mut Edits,
+    id: LayerId,
+    i: usize,
+    source: AiSource,
+    edge: Edge,
+) -> Outcome {
+    let mut out = Outcome::default();
+    let title = if edge.is_default() {
+        "Edge"
+    } else {
+        "Edge (adjusted)"
+    };
+    egui::CollapsingHeader::new(title)
+        .id_salt(("edge", id.0, i))
+        .show(ui, |ui| {
+            let mut ed = edge;
+            let mut changed = false;
+            let mut released = false;
+            for (v, label, range, tip) in [
+                (
+                    &mut ed.grow,
+                    "Grow / shrink",
+                    -edge::MAX_GROW..=edge::MAX_GROW,
+                    "Move the edge out (right) or in (left), as a share of the photo's long side",
+                ),
+                (
+                    &mut ed.feather,
+                    "Feather",
+                    0.0..=edge::MAX_FEATHER,
+                    "Soften the edge",
+                ),
+                (
+                    &mut ed.threshold,
+                    "Threshold",
+                    0.0..=edge::MAX_THRESHOLD,
+                    "Drop faint, uncertain parts of the mask",
+                ),
+            ] {
+                let mut pct = *v * 100.0;
+                let (lo, hi) = (*range.start() * 100.0, *range.end() * 100.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut pct, lo..=hi).text(label).suffix(" %"))
+                    .on_hover_text(tip);
+                if r.changed() {
+                    *v = pct / 100.0;
+                    changed = true;
+                }
+                released |= r.drag_stopped() || (r.changed() && !r.dragged());
+                if r.double_clicked() {
+                    *v = 0.0;
+                    changed = true;
+                    released = true;
+                }
+            }
+            if matches!(source, AiSource::Subject | AiSource::Background) {
+                let r = ui.checkbox(&mut ed.people_only, "People only").on_hover_text(
+                    "Keep only the parts of the matte with a detected face or body in them: drops reflections and look-alikes",
+                );
+                if r.changed() {
+                    changed = true;
+                    released = true;
+                }
+            }
+            if changed && let Some(m) = e.mask_mut(id) {
+                m.sources[i].edge = ed;
+                out.changed = true;
+            }
+            if released {
+                out.commit = Some("Mask edge");
+            }
+            if !edge.is_default() && ui.small_button("Reset").clicked()
+                && let Some(m) = e.mask_mut(id)
+            {
+                m.sources[i].edge = Edge::default();
+                out.step("Mask edge");
+            }
+        });
     out
 }
 

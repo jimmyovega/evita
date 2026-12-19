@@ -1285,7 +1285,22 @@ fn gate_ui_analysis_overlay() {
             set_exposure(&mut h, -1.0);
             wait(&mut h, "render the background mask", 30.0, |a| ready(a, 0))?;
             let (edge, all) = preview_matches_export(&mut h, dir, &scene)?;
-            export_note = format!(", preview vs export {all:.1}/255 (matte edge {edge:.1})");
+            // Edge controls (#131): shrink, feather and threshold on the
+            // cached matte; the preview still matches the export.
+            if let Some(m) = h.state_mut().photos[0].edits.mask_mut(id) {
+                m.sources[0].edge = evita_core::Edge {
+                    grow: -0.005,
+                    feather: 0.01,
+                    threshold: 0.2,
+                    people_only: true,
+                };
+            }
+            h.state_mut().needs_render = true;
+            wait(&mut h, "render the adjusted edge", 30.0, |a| ready(a, 0))?;
+            let (edge2, all2) = preview_matches_export(&mut h, dir, &scene)?;
+            export_note = format!(
+                ", preview vs export {all:.1}/255 (matte edge {edge:.1}); with edge controls {all2:.1}/255 ({edge2:.1})"
+            );
         } else {
             set_exposure(&mut h, 0.5);
             wait(&mut h, "render", 30.0, |a| ready(a, 0))?;

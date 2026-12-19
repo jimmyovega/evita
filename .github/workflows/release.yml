@@ -34,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-      - run: cargo build --release --locked -p evita-cli -p evita-app
+      - run: cargo build --release --locked -p evita-cli -p evita-app -p evita-models
       # Issue #3: the exe must start on a clean Windows install. The prebuilt ONNX
       # Runtime needs the dynamic VC++ runtime (no +crt-static), so ship those DLLs
       # app-local (allowed by Microsoft's redistributable licence), plus the
@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          for f in target/release/evita.exe target/release/evita-app.exe; do
+          for f in target/release/evita.exe target/release/evita-app.exe target/release/evita-models.exe; do
             for dll in $(grep -aoiE '(vcruntime140(_1)?|msvcp140(_[0-9a-z]+)?|concrt140|directml)\.dll' "$f" | tr 'A-Z' 'a-z' | sort -u); do
               if ! ls dist-extra | tr 'A-Z' 'a-z' | grep -qx "$dll"; then
                 echo "::error::$f imports $dll but it is not bundled"; exit 1
@@ -66,7 +66,7 @@ jobs:
           name="evita-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
-          cp "target/release/evita$ext" "target/release/evita-app$ext" README.md "dist/$name/"
+          cp "target/release/evita$ext" "target/release/evita-app$ext" "target/release/evita-models$ext" README.md "dist/$name/"
           cp -r models docs/explore "dist/$name/"
           [ -d dist-extra ] && cp dist-extra/* "dist/$name/"
           cd dist

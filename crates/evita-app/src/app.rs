@@ -649,6 +649,11 @@ impl EditorApp {
                 }
             });
             ui.menu_button("Help", |ui| {
+                if ui.button("Install AI models…").clicked()
+                    && let Err(e) = crate::analysis::launch_installer()
+                {
+                    self.error = Some(e);
+                }
                 if ui.button("System report…").clicked() {
                     self.report = Some(privacy::system_report(&self.report_info()));
                 }

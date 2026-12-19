@@ -14,7 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 toml.workspace = true
-ureq = "2"
+evita-models = { path = "../crates/evita-models" }
+ureq.workspace = true
 
 [lints]
 workspace = true

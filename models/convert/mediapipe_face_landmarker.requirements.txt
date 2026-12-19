@@ -1,0 +1,7 @@
+# Pinned: the converted file must hash to the manifest's sha256, and other
+# versions export other bytes. evita-models / `cargo xtask fetch-models`
+# install this into a temporary environment (Python 3.9-3.12).
+tensorflow==2.16.2
+tf2onnx==1.16.1
+onnx==1.16.2
+onnxruntime==1.20.1

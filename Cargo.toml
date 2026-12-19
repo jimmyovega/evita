@@ -57,6 +57,9 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 # Native open/save dialogs (Win32 / xdg-desktop-portal). No network.
 rfd = "0.18"
 bytemuck = "1"
+# HTTP for model downloads: evita-models and xtask only. `cargo xtask
+# check-offline` keeps it out of the app and CLI (#41).
+ureq = "2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

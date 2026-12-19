@@ -95,6 +95,19 @@ impl ModelEntry {
             .clone()
             .unwrap_or_else(|| format!("{}.onnx", self.name))
     }
+
+    /// Where this model lives in the shared per-user models folder:
+    /// `<dir>/<name>/<first 16 hex of sha256>/<file>`. Keyed by the pin, so
+    /// releases that pin different versions of a model can share the folder.
+    pub fn shared_path(&self, dir: &Path) -> PathBuf {
+        let sha = self.sha256.as_deref().unwrap_or("unpinned");
+        let short: String = sha
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        dir.join(&self.name).join(short).join(self.file_name())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -45,7 +45,7 @@ pub fn run(args: AnalyzeArgs, manifest: PathBuf) -> Result<()> {
         .parent()
         .context("manifest path has no folder")?
         .join("cache");
-    let store = ModelStore::new(m, models);
+    let store = ModelStore::with_shared(m, models);
     let kind = match &args.backend {
         Some(b) => BackendKind::parse(b)?,
         None => BackendKind::from_env()?,

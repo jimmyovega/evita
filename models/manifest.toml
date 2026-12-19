@@ -7,11 +7,15 @@
 # asset is redistribution. Each model states:
 #   redistribute = may we publish these weights (or a conversion of them)? Decided
 #                  from the weights' licence AND their training data's terms; unclear = false.
-#   hosting      = "release"  our conversion, published under the `models-v1` Release
-#                             (needs redistribute = true)
-#                  "upstream" downloaded from the original publisher, sha256-pinned; never re-published
+#   hosting      = "upstream" downloaded from the original publisher, sha256-pinned; never re-published
 #                  "convert"  upstream file (url + upstream_sha256) converted to ONNX on the
-#                             user's machine; sha256 pins the converted file
+#                             user's machine by models/convert/<name>.py, with the pinned
+#                             packages in models/convert/<name>.requirements.txt; sha256 pins
+#                             the converted file, so converters must be byte-reproducible
+#                  "release"  our conversion published under the `models-v1` Release. Not used:
+#                             Evita publishes no models (ADR-0004 addendum, 2026-12-18); planned
+#                             entries still marked "release" move to "convert" when they're built.
+# Install: `evita-models` (release zips) or `cargo xtask fetch-models` (source).
 # Personal, non-commercial use: non-commercial licences are acceptable to *use*,
 # but such weights are never re-published (redistribute = false).
 
@@ -42,11 +46,16 @@ name = "mediapipe_face_landmarker"
 task = "face-landmarks-478-iris"
 milestone = "M3"
 source = "https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker"
-license = "Apache-2.0; LICENSE and NOTICE (source, model card, our changes) are published next to the file in models-v1"
+license = "Apache-2.0 (model card)"
 redistribute = true
-hosting = "release"   # TFLite -> ONNX conversion is ours (#102): models/convert/face_landmarker.py
-url = "https://github.com/jimmyovega/evita/releases/download/models-v1/mediapipe_face_landmarker.onnx"
-sha256 = "3abbb7b91ff56d472ce0089eb495bbcce214244226ee3d5577db7a356ce648e9"
+# Converted on each computer, like every model Evita doesn't download as ONNX
+# (ADR-0004 addendum, user decision 2026-12-18): models/convert/mediapipe_face_landmarker.py
+hosting = "convert"
+# Google's own .task bundle (zip); the converter takes face_landmarks_detector.tflite from it.
+url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+upstream_sha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+# The converted ONNX (tensorflow 2.16.2, tf2onnx 1.16.1, opset 17), canonicalised; byte-identical across runs.
+sha256 = "98c88eb9d5c7ace6ed0df0905b69946279ac796c179f342553ffad451a9d6f67"
 status = "ready"
 
 [[model]]

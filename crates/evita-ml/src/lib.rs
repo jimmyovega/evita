@@ -15,4 +15,4 @@ pub use backend::{
     classify_failure,
 };
 pub use manifest::{Hosting, Manifest, ModelEntry, ModelStatus};
-pub use store::{ModelError, ModelStore, VerifiedModel};
+pub use store::{ModelError, ModelStore, VerifiedModel, shared_models_dir};

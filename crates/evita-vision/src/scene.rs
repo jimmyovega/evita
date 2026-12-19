@@ -10,7 +10,7 @@ use crate::ai_masks::VisionMasks;
 use crate::cache::{AnalysisCache, Entry, ImageId};
 use crate::face::{FaceDetections, FaceDetector, YUNET_MODEL};
 use crate::landmarks::{FaceLandmarker, FaceLandmarks};
-use crate::matte::{MATTE_MODEL, Matte, MatteAnalyzer};
+use crate::matte::{MATTE_MODEL, Matte, MatteAnalyzer, PeopleMatte};
 use crate::parsing::{FaceParser, FaceParsing};
 use crate::pose::{PoseEstimator, Poses};
 use crate::runner::{
@@ -290,16 +290,30 @@ pub fn analyze_scenes(
 
     if !cancelled() {
         progress(Stage::Matte);
-        stage(
-            Stage::Matte,
-            &MatteAnalyzer,
-            ctx,
-            photos,
-            &mut scenes,
-            &mut loads,
-            ok,
-            |s, e| s.matte = Some(e),
-        );
+        // With the detector: a matte run per person in groups (#131).
+        if let Ok(sha) = &det_sha {
+            stage(
+                Stage::Matte,
+                &PeopleMatte::new(sha, faces_map(&scenes)),
+                ctx,
+                photos,
+                &mut scenes,
+                &mut loads,
+                ok,
+                |s, e| s.matte = Some(e),
+            );
+        } else {
+            stage(
+                Stage::Matte,
+                &MatteAnalyzer,
+                ctx,
+                photos,
+                &mut scenes,
+                &mut loads,
+                ok,
+                |s, e| s.matte = Some(e),
+            );
+        }
     }
 
     let matte_sha = store.sha256_of(MATTE_MODEL).map_err(|e| e.to_string());

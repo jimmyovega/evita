@@ -481,3 +481,107 @@ fn twenty_four_megapixels() {
         t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs)
     );
 }
+
+/// #131: in a group MODNet can miss people at the edges. Three public
+/// single-person portraits side by side make a group with people at both
+/// edges; each person's matte area in the group is compared with their own
+/// matte alone. The whole-photo matte is printed as the baseline; with a run
+/// per person ([`PeopleMatte`]) every person keeps at least 90 %.
+#[test]
+fn every_person_in_a_group_keeps_their_matte() {
+    use evita_vision::PeopleMatte;
+    let (Some(mut m), Some(mut d)) = (
+        session(BackendKind::Cpu, MATTE_MODEL),
+        session(BackendKind::Cpu, YUNET_MODEL),
+    ) else {
+        return;
+    };
+    let (tw, th) = (600u32, 900u32);
+    let ids = [
+        "sitting-and-smiling-unsplash",
+        "man-in-front-of-brick-wall-unsplash",
+        "helsinki-woman-in-hat-unsplash",
+    ];
+    let mut tiles = Vec::new();
+    for id in ids {
+        let Ok(i) = image::open(root().join(format!("tests/fixtures/cache/{id}.jpg"))) else {
+            eprintln!("skipped: no fixtures");
+            return;
+        };
+        tiles.push(
+            i.resize_to_fill(tw, th, image::imageops::FilterType::Triangle)
+                .to_rgb8(),
+        );
+    }
+    let mut group = image::RgbImage::new(tw * 3, th);
+    for (k, t) in tiles.iter().enumerate() {
+        image::imageops::replace(&mut group, t, i64::from(tw) * k as i64, 0);
+    }
+    let decode = |img: &image::RgbImage| {
+        let mut bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        evita_io::decode_bytes(&bytes, &evita_io::DecodeLimits::default())
+            .unwrap()
+            .image
+    };
+    let img = decode(&group);
+    let id = ImageId::of_bytes(b"group");
+    let cancel = CancelToken::default();
+    let photo = Photo {
+        id: &id,
+        image: &img,
+    };
+    let faces = FaceDetector::default()
+        .analyze(d.as_mut(), &photo, &ctx(&cancel))
+        .unwrap()
+        .meta;
+    assert!(faces.faces.len() >= 3, "{} faces", faces.faces.len());
+    let sha = store().sha256_of(YUNET_MODEL).unwrap();
+    let people = PeopleMatte::new(&sha, HashMap::from([(id.clone(), faces)]))
+        .analyze(m.as_mut(), &photo, &ctx(&cancel))
+        .unwrap();
+    let whole = matte(m.as_mut(), &img);
+    let (gw, gh) = (tw * 3, th);
+    let area = |e: &Entry<Matte>, k: u32| -> f32 {
+        let a = matte_mask(e, Frame::whole(gw, gh));
+        (0..gh)
+            .flat_map(|y| (k * tw..(k + 1) * tw).map(move |x| (y * gw + x) as usize))
+            .map(|i| a[i])
+            .sum()
+    };
+    let mut worst = f32::MAX;
+    for (k, t) in tiles.iter().enumerate() {
+        let alone = matte(m.as_mut(), &decode(t));
+        let reference: f32 = matte_mask(&alone, Frame::whole(tw, th)).iter().sum();
+        let (before, after) = (
+            area(&whole, k as u32) / reference,
+            area(&people, k as u32) / reference,
+        );
+        eprintln!(
+            "person {k}: matte area vs alone: whole photo {:.0} %, per person {:.0} %",
+            before * 100.0,
+            after * 100.0
+        );
+        worst = worst.min(after);
+    }
+    assert!(worst >= 0.9, "a person kept only {:.0} %", worst * 100.0);
+
+    // A single portrait keeps exactly the whole-photo matte.
+    let one = decode(&tiles[1]);
+    let photo = Photo {
+        id: &id,
+        image: &one,
+    };
+    let faces = FaceDetector::default()
+        .analyze(d.as_mut(), &photo, &ctx(&cancel))
+        .unwrap()
+        .meta;
+    let single = PeopleMatte::new(&sha, HashMap::from([(id.clone(), faces)]))
+        .analyze(m.as_mut(), &photo, &ctx(&cancel))
+        .unwrap();
+    assert_eq!(single.planes, matte(m.as_mut(), &one).planes);
+}

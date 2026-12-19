@@ -24,6 +24,7 @@ pub mod landmarks;
 pub mod mask;
 pub mod matte;
 pub mod parsing;
+pub mod people;
 pub mod pose;
 pub mod preprocess;
 pub mod runner;
@@ -38,7 +39,7 @@ pub use landmarks::{
     MESH_POINTS, face_crop,
 };
 pub use mask::MaskPlane;
-pub use matte::{MATTE_MODEL, MATTE_TASK, Matte, MatteAnalyzer, REF_SIDE, matte_mask};
+pub use matte::{MATTE_MODEL, MATTE_TASK, Matte, MatteAnalyzer, PeopleMatte, REF_SIDE, matte_mask};
 pub use parsing::{
     FACE, FaceParser, FaceParsing, PARSE_CROP_SCALE, PARSING_MODEL, PARSING_TASK, ParsedFace,
     Region, SKIN, parse_crop, region_mask,

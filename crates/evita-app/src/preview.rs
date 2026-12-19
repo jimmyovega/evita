@@ -401,6 +401,7 @@ impl Preview {
     /// stage that changed since the last render (or the layer being painted).
     pub fn render(&mut self, edits: &EditStack, tints: &[MaskTint]) -> Result<(), String> {
         let t = Instant::now();
+        let edits = &*edits.for_render();
         let steps = steps(edits, self.scale).map_err(|e| e.to_string())?;
         let live_layer = self.live.as_ref().map(|l| l.layer);
         for l in &edits.layers {
@@ -585,6 +586,7 @@ impl Preview {
         tints: &[MaskTint],
     ) -> Result<(), String> {
         let t = Instant::now();
+        let edits = &*edits.for_render();
         let steps = steps(edits, scale).map_err(|e| e.to_string())?;
         let halo_full = (steps.iter().map(|s| s.halo()).sum::<u32>() as f32 / scale).ceil();
         let (fw, fh) = (full.width() as f32, full.height() as f32);

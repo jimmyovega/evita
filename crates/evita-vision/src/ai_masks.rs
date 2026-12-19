@@ -1,10 +1,11 @@
-//! The photo's AI masks from scene analysis, for layer masks (#91): Skin from
-//! face parsing (#103), Subject and Background from the matte (#104).
+//! The photo's AI masks from scene analysis, for layer masks (#91): Skin and
+//! Face from face parsing (#103, #133), Subject and Background from the matte
+//! (#104).
 
 use crate::cache::Entry;
 use crate::landmarks::FaceLandmarks;
 use crate::matte::{Matte, matte_mask};
-use crate::parsing::{FaceParsing, SKIN, kept_faces, region_mask};
+use crate::parsing::{FACE, FaceParsing, SKIN, kept_faces, region_mask};
 use evita_core::mask::Frame;
 use evita_core::{AiMasks, AiSource};
 
@@ -22,7 +23,7 @@ pub struct VisionMasks {
 impl AiMasks for VisionMasks {
     fn has(&self, source: AiSource) -> bool {
         match source {
-            AiSource::Skin => self.parsing.as_ref().is_some_and(|p| {
+            AiSource::Skin | AiSource::Face => self.parsing.as_ref().is_some_and(|p| {
                 kept_faces(p, self.landmarks.as_ref(), self.min_presence)
                     .next()
                     .is_some()
@@ -38,11 +39,11 @@ impl AiMasks for VisionMasks {
             return None;
         }
         Some(match source {
-            AiSource::Skin => region_mask(
+            AiSource::Skin | AiSource::Face => region_mask(
                 self.parsing.as_ref()?,
                 self.landmarks.as_ref(),
                 self.min_presence,
-                SKIN,
+                if source == AiSource::Skin { SKIN } else { FACE },
                 frame,
             ),
             AiSource::Subject => matte_mask(self.matte.as_ref()?, frame),

@@ -92,6 +92,9 @@ pub fn panel(ui: &mut egui::Ui, o: &mut Overlays, state: &State) -> bool {
     egui::CollapsingHeader::new("Face regions")
         .id_salt("overlay-regions")
         .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("From a crop around each face (twice the face box).").weak(),
+            );
             ui.add_enabled_ui(parsed, |ui| {
                 ui.horizontal(|ui| {
                     if ui.small_button("All").clicked() {
@@ -111,7 +114,10 @@ pub fn panel(ui: &mut egui::Ui, o: &mut Overlays, state: &State) -> bool {
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(rect, 2.0, region_colour(*r));
-                                ui.checkbox(&mut o.regions[k], format!("{r:?}"));
+                                let c = ui.checkbox(&mut o.regions[k], r.label());
+                                if let Some(help) = r.help() {
+                                    c.on_hover_text(help);
+                                }
                             });
                             if k % 2 == 1 {
                                 ui.end_row();

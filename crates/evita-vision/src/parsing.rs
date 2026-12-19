@@ -108,11 +108,53 @@ impl Region {
             Region::Hat => &[18],
         }
     }
+
+    /// Name in the editor. Hair and clothes come from a crop around each
+    /// face, so they say so: whole-person hair and clothes are #108.
+    pub fn label(self) -> &'static str {
+        match self {
+            Region::FaceSkin => "Face skin",
+            Region::Nose => "Nose",
+            Region::Brows => "Brows",
+            Region::Eyes => "Eyes",
+            Region::Glasses => "Glasses",
+            Region::Ears => "Ears",
+            Region::Earrings => "Earrings",
+            Region::Mouth => "Mouth",
+            Region::Lips => "Lips",
+            Region::Neck => "Neck",
+            Region::Necklace => "Necklace",
+            Region::Clothes => "Clothes (near the face)",
+            Region::Hair => "Hair (near the face)",
+            Region::Hat => "Hat",
+        }
+    }
+
+    /// Tooltip in the editor, where there is more to say than the label.
+    pub fn help(self) -> Option<&'static str> {
+        match self {
+            Region::Hair | Region::Clothes => Some(
+                "Only within the crop around each face (twice the face box). Whole-person hair and clothes come with human parsing (#108).",
+            ),
+            _ => None,
+        }
+    }
 }
 
-/// The skin a skin retouch works on: face, nose, ears and neck. Body skin
-/// comes later from human parsing (#108).
+/// The skin a skin retouch works on: face, nose, ears and neck, never eyes,
+/// brows or lips. Body skin comes later from human parsing (#108).
 pub const SKIN: &[Region] = &[Region::FaceSkin, Region::Nose, Region::Ears, Region::Neck];
+
+/// The whole face (#133): no neck, hair, hat, clothes or accessories.
+pub const FACE: &[Region] = &[
+    Region::FaceSkin,
+    Region::Nose,
+    Region::Brows,
+    Region::Eyes,
+    Region::Ears,
+    Region::Mouth,
+    Region::Lips,
+];
 
 /// One parsed face.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -661,6 +703,46 @@ mod tests {
             .unwrap();
         assert!(m[300 * 1000 + 500] > 0.99);
         assert_eq!(lm.confident(0.5).count(), 0, "but its mesh isn't shown");
+    }
+
+    /// #133: Face is the whole face and nothing else; Skin never takes eyes,
+    /// brows or lips.
+    #[test]
+    fn face_and_skin_cover_exactly_their_regions() {
+        assert_eq!(
+            FACE,
+            [
+                Region::FaceSkin,
+                Region::Nose,
+                Region::Brows,
+                Region::Eyes,
+                Region::Ears,
+                Region::Mouth,
+                Region::Lips
+            ]
+        );
+        for r in [Region::Neck, Region::Hair, Region::Clothes, Region::Hat] {
+            assert!(!FACE.contains(&r), "{r:?} is not face");
+        }
+        for r in [Region::Eyes, Region::Brows, Region::Lips, Region::Mouth] {
+            assert!(!SKIN.contains(&r), "{r:?} is not skin");
+        }
+        // On a label map: left half neck (14), right half eye (4).
+        let f = face(500.0, 400.0, 200.0);
+        let p = parsed(1000, 800, &[(f, &|x, _| if x < 256 { 14 } else { 4 })]);
+        let masks = VisionMasks {
+            parsing: Some(p),
+            ..Default::default()
+        };
+        let frame = Frame::whole(1000, 800);
+        let whole = masks.raster(AiSource::Face, frame).unwrap();
+        let skin = masks.raster(AiSource::Skin, frame).unwrap();
+        let (neck, eye) = (400 * 1000 + 420, 400 * 1000 + 580);
+        assert!(
+            whole[neck] < 0.01 && whole[eye] > 0.99,
+            "face: eye, not neck"
+        );
+        assert!(skin[neck] > 0.99 && skin[eye] < 0.01, "skin: neck, not eye");
     }
 
     #[test]

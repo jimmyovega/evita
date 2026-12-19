@@ -241,6 +241,56 @@ fn all_exif_orientations_give_the_same_mesh() {
     }
 }
 
+/// #132: the detector can misread a three-quarter face's tilt by about 20°,
+/// and one pass of the landmarker fixes only part of a crooked crop. With the
+/// detector's eye points turned 20° either way, the re-cropped mesh matches
+/// the mesh from the true keypoints.
+#[test]
+fn a_crooked_detector_crop_is_recovered() {
+    let Some((mut det, mut lm, sha)) = sessions(BackendKind::Cpu) else {
+        return;
+    };
+    let Some(img) = load("face-portrait-unsplash") else {
+        eprintln!("skipped: no fixtures");
+        return;
+    };
+    let (d, base) = analyse(det.as_mut(), lm.as_mut(), &sha, &img);
+    assert_eq!(base.meshes.len(), 1);
+    let id = ImageId::of_bytes(b"test");
+    let cancel = CancelToken::default();
+    let photo = Photo {
+        id: &id,
+        image: &img,
+    };
+    for degrees in [-20.0f32, 20.0] {
+        let mut crooked = d.clone();
+        let face = &mut crooked.faces[0];
+        let [re, le, ..] = face.keypoints;
+        let mid = Point::new((re.x + le.x) / 2.0, (re.y + le.y) / 2.0);
+        let (s, c) = degrees.to_radians().sin_cos();
+        let turn = |p: Point| {
+            let (x, y) = (p.x - mid.x, p.y - mid.y);
+            Point::new(mid.x + x * c - y * s, mid.y + x * s + y * c)
+        };
+        face.keypoints[0] = turn(re);
+        face.keypoints[1] = turn(le);
+        let l = FaceLandmarker::new(&sha, HashMap::from([(id.clone(), crooked)]))
+            .analyze(lm.as_mut(), &photo, &ctx(&cancel))
+            .unwrap()
+            .meta;
+        let (m, b) = (&l.meshes[0], &base.meshes[0]);
+        let e = nme(m, b);
+        let tilt = (m.eye_angle() - b.eye_angle()).to_degrees().abs();
+        eprintln!(
+            "detector eyes turned {degrees}°: NME {e:.4}, eye line off by {tilt:.2}°, presence {:.3} (base {:.3})",
+            m.presence, b.presence
+        );
+        assert!(m.presence >= 0.5, "{degrees}°: presence {}", m.presence);
+        assert!(e < tol::landmarks::RECROP_NME, "{degrees}°: NME {e:.4}");
+        assert!(tilt < 1.0, "{degrees}°: eye line off by {tilt:.2}°");
+    }
+}
+
 /// Golden meshes from public fixtures (committed, coordinates only). Set
 /// `EVITA_UPDATE_GOLDEN=1` to rewrite them after an intended change.
 #[test]

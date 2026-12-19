@@ -226,6 +226,8 @@ fn open_gpu() -> Option<(GpuContext, Kernels)> {
 
 /// The AI mask sources the edits use.
 fn ai_sources(ops: &EditStack) -> Vec<AiSource> {
+    // Whole-image skin smoothing needs the Skin mask too (#139).
+    let ops = &*ops.for_render();
     let mut v: Vec<AiSource> = ops
         .layers
         .iter()
@@ -284,7 +286,7 @@ impl Analysis {
         for a in ai_sources(ops) {
             let stage = match a {
                 AiSource::Subject | AiSource::Background => Stage::Matte,
-                AiSource::Skin => Stage::Parsing,
+                AiSource::Skin | AiSource::Face => Stage::Parsing,
             };
             if let Some((_, why)) = scene.failures.iter().find(|(s, _)| *s == stage) {
                 bail!("the {} mask needs {}: {why}", a.label(), stage.name());

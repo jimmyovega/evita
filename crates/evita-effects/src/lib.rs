@@ -86,6 +86,15 @@ pub const EFFECTS: &[EffectSpec] = &[
                 default: 0.8,
                 integer: false,
             },
+            // Whole-image op only: 0 detected skin, 1 the whole photo (#139;
+            // see `EditStack::for_render`).
+            ParamSpec {
+                name: "everywhere",
+                min: 0.0,
+                max: 1.0,
+                default: 0.0,
+                integer: true,
+            },
         ],
     },
 ];
@@ -328,7 +337,9 @@ fn op_step(i: usize, op: &EditOp, scale: f32, layer: Option<usize>) -> Result<St
 }
 
 /// Validate the enabled ops and turn them into steps at `scale`: whole-image
-/// ops, then the ops of each visible layer in order. Hidden layers are skipped
+/// ops, then the ops of each visible layer in order. Pass the stack through
+/// `EditStack::for_render` first (as every renderer does), or whole-image
+/// skin smoothing is not limited to skin. Hidden layers are skipped
 /// (and not validated, like disabled ops).
 pub fn steps(edits: &EditStack, scale: f32) -> Result<Vec<Step>, EffectError> {
     assert!(scale > 0.0 && scale.is_finite(), "scale must be positive");
@@ -391,6 +402,7 @@ pub fn render_with(
     opts: RenderOptions,
     ai: &dyn AiMasks,
 ) -> Result<(ImageF32, RenderReport), EffectError> {
+    let edits = &*edits.for_render();
     let steps = steps(edits, opts.scale)?;
     let mut report = RenderReport::default();
     if steps.is_empty() {
@@ -431,6 +443,7 @@ pub fn render_gpu_tiled(
     img: &ImageF32,
     tile_size: u32,
 ) -> Result<ImageF32, Box<dyn std::error::Error>> {
+    let edits = &*edits.for_render();
     let steps = steps(edits, 1.0)?;
     let frame = Frame::whole(img.width(), img.height());
     let rasters = layer_rasters(edits, &steps, frame, &NoAiMasks);
@@ -812,6 +825,71 @@ mod tests {
                 assert_eq!(part.get(x, y), full.get(x0 + x, y0 + y), "({x},{y})");
             }
         }
+    }
+
+    /// #139: whole-image skin smoothing changes detected skin only; outside
+    /// the Skin mask pixels are identical. "Everywhere" renders as before, and
+    /// with no analysis nothing changes.
+    #[test]
+    fn whole_image_smoothing_stays_on_detected_skin() {
+        struct LeftHalfSkin;
+        impl AiMasks for LeftHalfSkin {
+            fn has(&self, s: evita_core::AiSource) -> bool {
+                s == evita_core::AiSource::Skin
+            }
+            fn raster(&self, s: evita_core::AiSource, f: Frame) -> Option<Vec<f32>> {
+                self.has(s).then(|| {
+                    (0..f.len())
+                        .map(|i| f32::from(u8::from((f.x0 + (i as u32 % f.w)) < f.full_w / 2)))
+                        .collect()
+                })
+            }
+        }
+        let (w, h) = (32, 24);
+        let data = (0..w * h * 4)
+            .map(|i| ((i * 7919) % 101) as f32 / 101.0)
+            .collect();
+        let src = ImageF32::from_raw(w, h, data).unwrap();
+        let smooth = EditOp::new("skin.smooth")
+            .with("amount", 1.0)
+            .with("size", 6.0);
+        let (out, _) = render_with(
+            &global(std::slice::from_ref(&smooth)),
+            src.clone(),
+            None,
+            RenderOptions::default(),
+            &LeftHalfSkin,
+        )
+        .unwrap();
+        let px = |im: &ImageF32, x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            im.pixels()[i..i + 4].to_vec()
+        };
+        for y in 0..h {
+            for x in w / 2..w {
+                assert_eq!(px(&out, x, y), px(&src, x, y), "({x}, {y}) is not skin");
+            }
+        }
+        assert!((0..w / 2).any(|x| px(&out, x, h / 2) != px(&src, x, h / 2)));
+
+        let everywhere = smooth.clone().with(evita_core::EVERYWHERE, 1.0);
+        let (all, _) = render_with(
+            &global(&[everywhere]),
+            src.clone(),
+            None,
+            RenderOptions::default(),
+            &LeftHalfSkin,
+        )
+        .unwrap();
+        let p = skin_params(&[1.0, 6.0, 0.8], 1.0);
+        assert_eq!(
+            all,
+            cpu::skin_smooth(&src, None, p),
+            "everywhere: as before"
+        );
+
+        let (none, _) = render(&global(&[smooth]), src.clone(), None).unwrap();
+        assert_eq!(none, src, "no analysis: nothing changes");
     }
 
     #[test]

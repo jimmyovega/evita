@@ -18,8 +18,13 @@
 //! - **2** (M3, #91): whole-image ops plus local layers ([`crate::layer`]).
 //!   Version 1 files are migrated on load: unmasked ops stay whole-image ops,
 //!   and each masked op (in M2, skin smoothing with its painted mask) becomes
-//!   one layer holding that op with the mask as its brush source. Files are
-//!   always written as the current version.
+//!   one layer holding that op with the mask as its brush source.
+//! - **3** (M3, #133, #139): the Face AI source, and whole-image skin
+//!   smoothing applies to detected skin unless its `everywhere` parameter is 1.
+//!   Older files are migrated on load: their whole-image skin smoothing
+//!   gets `everywhere` = 1, so it renders as it did.
+//!
+//! Files are always written as the current version.
 
 use crate::edit::{EditOp, EffectId};
 use crate::layer::{EditStack, Layer, LayerId, MaskSpec};
@@ -33,9 +38,9 @@ use std::{
 use thiserror::Error;
 
 /// The project-file version this build writes and reads.
-pub const PROJECT_VERSION: u32 = 2;
+pub const PROJECT_VERSION: u32 = 3;
 /// The preset-file version this build writes and reads.
-pub const PRESET_VERSION: u32 = 2;
+pub const PRESET_VERSION: u32 = 3;
 /// The oldest project and preset version this build still reads (migrated).
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -172,7 +177,8 @@ impl Preset {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let mut p: Self = match parse_versioned(bytes, "preset", PRESET_VERSION)? {
+        let (version, bytes) = parse_versioned(bytes, "preset", PRESET_VERSION)?;
+        let mut p: Self = match (version, bytes) {
             (1, bytes) => {
                 let v1: PresetV1 = parse(bytes, "preset")?;
                 let e = migrate_ops(v1.ops);
@@ -187,6 +193,11 @@ impl Preset {
         };
         check_str("preset", &p.name)?;
         check_edits("preset", &p.ops, &p.layers)?;
+        if version < 3 {
+            smooth_everywhere(&mut p.ops);
+        }
+        // Saved again, it is a current file (and must not be migrated twice).
+        p.version = PRESET_VERSION;
         // One of each AI source per mask (#140), for files written before.
         crate::layer::dedup_mask_sources(&mut p.layers);
         Ok(p)
@@ -203,7 +214,8 @@ impl Preset {
 
 impl Project {
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let mut p: Self = match parse_versioned(bytes, "project", PROJECT_VERSION)? {
+        let (version, bytes) = parse_versioned(bytes, "project", PROJECT_VERSION)?;
+        let mut p: Self = match (version, bytes) {
             (1, bytes) => {
                 let v1: ProjectV1 = parse(bytes, "project")?;
                 Project {
@@ -230,7 +242,11 @@ impl Project {
         // One of each AI source per mask (#140), for files written before.
         for img in &mut p.images {
             crate::layer::dedup_mask_sources(&mut img.layers);
+            if version < 3 {
+                smooth_everywhere(&mut img.ops);
+            }
         }
+        p.version = PROJECT_VERSION;
         Ok(p)
     }
 
@@ -344,6 +360,19 @@ fn canonical_prefix(p: &Path) -> PathBuf {
             }
             _ => return p.to_path_buf(),
         }
+    }
+}
+
+/// Files before version 3 smoothed the whole photo with whole-image skin
+/// smoothing; keep it that way (#139).
+fn smooth_everywhere(ops: &mut [EditOp]) {
+    for op in ops
+        .iter_mut()
+        .filter(|o| o.effect.0 == crate::layer::SKIN_SMOOTH)
+    {
+        op.params
+            .entry(crate::layer::EVERYWHERE.to_owned())
+            .or_insert(1.0);
     }
 }
 
@@ -679,9 +708,9 @@ mod tests {
         assert_eq!(l.mask.sources.len(), 1);
         assert!(!l.mask.invert);
         assert!(p.images[1].ops.is_empty() && p.images[1].layers.is_empty());
-        // Saved as version 2, and reads back identically.
+        // Saved as the current version, and reads back identically.
         let json = p.to_json();
-        assert!(json.contains("\"version\": 2"), "{json}");
+        assert!(json.contains("\"version\": 3"), "{json}");
         assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
     }
 
@@ -737,6 +766,46 @@ mod tests {
             Project::from_json(p.to_json().as_bytes()),
             Err(ProjectError::TooLarge { .. })
         ));
+    }
+
+    /// #139: files before version 3 smoothed the whole photo; they still do.
+    /// A current file keeps its choice, and a migrated file saved again is
+    /// not migrated twice.
+    #[test]
+    fn older_whole_image_smoothing_stays_everywhere() {
+        use crate::layer::EVERYWHERE;
+        let v2 = br#"{"version":2,"images":[{"source":"a.jpg",
+            "ops":[{"effect":"skin.smooth","params":{"amount":0.5}}],
+            "layers":[{"id":1,"ops":[{"effect":"skin.smooth"}]}]}]}"#;
+        let p = Project::from_json(v2).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION);
+        assert_eq!(p.images[0].ops[0].params[EVERYWHERE], 1.0);
+        assert!(
+            !p.images[0].layers[0].ops[0].params.contains_key(EVERYWHERE),
+            "a layer's mask limits it already"
+        );
+        let pr = Preset::from_json(br#"{"version":2,"name":"s","ops":[{"effect":"skin.smooth"}]}"#)
+            .unwrap();
+        assert_eq!(pr.ops[0].params[EVERYWHERE], 1.0);
+        // Current files: no parameter means detected skin, and stays so.
+        let mut cur = p.clone();
+        cur.images[0].ops[0].params.remove(EVERYWHERE);
+        let back = Project::from_json(cur.to_json().as_bytes()).unwrap();
+        assert_eq!(back, cur);
+        assert!(crate::layer::smooths_detected_skin(&back.images[0].ops[0]));
+    }
+
+    /// #133: the Face source round-trips.
+    #[test]
+    fn face_source_round_trips() {
+        use crate::layer::{AiSource, Combine};
+        let mut l = Layer::new(LayerId(1), "Face");
+        l.mask.add_ai(AiSource::Face, Combine::Add);
+        let mut p = sample();
+        p.images[0].layers.push(l);
+        let json = p.to_json();
+        assert!(json.contains("\"face\""), "{json}");
+        assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
     }
 
     #[test]
@@ -806,9 +875,9 @@ mod tests {
     fn versions_are_checked_first() {
         // Newer file with fields this build doesn't know: the message is about
         // the version, not the field.
-        let newer = br#"{"version": 3, "images": [], "groups": {}}"#;
+        let newer = br#"{"version": 4, "images": [], "groups": {}}"#;
         let e = Project::from_json(newer).unwrap_err().to_string();
-        assert!(e.contains("version 3") && e.contains("Update Evita"), "{e}");
+        assert!(e.contains("version 4") && e.contains("Update Evita"), "{e}");
         for bad in [&br#"{"version": 0}"#[..], br#"{"images": []}"#] {
             let e = Project::from_json(bad).unwrap_err().to_string();
             assert!(e.contains("unsupported version"), "{e}");

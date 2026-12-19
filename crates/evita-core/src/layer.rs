@@ -14,6 +14,11 @@
 //! then each visible layer in order; every op of a layer is limited by that
 //! layer's mask, exactly as an M2 op with a brush mask was.
 //!
+//! Whole-image skin smoothing applies to detected skin (#139) unless its
+//! `everywhere` parameter is set: [`EditStack::for_render`] turns it into a
+//! built-in layer masked by [`AiSource::Skin`], so every renderer (preview,
+//! export, CLI) limits it the way it limits any layer.
+//!
 //! Order: `EditStack::layers` is render order, first applied first. The
 //! editor lists it from the top, as Photoshop and Lightroom do: the last layer
 //! is shown first, is applied last and so wins where masks overlap (#138).
@@ -21,6 +26,7 @@
 use crate::mask::{Frame, Mask, MaskError};
 use crate::{EditOp, project::MAX_STRING};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Most layers on one photo.
@@ -96,23 +102,35 @@ impl Combine {
 }
 
 /// An AI mask, referenced by kind. Its pixels come from scene analysis
-/// (#83 subject/background, #103 skin), computed per photo and cached.
+/// (#83 subject/background, #103 skin, #133 face), computed per photo and
+/// cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiSource {
     Subject,
     Background,
+    /// Skin only: never eyes, brows or lips. Face and neck for now; body skin
+    /// with human parsing (#108).
     Skin,
+    /// The whole face (#133): skin, nose, brows, eyes, lips, mouth, ears. No
+    /// neck, hair, hat or clothes.
+    Face,
 }
 
 impl AiSource {
-    pub const ALL: [AiSource; 3] = [AiSource::Subject, AiSource::Background, AiSource::Skin];
+    pub const ALL: [AiSource; 4] = [
+        AiSource::Subject,
+        AiSource::Background,
+        AiSource::Face,
+        AiSource::Skin,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             AiSource::Subject => "Subject",
             AiSource::Background => "Background",
             AiSource::Skin => "Skin",
+            AiSource::Face => "Face",
         }
     }
 }
@@ -480,6 +498,68 @@ impl EditStack {
     }
 }
 
+/// The skin smoothing effect's id.
+pub const SKIN_SMOOTH: &str = "skin.smooth";
+/// Its parameter that makes a whole-image op apply everywhere (1) rather than
+/// to detected skin (0, the default; #139). Ignored in a layer, whose mask
+/// limits it instead.
+pub const EVERYWHERE: &str = "everywhere";
+/// Ids of the built-in layers [`EditStack::for_render`] adds, counting down
+/// from here; user layers count up from 1.
+pub const BUILT_IN_LAYER_IDS: u32 = u32::MAX;
+
+/// Whether a whole-image op is skin smoothing limited to detected skin.
+pub fn smooths_detected_skin(op: &EditOp) -> bool {
+    op.effect.0 == SKIN_SMOOTH && op.params.get(EVERYWHERE).is_none_or(|v| *v < 0.5)
+}
+
+impl EditStack {
+    /// The stack as renderers see it (#139). Whole-image skin smoothing on
+    /// detected skin becomes a built-in layer masked by [`AiSource::Skin`]
+    /// (empty until analysis has found skin, so it changes nothing then). The
+    /// whole-image ops after it move into an unmasked built-in layer, so the
+    /// order of every op is kept. Borrowed unchanged when there is none.
+    pub fn for_render(&self) -> Cow<'_, EditStack> {
+        let Some(first) = self.ops.iter().position(smooths_detected_skin) else {
+            return Cow::Borrowed(self);
+        };
+        let mut built: Vec<Layer> = Vec::new();
+        let mut next = BUILT_IN_LAYER_IDS;
+        for op in &self.ops[first..] {
+            let skin = smooths_detected_skin(op);
+            let extend = built
+                .last()
+                .is_some_and(|l: &Layer| !skin && !l.mask.has_ai(AiSource::Skin));
+            if extend {
+                built.last_mut().expect("checked").ops.push(op.clone());
+                continue;
+            }
+            let mut mask = MaskSpec::default();
+            if skin {
+                mask.add_ai(AiSource::Skin, Combine::Add);
+            } else {
+                mask.invert = true; // Nothing, inverted: everywhere.
+            }
+            built.push(Layer {
+                id: LayerId(next),
+                name: if skin { "Detected skin" } else { "Whole image" }.into(),
+                visible: true,
+                color: PALETTE[0],
+                mask,
+                ops: vec![op.clone()],
+            });
+            next -= 1;
+        }
+        Cow::Owned(EditStack {
+            ops: self.ops[..first].to_vec(),
+            layers: built
+                .into_iter()
+                .chain(self.layers.iter().cloned())
+                .collect(),
+        })
+    }
+}
+
 /// Drop repeated AI sources in every layer's mask ([`MaskSpec::dedup_ai`]);
 /// how many were dropped in all.
 pub fn dedup_mask_sources(layers: &mut [Layer]) -> usize {
@@ -800,6 +880,57 @@ mod tests {
         );
         assert_eq!(old.brush_index(), Some(3), "brush untouched");
         assert_eq!(old.dedup_ai(), 0);
+    }
+
+    /// #139: whole-image skin smoothing renders through a built-in layer
+    /// masked by detected skin; ops after it keep their order, unmasked.
+    #[test]
+    fn whole_image_skin_smoothing_renders_on_detected_skin() {
+        let exposure = EditOp::new("exposure").with("ev", 0.5);
+        let skin = EditOp::new(SKIN_SMOOTH).with("amount", 0.6);
+        let blur = EditOp::new("blur.box").with("radius", 2.0);
+        let user = Layer::new(LayerId(1), "Mask 1");
+
+        let plain = EditStack {
+            ops: vec![exposure.clone()],
+            layers: vec![user.clone()],
+        };
+        assert!(matches!(plain.for_render(), Cow::Borrowed(_)));
+        let everywhere = EditStack {
+            ops: vec![exposure.clone(), skin.clone().with(EVERYWHERE, 1.0)],
+            layers: Vec::new(),
+        };
+        assert!(matches!(everywhere.for_render(), Cow::Borrowed(_)));
+
+        let s = EditStack {
+            ops: vec![exposure.clone(), skin.clone(), blur.clone()],
+            layers: vec![user.clone()],
+        };
+        let r = s.for_render();
+        assert_eq!(r.ops, [exposure]);
+        let ids: Vec<u32> = r.layers.iter().map(|l| l.id.0).collect();
+        assert_eq!(ids, [BUILT_IN_LAYER_IDS, BUILT_IN_LAYER_IDS - 1, 1]);
+        assert_eq!(r.layers[0].ops, [skin]);
+        assert!(r.layers[0].mask.has_ai(AiSource::Skin) && !r.layers[0].mask.invert);
+        assert_eq!(r.layers[1].ops, [blur]);
+        assert!(r.layers[1].mask.sources.is_empty() && r.layers[1].mask.invert);
+        // The unmasked layer covers everything; skin is empty without analysis.
+        let f = Frame::whole(3, 2);
+        assert!(
+            r.layers[1]
+                .mask
+                .rasterize_region(f, &NoAiMasks)
+                .iter()
+                .all(|&v| v == 1.0)
+        );
+        assert!(
+            r.layers[0]
+                .mask
+                .rasterize_region(f, &NoAiMasks)
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert_eq!(r.layers[2], user);
     }
 
     #[test]

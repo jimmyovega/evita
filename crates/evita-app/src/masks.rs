@@ -8,7 +8,7 @@
 //! layer). Every action is one undo step.
 
 use crate::edits::{EXPOSURE, Edits, SKIN, Target};
-use evita_core::{AiMasks, AiSource, Combine, LayerId, MaskSource};
+use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource};
 
 /// What a panel did this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +40,22 @@ pub fn ai_missing_reason(s: AiSource) -> &'static str {
         AiSource::Subject | AiSource::Background => {
             "Not computed yet: subject and background come from the matte in scene analysis (see Analysis below). Until then this source is empty."
         }
+        AiSource::Skin | AiSource::Face => {
+            "Not computed yet, or no face found: face and skin masks come from face parsing in scene analysis (see Analysis below). Until then this source is empty."
+        }
+    }
+}
+
+/// What an AI source covers (#133).
+pub fn ai_source_help(s: AiSource) -> &'static str {
+    match s {
+        AiSource::Subject => "The people in the photo, from the matte",
+        AiSource::Background => "Everything but the people, from the matte",
+        AiSource::Face => {
+            "The whole face: skin, nose, brows, eyes, lips, mouth and ears. No neck, hair or clothes"
+        }
         AiSource::Skin => {
-            "Not computed yet, or no face found: the skin mask comes from face parsing in scene analysis (see Analysis below). Until then this source is empty."
+            "Skin only, never eyes, brows or lips: face and neck for now; body skin comes with human parsing (#108)"
         }
     }
 }
@@ -242,7 +256,7 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
             let r = if present {
                 r.on_disabled_hover_text("Already in this mask")
             } else if ai.has(a) {
-                r
+                r.on_hover_text(ai_source_help(a))
             } else {
                 r.on_hover_text(ai_missing_reason(a))
             };
@@ -267,7 +281,7 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
 }
 
 /// Exposure and skin smoothing for the selected target.
-pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits) -> Outcome {
+pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcome {
     let mut out = Outcome::default();
     let t = e.selected();
     let title = match e.selected_layer() {
@@ -322,13 +336,38 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits) -> Outcome {
         }
     }
     if t == Target::Global {
-        ui.label(
-            egui::RichText::new(
-                "Applies to the whole photo. To limit it, add a mask or paint with the brush (B).",
-            )
-            .weak(),
-        );
+        out.merge(skin_target(ui, e, ai));
     }
+    out
+}
+
+/// Where whole-image skin smoothing applies (#139): detected skin, or the
+/// whole photo when asked for.
+fn skin_target(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcome {
+    let mut out = Outcome::default();
+    let t = Target::Global;
+    let mut everywhere = e.param(t, SKIN, EVERYWHERE) >= 0.5;
+    if ui
+        .checkbox(&mut everywhere, "Everywhere")
+        .on_hover_text(
+            "Smooth the whole photo, not only detected skin. Walls, clothes and hair lose their shape too",
+        )
+        .changed()
+    {
+        // Choosing where doesn't switch smoothing on.
+        let was_on = e.enabled(t, SKIN);
+        e.set_param(t, SKIN, EVERYWHERE, if everywhere { 1.0 } else { 0.0 });
+        e.set_enabled(t, SKIN, was_on);
+        out.step("Skin smoothing target");
+    }
+    let note = if everywhere {
+        "Applies to the whole photo."
+    } else if ai.has(AiSource::Skin) {
+        "Applies to detected skin. To change where, add a mask or paint with the brush (B)."
+    } else {
+        "No skin detected: smoothing would apply everywhere, so it changes nothing until you tick Everywhere or add a mask."
+    };
+    ui.label(egui::RichText::new(note).weak());
     out
 }
 
@@ -336,7 +375,7 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits) -> Outcome {
 pub fn side(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks, show_mask: &mut bool) -> Outcome {
     let mut out = masks_panel(ui, e, show_mask);
     ui.add_space(8.0);
-    out.merge(adjustments(ui, e));
+    out.merge(adjustments(ui, e, ai));
     if e.selected_layer().is_some() {
         ui.add_space(8.0);
         out.merge(mask_sources(ui, e, ai));

@@ -1239,7 +1239,24 @@ impl EditorApp {
         if self.needs_render {
             self.needs_render = false;
             let t = std::time::Instant::now();
-            crate::logging::debug(|| format!("preview render start: {:?}", edits.stack()));
+            // A summary, not the stack: the stack holds every brush point and
+            // made debug logs grow by megabytes a minute while painting.
+            crate::logging::debug(|| {
+                let s = edits.stack();
+                let points: usize = s
+                    .layers
+                    .iter()
+                    .filter_map(|l| l.mask.brush())
+                    .flat_map(|m| &m.strokes)
+                    .map(|st| st.points.len())
+                    .sum();
+                format!(
+                    "preview render start: {} ops, {} layers, {} mask sources, {points} brush points",
+                    s.ops.len(),
+                    s.layers.len(),
+                    s.layers.iter().map(|l| l.mask.sources.len()).sum::<usize>()
+                )
+            });
             if let Err(e) = cur.preview.render(edits.stack(), &tints) {
                 privacy::log(&format!("preview render failed: {e}"));
                 self.error = Some(format!("Preview failed: {e}"));

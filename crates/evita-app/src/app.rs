@@ -138,6 +138,15 @@ pub struct EditorApp {
     /// and what the user chose there (#141).
     close_prompt: bool,
     close_when: Option<CloseWhen>,
+    /// Saved edits between sessions (#137); `None` without a data folder.
+    edits_store: Option<crate::autosave::Store>,
+    /// The current photo's committed edits waiting to be saved, and since
+    /// when they last changed.
+    pending_save: Option<(evita_core::EditStack, Instant)>,
+    /// Edit > Revert to original is asking for confirmation.
+    revert_prompt: bool,
+    /// Shown after the photo's name in the status line once it opens.
+    status_note: Option<String>,
     last_export_s: Option<f32>,
     status: String,
     error: Option<String>,
@@ -224,6 +233,10 @@ impl EditorApp {
             export_rx: None,
             close_prompt: false,
             close_when: None,
+            edits_store: crate::autosave::Store::open(),
+            pending_save: None,
+            revert_prompt: false,
+            status_note: None,
             last_export_s: None,
             status: "Open photos to start (File > Open, or drop files here).".into(),
             error: None,
@@ -268,6 +281,7 @@ impl EditorApp {
             return;
         }
         self.finish_stroke(true);
+        self.save_edits(true);
         self.selected = Some(index);
         self.reveal_selected = true;
         let p = &mut self.photos[index];
@@ -310,6 +324,10 @@ impl EditorApp {
             ));
         }
         p.status = Status::Ready;
+        if p.content.is_none() {
+            p.content.clone_from(&loaded.content);
+            restore_edits(p, self.edits_store.as_ref(), &mut self.status_note);
+        }
         let (Some(sh), Some(r)) = (self.gpu.clone(), renderer) else {
             self.error = Some("No GPU available: the editor needs one to preview.".into());
             return;
@@ -331,6 +349,9 @@ impl EditorApp {
             }
         }
         self.status = format!("{} — {}×{}", p.name, dims[0], dims[1]);
+        if let Some(note) = self.status_note.take() {
+            self.status = format!("{} · {note}", self.status);
+        }
         self.current = Some(Current {
             index,
             loaded,
@@ -665,6 +686,18 @@ impl EditorApp {
                 if ui.add_enabled(r, egui::Button::new("Redo  Ctrl+Shift+Z")).clicked() {
                     self.redo();
                 }
+                ui.separator();
+                let edited = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| self.photos[c.index].edits.is_edited());
+                if ui
+                    .add_enabled(edited, egui::Button::new("Revert to original…"))
+                    .on_hover_text("Remove every edit of this photo, including the saved ones")
+                    .clicked()
+                {
+                    self.revert_prompt = true;
+                }
             });
             ui.menu_button("View", |ui| {
                 if ui.button("Fit  F").clicked() {
@@ -802,8 +835,18 @@ impl EditorApp {
         egui::ScrollArea::vertical()
             .max_height(180.0)
             .show(ui, |ui| {
+                let start = if e.was_restored() {
+                    "Restored edits"
+                } else {
+                    "Original"
+                };
                 if ui
-                    .selectable_label(e.history().is_empty(), "Original")
+                    .selectable_label(e.history().is_empty(), start)
+                    .on_hover_text(if e.was_restored() {
+                        "Edits saved in an earlier session (Edit > Revert to original removes them)"
+                    } else {
+                        "The photo as it was opened"
+                    })
                     .clicked()
                 {
                     undo_to = Some(0);
@@ -1293,6 +1336,93 @@ fn draw_live_stroke(
 }
 
 impl EditorApp {
+    /// Save edits that changed (#137). `force`: every photo's, now (switching
+    /// photos, closing); otherwise the current photo's, once its edits have
+    /// been still for [`crate::autosave::IDLE_SECS`].
+    fn save_edits(&mut self, force: bool) {
+        let Some(store) = &self.edits_store else {
+            return;
+        };
+        if !force {
+            let Some(cur) = &self.current else { return };
+            let p = &self.photos[cur.index];
+            let now = p.edits.committed();
+            if *now == p.saved {
+                self.pending_save = None;
+                return;
+            }
+            match &self.pending_save {
+                Some((s, since))
+                    if s == now && since.elapsed().as_secs_f32() >= crate::autosave::IDLE_SECS => {}
+                Some((s, _)) if s == now => return,
+                _ => {
+                    self.pending_save = Some((now.clone(), Instant::now()));
+                    return;
+                }
+            }
+        }
+        self.pending_save = None;
+        for p in &mut self.photos {
+            let (Some(key), now) = (&p.content, p.edits.committed()) else {
+                continue;
+            };
+            if *now == p.saved {
+                continue;
+            }
+            match store.save(key, now) {
+                Ok(bytes) => {
+                    crate::logging::debug(|| format!("edits saved for {}: {bytes} bytes", p.id));
+                    p.saved = now.clone();
+                }
+                Err(e) => privacy::log(&format!("could not save the edits of {}: {e}", p.id)),
+            }
+        }
+    }
+
+    /// Edit > Revert to original: asks, then drops every edit of the current
+    /// photo, saved ones included (#137).
+    fn revert_dialog(&mut self, ctx: &egui::Context) {
+        if !self.revert_prompt {
+            return;
+        }
+        let Some(i) = self.current.as_ref().map(|c| c.index) else {
+            self.revert_prompt = false;
+            return;
+        };
+        let name = self.photos[i].name.clone();
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("revert-original")).show(ctx, |ui| {
+            ui.heading("Revert to original?");
+            ui.label(format!(
+                "This removes every edit of {name}, including the saved ones. It can't be undone."
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Revert").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(yes) = answer else { return };
+        self.revert_prompt = false;
+        if !yes {
+            return;
+        }
+        self.finish_stroke(false);
+        let p = &mut self.photos[i];
+        p.edits = crate::edits::Edits::default();
+        p.saved = evita_core::EditStack::default();
+        if let (Some(store), Some(key)) = (&self.edits_store, &p.content) {
+            store.remove(key);
+        }
+        privacy::log(&format!("reverted {} to the original", p.id));
+        self.pending_save = None;
+        self.needs_render = true;
+        self.status = format!("{name}: reverted to the original");
+    }
+
     /// Closing during an export asks first, then waits or cancels (#141).
     /// With no export running, closing works as before.
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -1301,7 +1431,13 @@ impl EditorApp {
             .export_rx
             .as_ref()
             .is_some_and(export::Running::writing);
-        if ctx.input(|i| i.viewport().close_requested()) && exporting {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing {
+            // Keep the edits, whatever happens next (#137).
+            self.finish_stroke(true);
+            self.save_edits(true);
+        }
+        if closing && exporting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.close_when.is_none() {
                 self.close_prompt = true;
@@ -1371,6 +1507,49 @@ impl EditorApp {
             None => {}
         }
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+/// Restore a photo's saved edits when it is first opened (#137). Edits made
+/// before it finished opening win over the saved ones.
+fn restore_edits(
+    p: &mut crate::photo::Photo,
+    store: Option<&crate::autosave::Store>,
+    note: &mut Option<String>,
+) {
+    use crate::autosave::Loaded;
+    let (Some(store), Some(key)) = (store, &p.content) else {
+        return;
+    };
+    match store.load(key) {
+        Loaded::None => {}
+        _ if p.edits.is_edited() => {}
+        Loaded::Edits {
+            stack,
+            from_previous,
+        } => {
+            privacy::log(&format!(
+                "restored the edits of {}: {} layers{}",
+                p.id,
+                stack.layers.len(),
+                if from_previous {
+                    ", from the previous copy"
+                } else {
+                    ""
+                }
+            ));
+            p.saved = stack.clone();
+            p.edits = crate::edits::Edits::restored(stack);
+            *note = Some(if from_previous {
+                "edits restored (the latest save was damaged; this is the one before)".into()
+            } else {
+                "edits restored".into()
+            });
+        }
+        Loaded::Unreadable(e) => {
+            privacy::log(&format!("saved edits of {} unreadable: {e}", p.id));
+            *note = Some("saved edits could not be read".into());
+        }
     }
 }
 
@@ -1459,6 +1638,8 @@ impl eframe::App for EditorApp {
             .show(ui, |ui| self.canvas(ui));
 
         self.handle_close(&ctx);
+        self.save_edits(false);
+        self.revert_dialog(&ctx);
 
         if let Some(msg) = self.error.clone() {
             egui::Window::new("Problem")
@@ -1541,6 +1722,35 @@ mod tint_tests {
         assert!(detail_current(&tile, &[], true, e.stack(), &t));
         assert!(!detail_current(&tile, &[], false, e.stack(), &t));
         assert!(detail_current(e.stack(), &t, false, e.stack(), &t));
+    }
+
+    /// Opening a photo restores its saved edits once (#137); edits made
+    /// before it finished opening are kept instead.
+    #[test]
+    fn opening_restores_saved_edits() {
+        let dir = crate::autosave::edits_dir().unwrap().join("open");
+        let store = crate::autosave::Store::new(dir);
+        let mut saved = Edits::default();
+        saved.set_param(Target::Global, crate::edits::EXPOSURE, "ev", 0.5);
+        saved.commit("Exposure");
+        store.save("k1", saved.committed()).unwrap();
+
+        let mut p = crate::photo::Photo::new(PathBuf::from("a.jpg"));
+        p.content = Some("k1".into());
+        let mut note = None;
+        restore_edits(&mut p, Some(&store), &mut note);
+        assert_eq!(p.edits.stack(), saved.committed());
+        assert!(p.edits.was_restored() && note.is_some());
+        assert_eq!(&p.saved, saved.committed(), "not saved again");
+
+        let mut q = crate::photo::Photo::new(PathBuf::from("b.jpg"));
+        q.content = Some("k1".into());
+        q.edits
+            .set_param(Target::Global, crate::edits::EXPOSURE, "ev", -1.0);
+        q.edits.commit("Exposure");
+        let before = q.edits.stack().clone();
+        restore_edits(&mut q, Some(&store), &mut None);
+        assert_eq!(q.edits.stack(), &before, "newer edits win");
     }
 
     /// Closing during an export (#141): held while asking or waiting; closes

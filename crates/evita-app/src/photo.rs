@@ -37,6 +37,10 @@ pub struct Photo {
     pub dims: Option<[u32; 2]>,
     /// Scene analysis (#106); kept while the session lasts.
     pub analysis: crate::analysis::State,
+    /// Content key its edits are saved under, once opened (#137).
+    pub content: Option<String>,
+    /// The committed edits last saved to disk (or restored from it).
+    pub saved: evita_core::EditStack,
 }
 
 impl std::fmt::Debug for Photo {
@@ -61,6 +65,8 @@ impl Photo {
             status: Status::NotLoaded,
             dims: None,
             analysis: crate::analysis::State::default(),
+            content: None,
+            saved: evita_core::EditStack::default(),
         }
     }
 }
@@ -71,6 +77,10 @@ pub struct Loaded {
     pub full: Arc<ImageF32>,
     pub exif: Option<Vec<u8>>,
     pub proxy: ImageF32,
+    /// SHA-256 of the file's bytes: the key its saved edits are stored
+    /// under (#137), as the analysis cache keys results. `None` if the file
+    /// could not be read again.
+    pub content: Option<String>,
 }
 
 impl Loaded {
@@ -245,10 +255,12 @@ fn open(path: &Path, proxy_px: u32) -> Result<(Output, [u32; 2]), String> {
     let proxy = proxy::downscale(&d.image, proxy_px);
     // From the proxy: much cheaper than from the full image.
     let thumb = proxy::thumbnail(&proxy, THUMB_PX);
+    let content = crate::autosave::content_key(path);
     let loaded = Loaded {
         proxy,
         full: Arc::new(d.image),
         exif: d.exif,
+        content,
     };
     Ok((Output::Opened(Arc::new(loaded), thumb), dims))
 }
@@ -353,6 +365,7 @@ mod tests {
             full: Arc::new(img.clone()),
             exif: None,
             proxy: img,
+            content: None,
         })
     }
 

@@ -33,12 +33,35 @@ pub struct Edits {
     redo_labels: Vec<String>,
     /// The selected target (a view setting, not part of history).
     selected: Target,
+    /// Restored from disk (#137): History shows where it starts.
+    restored: bool,
 }
 
 impl Edits {
     /// Edits to render now (live, including an uncommitted drag or stroke).
     pub fn stack(&self) -> &EditStack {
         &self.live
+    }
+
+    /// Edits as of the last undo step (what is saved to disk, #137).
+    pub fn committed(&self) -> &EditStack {
+        self.graph.stack()
+    }
+
+    /// Edits restored from disk (#137): they are the starting point, so undo
+    /// can't go back past them.
+    pub fn restored(stack: EditStack) -> Self {
+        Self {
+            graph: EditGraph::from_stack(stack.clone()),
+            live: stack,
+            restored: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these edits were restored from disk.
+    pub fn was_restored(&self) -> bool {
+        self.restored
     }
 
     pub fn selected(&self) -> Target {

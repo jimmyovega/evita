@@ -131,6 +131,15 @@ pub fn dilate(v: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
+/// Mean over a `(2r + 1)²` square around each pixel, clamped at the edges
+/// (O(pixels)).
+pub fn box_mean(v: &mut [f32], w: usize, h: usize, r: usize) {
+    if r > 0 && w > 0 && h > 0 {
+        box_blur(v, w, h, r, true);
+        box_blur(v, w, h, r, false);
+    }
+}
+
 /// Lines of `v` (rows, or columns when `!rows`): (start, step, length).
 fn lines(w: usize, h: usize, rows: bool) -> impl Iterator<Item = (usize, usize, usize)> {
     let (n, step, len) = if rows { (h, 1, w) } else { (w, w, h) };
@@ -177,6 +186,9 @@ fn running_extreme(v: &mut [f32], w: usize, h: usize, r: usize, grow: bool, rows
 
 /// Mean over a window of `2r + 1` along each line, clamped at the ends.
 fn box_blur(v: &mut [f32], w: usize, h: usize, r: usize, rows: bool) {
+    if !rows {
+        return box_cols(v, w, h, r);
+    }
     let mut line: Vec<f32> = Vec::new();
     let inv = 1.0 / (2 * r + 1) as f32;
     for (start, step, len) in lines(w, h, rows) {
@@ -188,6 +200,33 @@ fn box_blur(v: &mut [f32], w: usize, h: usize, r: usize, rows: bool) {
         for i in 0..len as isize {
             v[start + i as usize * step] = sum * inv;
             sum += at(i + r + 1) - at(i - r);
+        }
+    }
+}
+
+/// The column pass of [`box_blur`], swept a row at a time with a running sum
+/// per column (cache friendly; the same sums in the same order).
+fn box_cols(v: &mut [f32], w: usize, h: usize, r: usize) {
+    let src = v.to_vec();
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let row = |y: isize| {
+        let y = y.clamp(0, h as isize - 1) as usize;
+        &src[y * w..(y + 1) * w]
+    };
+    let r = r as isize;
+    let mut sum = vec![0.0f32; w];
+    for k in -r..=r {
+        for (s, a) in sum.iter_mut().zip(row(k)) {
+            *s += a;
+        }
+    }
+    for y in 0..h as isize {
+        let o = y as usize * w;
+        for (out, s) in v[o..o + w].iter_mut().zip(&sum) {
+            *out = s * inv;
+        }
+        for ((s, a), b) in sum.iter_mut().zip(row(y + r + 1)).zip(row(y - r)) {
+            *s += a - b;
         }
     }
 }

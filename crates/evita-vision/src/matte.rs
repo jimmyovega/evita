@@ -37,8 +37,9 @@ pub const REF_SIDE: u32 = 512;
 /// Long-side caps tried in order; the runner moves to the next on out-of-memory.
 const TILES: [u32; 2] = [1024, 512];
 const STRIDE: u32 = 32;
-/// Bump when the resize or decoding changes.
-const PREPROC_VERSION: u32 = 1;
+/// Bump when the resize, decoding or refinement changes (2: refined against
+/// the photo, #131).
+const PREPROC_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +98,25 @@ impl Analyzer for MatteAnalyzer {
         photo: &Photo<'_>,
         ctx: &RunCtx<'_>,
     ) -> Result<Entry<Matte>, AnalyzeError> {
+        let mut entry = model_matte(session, photo, ctx)?;
+        ctx.cancel.check()?;
+        refine_entry(&mut entry, photo.image);
+        Ok(entry)
+    }
+}
+
+/// The matte refined against the photo (#131).
+fn refine_entry(entry: &mut Entry<Matte>, img: &evita_core::ImageF32) {
+    entry.planes[0] = crate::refine::refine(img, &entry.planes[0]);
+}
+
+/// The model's matte, at its own resolution.
+fn model_matte(
+    session: &mut dyn evita_ml::Session,
+    photo: &Photo<'_>,
+    ctx: &RunCtx<'_>,
+) -> Result<Entry<Matte>, AnalyzeError> {
+    {
         let img = photo.image;
         let (w, h) = (img.width(), img.height());
         let (mw, mh) = input_size(w, h, ctx.tile.max(STRIDE));
@@ -270,7 +290,7 @@ impl Analyzer for PeopleMatte {
         photo: &Photo<'_>,
         ctx: &RunCtx<'_>,
     ) -> Result<Entry<Matte>, AnalyzeError> {
-        let mut entry = MatteAnalyzer.analyze(session, photo, ctx)?;
+        let mut entry = model_matte(session, photo, ctx)?;
         let img = photo.image;
         let (w, h) = (img.width(), img.height());
         let crops = self
@@ -284,6 +304,8 @@ impl Analyzer for PeopleMatte {
             let alpha = crop_alpha(session, img, crop, ctx.tile.max(STRIDE), &mut shrunk)?;
             merge_person(&mut entry.planes[0], w, h, crop, &alpha);
         }
+        ctx.cancel.check()?;
+        refine_entry(&mut entry, img);
         Ok(entry)
     }
 }

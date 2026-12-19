@@ -234,7 +234,7 @@ fn display_pass_writes_srgb_bytes() {
     let vals = [0.0f32, 0.0031308, 0.214, 0.5, 1.0, 2.0, 0.05, 0.9];
     let data: Vec<f32> = vals.iter().flat_map(|&v| [v, v, v, 0.3]).collect();
     let src = k.upload_raw(ctx, w, h, &data);
-    let bytes = display_bytes(ctx, k, &src, None);
+    let bytes = display_bytes(ctx, k, &src, &[]);
     for (i, &v) in vals.iter().enumerate() {
         let (x, y) = (i as u32 % w, i as u32 / w);
         let px = &bytes[(y * 256 + x * 4) as usize..][..4];
@@ -259,7 +259,7 @@ fn display_overlay_uses_the_layer_colour() {
         strength: 1.0,
         color,
     };
-    let bytes = display_bytes(ctx, k, &src, Some(ov));
+    let bytes = display_bytes(ctx, k, &src, &[ov]);
     for x in 0..4usize {
         assert_eq!(&bytes[x * 4..x * 4 + 3], &color, "masked pixel {x}");
         assert_eq!(
@@ -270,11 +270,46 @@ fn display_overlay_uses_the_layer_colour() {
     }
 }
 
+/// Several masks tint in order: the later one covers the earlier one where
+/// they overlap, and each keeps its colour elsewhere (#138).
+#[test]
+fn display_stacks_several_overlays_in_order() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let (w, h) = (4u32, 1u32);
+    let src = k.upload_raw(ctx, w, h, &[0.0; 4 * 4]);
+    // A covers pixels 0..3, B covers 1..4: overlap at 1 and 2.
+    let a = k.upload_mask(ctx, w, h, &[1.0, 1.0, 1.0, 0.0]);
+    let b = k.upload_mask(ctx, w, h, &[0.0, 1.0, 1.0, 1.0]);
+    let (ca, cb) = ([255u8, 0, 0], [0u8, 0, 255]);
+    let ov = |mask, color| evita_gpu::Overlay {
+        mask,
+        strength: 1.0,
+        color,
+    };
+    let bytes = display_bytes(ctx, k, &src, &[ov(&a, ca), ov(&b, cb)]);
+    let px = |x: usize| &bytes[x * 4..x * 4 + 3];
+    assert_eq!(px(0), &ca);
+    assert_eq!(px(1), &cb, "B is on top");
+    assert_eq!(px(3), &cb);
+    let bytes = display_bytes(ctx, k, &src, &[ov(&b, cb), ov(&a, ca)]);
+    assert_eq!(&bytes[4..7], &ca, "order swapped: A on top");
+    // Half strength: the lower colour shows through.
+    let half = |mask, color| evita_gpu::Overlay {
+        mask,
+        strength: 0.5,
+        color,
+    };
+    let bytes = display_bytes(ctx, k, &src, &[half(&a, ca), half(&b, cb)]);
+    let p = &bytes[4..7];
+    assert!(p[0] > 40 && p[2] > 100, "both show in the overlap: {p:?}");
+}
+
 fn display_bytes(
     ctx: &GpuContext,
     k: &Kernels,
     src: &evita_gpu::GpuImage,
-    overlay: Option<evita_gpu::Overlay<'_>>,
+    overlays: &[evita_gpu::Overlay<'_>],
 ) -> Vec<u8> {
     let (w, h) = (src.width(), src.height());
     let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -293,7 +328,7 @@ fn display_bytes(
     });
     let view = tex.create_view(&Default::default());
     let mut enc = ctx.device.create_command_encoder(&Default::default());
-    k.display_into(ctx, &mut enc, src, &view, overlay);
+    k.display_into(ctx, &mut enc, src, &view, overlays);
     let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 256 * u64::from(h),

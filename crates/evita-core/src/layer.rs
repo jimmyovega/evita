@@ -13,6 +13,10 @@
 //! Rendering (in `evita-effects`) applies the global ops to the whole image,
 //! then each visible layer in order; every op of a layer is limited by that
 //! layer's mask, exactly as an M2 op with a brush mask was.
+//!
+//! Order: `EditStack::layers` is render order, first applied first. The
+//! editor lists it from the top, as Photoshop and Lightroom do: the last layer
+//! is shown first, is applied last and so wins where masks overlap (#138).
 
 use crate::mask::{Frame, Mask, MaskError};
 use crate::{EditOp, project::MAX_STRING};

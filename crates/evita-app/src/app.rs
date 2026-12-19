@@ -6,7 +6,7 @@ use crate::{
     overlay::Overlays,
     photo,
     photo::{Job, Loaded, Loader, OpenCache, Output, Photo, Status},
-    preview::{Preview, Shared},
+    preview::{MaskTint, Preview, Shared, TINT_OTHER, TINT_SELECTED},
     privacy,
     view::View,
 };
@@ -684,11 +684,11 @@ impl EditorApp {
         });
     }
 
-    /// The layer whose mask "Show mask" tints, if any.
-    fn overlay(&self, edits: &crate::edits::Edits) -> Option<LayerId> {
-        self.show_mask
-            .then(|| edits.selected_layer().map(|l| l.id))
-            .flatten()
+    /// The masks "Show mask" tints (#138): every checked mask, in render
+    /// order so a higher mask in the list is drawn on top, the selected one
+    /// stronger. Nothing when Show mask is off.
+    fn tints(&self, edits: &crate::edits::Edits) -> Vec<MaskTint> {
+        mask_tints(self.show_mask, edits)
     }
 
     fn report_info(&self) -> privacy::ReportInfo {
@@ -962,6 +962,9 @@ impl EditorApp {
             let edits = &mut self.photos[pi].edits;
             let layer_id = edits.brush_layer();
             edits.ensure_brush(layer_id);
+            // Painting on a mask that is off turns it back on, in the same
+            // undo step as the stroke (#138): otherwise the stroke is invisible.
+            edits.set_visible(layer_id, true);
             let layer = edits.layer(layer_id).cloned().expect("just made sure");
             let strokes_so_far = layer.mask.brush().map_or(0, |m| m.strokes.len());
             let cur = self.current.as_mut().expect("checked");
@@ -1012,10 +1015,10 @@ impl EditorApp {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         painter.image(cur.preview.after.id, img_rect, uv, Color32::WHITE);
         let edits = &self.photos[cur.index].edits;
-        let overlay = self.overlay(edits);
+        let tints = self.tints(edits);
         if let Some(d) = &cur.preview.detail
             && &d.edits == edits.stack()
-            && d.overlay == overlay
+            && d.tints == tints
             && self.painting.is_none()
         {
             let r = Rect::from_min_max(
@@ -1137,15 +1140,12 @@ impl EditorApp {
             return;
         };
         let edits = &self.photos[cur.index].edits;
-        let overlay = self
-            .show_mask
-            .then(|| edits.selected_layer().map(|l| l.id))
-            .flatten();
+        let tints = mask_tints(self.show_mask, edits);
         if self.needs_render {
             self.needs_render = false;
             let t = std::time::Instant::now();
             crate::logging::debug(|| format!("preview render start: {:?}", edits.stack()));
-            if let Err(e) = cur.preview.render(edits.stack(), overlay) {
+            if let Err(e) = cur.preview.render(edits.stack(), &tints) {
                 privacy::log(&format!("preview render failed: {e}"));
                 self.error = Some(format!("Preview failed: {e}"));
             }
@@ -1165,7 +1165,7 @@ impl EditorApp {
         {
             let stale = cur.preview.detail.as_ref().is_none_or(|d| {
                 &d.edits != edits.stack()
-                    || d.overlay != overlay
+                    || d.tints != tints
                     || !d.image_rect.expand(1.0).contains_rect(region)
             });
             if stale {
@@ -1176,13 +1176,35 @@ impl EditorApp {
                 });
                 if let Err(e) =
                     cur.preview
-                        .render_detail(&mut r, &full, edits.stack(), region, scale, overlay)
+                        .render_detail(&mut r, &full, edits.stack(), region, scale, &tints)
                 {
                     self.error = Some(format!("Detail view failed: {e}"));
                 }
             }
         }
     }
+}
+
+/// See [`App::tints`].
+pub(crate) fn mask_tints(show: bool, edits: &crate::edits::Edits) -> Vec<MaskTint> {
+    if !show {
+        return Vec::new();
+    }
+    let sel = edits.selected_layer().map(|l| l.id);
+    edits
+        .stack()
+        .layers
+        .iter()
+        .filter(|l| l.visible)
+        .map(|l| MaskTint {
+            layer: l.id,
+            strength: if sel == Some(l.id) {
+                TINT_SELECTED
+            } else {
+                TINT_OTHER
+            },
+        })
+        .collect()
 }
 
 /// Proxy long edge: `EVITA_PROXY_PX` or 2048, within what one GPU buffer holds.
@@ -1275,5 +1297,44 @@ impl eframe::App for EditorApp {
         if self.detail_wanted.is_some() || self.painting.is_some() || self.export_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+    use crate::edits::{Edits, Target};
+
+    /// Show mask tints every checked mask in render order (the top of the
+    /// list last, so on top), the selected one stronger; unchecked masks and
+    /// Show mask off tint nothing (#138).
+    #[test]
+    fn show_mask_tints_every_checked_mask() {
+        let mut e = Edits::default();
+        let a = e.add_layer();
+        let b = e.add_layer();
+        let c = e.add_layer();
+        let d = e.add_layer();
+        e.select(Target::Layer(b));
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [a, b, c, d]);
+        assert_eq!(t[1].strength, TINT_SELECTED);
+        assert!(
+            t.iter()
+                .filter(|t| t.layer != b)
+                .all(|t| t.strength == TINT_OTHER)
+        );
+        assert!(TINT_SELECTED > TINT_OTHER);
+
+        e.set_visible(b, false);
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [a, c, d]);
+        assert!(mask_tints(false, &e).is_empty());
+
+        // Up moves a mask later in render order: its tint is drawn on top.
+        e.move_layer(a, 1); // past the unchecked b
+        e.move_layer(a, 1);
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [c, a, d]);
     }
 }

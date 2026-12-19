@@ -136,8 +136,8 @@ impl Edits {
 
     // ---- layers (all live; commit to record) ---------------------------
 
-    /// Add an empty layer (one empty brush source) after the others and
-    /// select it.
+    /// Add an empty layer (one empty brush source) after the others, so at
+    /// the top of the Masks list, and select it.
     pub fn add_layer(&mut self) -> LayerId {
         let id = self.live.next_id();
         self.live
@@ -199,7 +199,8 @@ impl Edits {
         }
     }
 
-    /// Move a layer up (`-1`, earlier in render order) or down (`+1`).
+    /// Move a layer by `delta` places in render order: `+1` is later, which
+    /// the Masks list shows as up (the top of the list is applied last).
     pub fn move_layer(&mut self, id: LayerId, delta: isize) {
         let Some(i) = self.live.layer_index(id) else {
             return;

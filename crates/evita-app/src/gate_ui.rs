@@ -1027,6 +1027,11 @@ fn gate_ui_local_layers() {
             "expected 10 masks"
         );
         let time = |h: &mut H, label: &str| -> Result<(f64, usize), String> {
+            // The list scrolls (top mask first, #138): bring the row into view.
+            h.get(by().label(label)).scroll_to_me();
+            for _ in 0..5 {
+                h.step();
+            }
             h.get(by().label(label)).click();
             h.step();
             wait(h, "select", 30.0, |a| ready(a, 0))?;

@@ -1,7 +1,9 @@
 //! The Masks panel (#91) and the adjustments of the selected target.
 //!
 //! "Whole image" holds the global adjustments; each layer below it has a mask
-//! and adjustments of its own. Selecting a row shows its adjustments and makes
+//! and adjustments of its own. The list shows the top layer first, as in
+//! Photoshop and Lightroom: it is applied last and wins where masks overlap
+//! (#138), so the list is the layer stack read from the top. Selecting a row shows its adjustments and makes
 //! the brush paint on that layer (painting with "Whole image" selected adds a
 //! layer). Every action is one undo step.
 
@@ -66,12 +68,13 @@ pub fn masks_panel(ui: &mut egui::Ui, e: &mut Edits, show_mask: &mut bool) -> Ou
         .id_salt("layers")
         .max_height(150.0)
         .show(ui, |ui| {
-            for (id, name, visible, color) in &rows {
+            // Top of the list = last in render order.
+            for (id, name, visible, color) in rows.iter().rev() {
                 ui.horizontal(|ui| {
                     let mut vis = *visible;
                     if ui
                         .add(egui::Checkbox::without_text(&mut vis))
-                        .on_hover_text("Show or hide this mask's adjustments")
+                        .on_hover_text("Turn this mask on or off (its adjustments and its tint)")
                         .changed()
                     {
                         e.set_visible(*id, vis);
@@ -106,22 +109,30 @@ pub fn masks_panel(ui: &mut egui::Ui, e: &mut Edits, show_mask: &mut bool) -> Ou
             out.step("Add mask");
         }
         let on = sel_layer.is_some();
+        let pos = sel_layer.and_then(|id| e.stack().layer_index(id));
+        let n = e.stack().layers.len();
         if ui.add_enabled(on, egui::Button::new("Duplicate")).clicked()
             && let Some(id) = sel_layer
         {
             e.duplicate_layer(id);
             out.step("Duplicate mask");
         }
-        if ui.add_enabled(on, egui::Button::new("Up")).clicked()
-            && let Some(id) = sel_layer
-        {
-            e.move_layer(id, -1);
-            out.step("Move mask");
-        }
-        if ui.add_enabled(on, egui::Button::new("Down")).clicked()
+        if ui
+            .add_enabled(pos.is_some_and(|i| i + 1 < n), egui::Button::new("Up"))
+            .on_hover_text("Move this mask up: applied later, on top where masks overlap")
+            .clicked()
             && let Some(id) = sel_layer
         {
             e.move_layer(id, 1);
+            out.step("Move mask");
+        }
+        if ui
+            .add_enabled(pos.is_some_and(|i| i > 0), egui::Button::new("Down"))
+            .on_hover_text("Move this mask down: applied earlier, under the masks above it")
+            .clicked()
+            && let Some(id) = sel_layer
+        {
+            e.move_layer(id, -1);
             out.step("Move mask");
         }
         if ui.add_enabled(on, egui::Button::new("Delete")).clicked()
@@ -131,7 +142,11 @@ pub fn masks_panel(ui: &mut egui::Ui, e: &mut Edits, show_mask: &mut bool) -> Ou
             out.step("Delete mask");
         }
     });
-    if ui.checkbox(show_mask, "Show mask (M)").changed() {
+    if ui
+        .checkbox(show_mask, "Show mask (M)")
+        .on_hover_text("Tint the checked masks in their colours; the selected one is stronger")
+        .changed()
+    {
         out.changed = true;
     }
     out

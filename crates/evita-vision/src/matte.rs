@@ -116,33 +116,31 @@ fn model_matte(
     photo: &Photo<'_>,
     ctx: &RunCtx<'_>,
 ) -> Result<Entry<Matte>, AnalyzeError> {
-    {
-        let img = photo.image;
-        let (w, h) = (img.width(), img.height());
-        let (mw, mh) = input_size(w, h, ctx.tile.max(STRIDE));
-        let (sx, sy) = (f64::from(mw) / f64::from(w), f64::from(mh) / f64::from(h));
-        // Average blocks first when shrinking a lot, so the warp doesn't alias.
-        let factor = (1.0 / sx.max(sy)).floor() as u32;
-        let shrunk;
-        let (src, f) = if factor >= 2 {
-            shrunk = box_downscale(img, factor);
-            (&shrunk, f64::from(factor))
-        } else {
-            (img, 1.0)
-        };
-        ctx.cancel.check()?;
-        let src_to_model = Affine::scale_translate(sx * f, sy * f, 0.0, 0.0);
-        let input = warp_to_tensor(src, &src_to_model, &spec(mw, mh))?;
-        let outputs = session.run(&[input])?;
-        let plane = decode(&outputs, mw, mh)?;
-        Ok(Entry {
-            meta: Matte {
-                width: w,
-                height: h,
-            },
-            planes: vec![plane],
-        })
-    }
+    let img = photo.image;
+    let (w, h) = (img.width(), img.height());
+    let (mw, mh) = input_size(w, h, ctx.tile.max(STRIDE));
+    let (sx, sy) = (f64::from(mw) / f64::from(w), f64::from(mh) / f64::from(h));
+    // Average blocks first when shrinking a lot, so the warp doesn't alias.
+    let factor = (1.0 / sx.max(sy)).floor() as u32;
+    let shrunk;
+    let (src, f) = if factor >= 2 {
+        shrunk = box_downscale(img, factor);
+        (&shrunk, f64::from(factor))
+    } else {
+        (img, 1.0)
+    };
+    ctx.cancel.check()?;
+    let src_to_model = Affine::scale_translate(sx * f, sy * f, 0.0, 0.0);
+    let input = warp_to_tensor(src, &src_to_model, &spec(mw, mh))?;
+    let outputs = session.run(&[input])?;
+    let plane = decode(&outputs, mw, mh)?;
+    Ok(Entry {
+        meta: Matte {
+            width: w,
+            height: h,
+        },
+        planes: vec![plane],
+    })
 }
 
 /// Per-person runs at most (the largest faces first).

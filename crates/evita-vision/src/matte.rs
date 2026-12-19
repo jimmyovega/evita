@@ -7,14 +7,26 @@
 //! GPU retries smaller, T8). The cache keeps the alpha at that resolution as
 //! one plane; [`matte_mask`] samples it bilinearly into any frame, so preview
 //! and export read the same matte.
+//!
+//! MODNet is a portrait model: it looks for one, roughly centred subject. In
+//! a group it can miss half of the people at the edges (#131). With two or
+//! more confident faces, [`PeopleMatte`] also runs it once per person box
+//! ([`crate::people`]), each person then the centred subject, and keeps the
+//! higher alpha of the whole-photo and per-person mattes at each pixel. One
+//! face (or none) gives exactly the whole-photo matte.
 
+use crate::ImageId;
 use crate::cache::Entry;
-use crate::geom::Affine;
+use crate::face::FaceDetections;
+use crate::geom::{Affine, Rect};
 use crate::mask::MaskPlane;
 use crate::preprocess::{InputSpec, box_downscale, warp_to_tensor};
 use crate::runner::{AnalyzeError, Analyzer, Photo, RunCtx};
+use evita_core::ImageF32;
 use evita_core::mask::Frame;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 /// Model name in `models/manifest.toml`.
 pub const MATTE_MODEL: &str = "modnet_photographic";
@@ -110,6 +122,169 @@ impl Analyzer for MatteAnalyzer {
             },
             planes: vec![plane],
         })
+    }
+}
+
+/// Per-person runs at most (the largest faces first).
+const MAX_PERSON_RUNS: usize = 8;
+/// A person's matte box: the person box widened by this around its centre,
+/// so the model sees some background beside the arms.
+const PERSON_MARGIN: f32 = 1.5;
+/// Width of the fade at a person box's inner edges, as a fraction of the
+/// box's smaller side (edges on the photo's border don't fade).
+const FEATHER: f32 = 0.1;
+/// Bump when the person runs or the merge change.
+const PEOPLE_VERSION: u32 = 1;
+
+/// The matte with a run per person for groups (#131). It needs each photo's
+/// face detections, so build it after the detection batch.
+#[derive(Debug, Clone)]
+pub struct PeopleMatte {
+    faces: HashMap<ImageId, FaceDetections>,
+    version: u32,
+}
+
+impl PeopleMatte {
+    /// `detector_sha256`: the face detector's pinned hash (the person boxes
+    /// come from its faces, so a new detector recomputes the matte).
+    pub fn new(detector_sha256: &str, faces: HashMap<ImageId, FaceDetections>) -> Self {
+        let h = Sha256::new()
+            .chain_update(PREPROC_VERSION.to_le_bytes())
+            .chain_update(PEOPLE_VERSION.to_le_bytes())
+            .chain_update(detector_sha256.as_bytes())
+            .finalize();
+        Self {
+            faces,
+            version: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
+        }
+    }
+}
+
+/// Where each person's matte runs: their person box widened by
+/// [`PERSON_MARGIN`], clipped to the photo. Empty for fewer than two faces.
+pub fn person_crops(faces: &FaceDetections, w: u32, h: u32) -> Vec<Rect> {
+    let mut people = crate::people::people(faces, w, h);
+    if people.len() < 2 {
+        return Vec::new();
+    }
+    people.sort_by(|a, b| b.0.area().total_cmp(&a.0.area()));
+    people.truncate(MAX_PERSON_RUNS);
+    people
+        .iter()
+        .map(|(f, b)| {
+            // Around the face: the person box may already be clipped.
+            let c = f.center();
+            let half = f.w * crate::people::BODY_WIDTH * PERSON_MARGIN / 2.0;
+            let x0 = (c.x - half).max(0.0);
+            let x1 = (c.x + half).min(w as f32);
+            Rect::new(x0, b.y, x1 - x0, b.h)
+        })
+        .filter(|r| r.w >= 1.0 && r.h >= 1.0)
+        .collect()
+}
+
+/// MODNet alpha for the `crop` of `img` (image pixels), at the model's
+/// reference size for that crop.
+fn crop_alpha(
+    session: &mut dyn evita_ml::Session,
+    img: &ImageF32,
+    crop: &Rect,
+    max_long: u32,
+    shrunk: &mut HashMap<u32, ImageF32>,
+) -> Result<MaskPlane, AnalyzeError> {
+    let (cw, ch) = (crop.w.max(1.0), crop.h.max(1.0));
+    let (mw, mh) = input_size(cw.round() as u32, ch.round() as u32, max_long);
+    let (sx, sy) = (f64::from(mw) / f64::from(cw), f64::from(mh) / f64::from(ch));
+    let factor = (1.0 / sx.max(sy)).floor() as u32;
+    let (src, f) = if factor >= 2 {
+        let s = shrunk
+            .entry(factor)
+            .or_insert_with(|| box_downscale(img, factor));
+        (&*s, f64::from(factor))
+    } else {
+        (img, 1.0)
+    };
+    let image_to_model =
+        Affine::scale_translate(sx, sy, -f64::from(crop.x) * sx, -f64::from(crop.y) * sy);
+    let src_to_model = Affine::scale_translate(f, f, 0.0, 0.0).then(&image_to_model);
+    let input = warp_to_tensor(src, &src_to_model, &spec(mw, mh))?;
+    let outputs = session.run(&[input])?;
+    decode(&outputs, mw, mh)
+}
+
+/// Fold a person's matte (`alpha` over `crop`) into the whole-photo `plane`
+/// of a `w × h` photo: the higher of the two at each pixel, the person's
+/// faded out towards the crop's inner edges.
+pub fn merge_person(plane: &mut MaskPlane, w: u32, h: u32, crop: &Rect, alpha: &MaskPlane) {
+    let (pw, ph) = (plane.width(), plane.height());
+    let (kx, ky) = (w as f32 / pw as f32, h as f32 / ph as f32);
+    let feather = (crop.w.min(crop.h) * FEATHER).max(1.0);
+    let inner = |d: f32, at_border: bool| if at_border { f32::INFINITY } else { d };
+    let mut data = plane.data().to_vec();
+    for py in 0..ph {
+        let iy = (py as f32 + 0.5) * ky;
+        if iy < crop.y || iy >= crop.y + crop.h {
+            continue;
+        }
+        for px in 0..pw {
+            let ix = (px as f32 + 0.5) * kx;
+            if ix < crop.x || ix >= crop.x + crop.w {
+                continue;
+            }
+            let d = inner(ix - crop.x, crop.x <= 0.0)
+                .min(inner(crop.x + crop.w - ix, crop.x + crop.w >= w as f32))
+                .min(inner(iy - crop.y, crop.y <= 0.0))
+                .min(inner(crop.y + crop.h - iy, crop.y + crop.h >= h as f32));
+            let weight = (d / feather).clamp(0.0, 1.0);
+            let a = alpha.sample(
+                (ix - crop.x) / crop.w * alpha.width() as f32,
+                (iy - crop.y) / crop.h * alpha.height() as f32,
+            );
+            let v = (a * weight * 255.0).round() as u8;
+            let i = (py * pw + px) as usize;
+            data[i] = data[i].max(v);
+        }
+    }
+    *plane = MaskPlane::new(pw, ph, data).expect("same size");
+}
+
+impl Analyzer for PeopleMatte {
+    type Meta = Matte;
+
+    fn task(&self) -> &str {
+        MATTE_TASK
+    }
+    fn model(&self) -> &str {
+        MATTE_MODEL
+    }
+    fn preproc_version(&self) -> u32 {
+        self.version
+    }
+    fn tiles(&self) -> &[u32] {
+        &TILES
+    }
+
+    fn analyze(
+        &self,
+        session: &mut dyn evita_ml::Session,
+        photo: &Photo<'_>,
+        ctx: &RunCtx<'_>,
+    ) -> Result<Entry<Matte>, AnalyzeError> {
+        let mut entry = MatteAnalyzer.analyze(session, photo, ctx)?;
+        let img = photo.image;
+        let (w, h) = (img.width(), img.height());
+        let crops = self
+            .faces
+            .get(photo.id)
+            .map(|f| person_crops(f, w, h))
+            .unwrap_or_default();
+        let mut shrunk = HashMap::new();
+        for crop in &crops {
+            ctx.cancel.check()?;
+            let alpha = crop_alpha(session, img, crop, ctx.tile.max(STRIDE), &mut shrunk)?;
+            merge_person(&mut entry.planes[0], w, h, crop, &alpha);
+        }
+        Ok(entry)
     }
 }
 
@@ -222,6 +397,65 @@ mod tests {
             let b = whole[(100 + y) * 600 + 250 + x];
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    fn dets(faces: &[(f32, f32)]) -> FaceDetections {
+        FaceDetections {
+            width: 1000,
+            height: 500,
+            faces: faces
+                .iter()
+                .map(|&(x, y)| crate::face::Face {
+                    rect: Rect::new(x, y, 40.0, 40.0),
+                    keypoints: [crate::geom::Point::new(x, y); 5],
+                    score: 0.9,
+                })
+                .collect(),
+        }
+    }
+
+    /// #131: one run per person only in groups; single portraits are left
+    /// to the whole-photo matte.
+    #[test]
+    fn person_crops_only_for_two_or_more_faces() {
+        assert!(person_crops(&dets(&[]), 1000, 500).is_empty());
+        assert!(person_crops(&dets(&[(480.0, 50.0)]), 1000, 500).is_empty());
+        let c = person_crops(&dets(&[(10.0, 50.0), (940.0, 60.0)]), 1000, 500);
+        assert_eq!(c.len(), 2);
+        // 3 face widths × 1.5 around each face, clipped to the photo.
+        assert_eq!((c[0].x, c[0].x + c[0].w), (0.0, 120.0));
+        assert_eq!((c[1].x, c[1].x + c[1].w), (870.0, 1000.0));
+        assert_eq!((c[0].y, c[0].y + c[0].h), (30.0, 370.0));
+    }
+
+    /// The merge keeps the higher alpha, fades a person's matte out towards
+    /// the crop's inner edges, and not at the photo's border.
+    #[test]
+    fn merge_keeps_the_higher_alpha_and_fades_inner_edges() {
+        // Whole-photo plane 100×50 for a 1000×500 photo: subject on the left
+        // half only.
+        let mut plane = MaskPlane::new(
+            100,
+            50,
+            (0..50 * 100)
+                .map(|i| if i % 100 < 50 { 200 } else { 0 })
+                .collect(),
+        )
+        .unwrap();
+        // A person crop at the right edge, x 800..1000, all subject.
+        let crop = Rect::new(800.0, 100.0, 200.0, 300.0);
+        let alpha = MaskPlane::new(20, 30, vec![255; 600]).unwrap();
+        merge_person(&mut plane, 1000, 500, &crop, &alpha);
+        let at = |x: u32, y: u32| plane.get(x, y);
+        assert!(
+            (at(10, 25) - 200.0 / 255.0).abs() < 1e-6,
+            "left half unchanged"
+        );
+        assert_eq!(at(60, 25), 0.0, "outside the crop unchanged");
+        assert_eq!(at(95, 25), 1.0, "inside: the person's alpha");
+        assert_eq!(at(99, 25), 1.0, "no fade at the photo's right border");
+        assert!(at(80, 25) < 0.5, "fades in at the crop's inner left edge");
+        assert!(at(90, 10) < 0.5, "and at its top edge");
     }
 
     #[test]

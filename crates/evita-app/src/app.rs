@@ -1016,16 +1016,34 @@ impl EditorApp {
         painter.image(cur.preview.after.id, img_rect, uv, Color32::WHITE);
         let edits = &self.photos[cur.index].edits;
         let tints = self.tints(edits);
+        // While painting, keep the last full-size tile even though it is one
+        // stroke behind, so the photo stays sharp, and draw the stroke live on
+        // top (#136). It renders again once the stroke is done.
         if let Some(d) = &cur.preview.detail
-            && &d.edits == edits.stack()
-            && d.tints == tints
-            && self.painting.is_none()
+            && detail_current(
+                &d.edits,
+                &d.tints,
+                self.painting.is_some(),
+                edits.stack(),
+                &tints,
+            )
         {
             let r = Rect::from_min_max(
                 self.view.image_to_screen(canvas, d.image_rect.min),
                 self.view.image_to_screen(canvas, d.image_rect.max),
             );
             painter.image(d.tex.id, r, d.uv, Color32::WHITE);
+            if let Some(p) = &self.painting {
+                let color = edits.layer(p.layer).map_or([255, 255, 255], |l| l.color);
+                draw_live_stroke(
+                    &painter.with_clip_rect(r.intersect(canvas)),
+                    &self.view,
+                    canvas,
+                    full.x.max(full.y),
+                    &p.stroke,
+                    color,
+                );
+            }
         }
         if self.compare == Compare::Split {
             let x = img_rect.min.x + img_rect.width() * self.split;
@@ -1185,6 +1203,61 @@ impl EditorApp {
     }
 }
 
+/// Whether to draw the full-size tile: it matches the edits and tints, or a
+/// stroke is in progress (then it is one stroke behind, and the live stroke is
+/// drawn over it, #136).
+fn detail_current(
+    tile_edits: &evita_core::EditStack,
+    tile_tints: &[MaskTint],
+    painting: bool,
+    edits: &evita_core::EditStack,
+    tints: &[MaskTint],
+) -> bool {
+    painting || (tile_edits == edits && tile_tints == tints)
+}
+
+/// The stroke being painted, as dabs over the full-size tile (#136): the
+/// layer colour for painting, a dark grey for erasing, with the brush
+/// hardness as the falloff. `long` is the photo's long edge in pixels (stroke
+/// points and radius are relative to it).
+fn draw_live_stroke(
+    painter: &egui::Painter,
+    view: &View,
+    canvas: Rect,
+    long: f32,
+    s: &Stroke,
+    color: [u8; 3],
+) {
+    let r_px = s.radius * long * view.zoom;
+    if r_px < 0.5 || s.points.is_empty() {
+        return;
+    }
+    let base = if s.erase {
+        Color32::from_gray(40)
+    } else {
+        Color32::from_rgb(color[0], color[1], color[2])
+    };
+    let alpha = (TINT_SELECTED * s.opacity).clamp(0.05, 1.0);
+    let to = |p: [f32; 2]| view.image_to_screen(canvas, pos2(p[0] * long, p[1] * long));
+    let pts: Vec<Pos2> = s.points.iter().map(|&p| to(p)).collect();
+    // One band per level (a polyline plus round ends), so translucent paint
+    // doesn't pile up where dabs would overlap: a soft rim at the full radius
+    // and the hard core inside it.
+    let band = |r: f32, c: Color32| {
+        if pts.len() > 1 {
+            painter.add(egui::Shape::line(pts.clone(), UiStroke::new(2.0 * r, c)));
+        }
+        for &p in [pts[0], pts[pts.len() - 1]].iter().take(pts.len().min(2)) {
+            painter.circle_filled(p, r, c);
+        }
+    };
+    band(r_px, base.gamma_multiply(alpha * 0.35));
+    let core = r_px * s.hardness.clamp(0.0, 1.0);
+    if core > 0.5 {
+        band(core, base.gamma_multiply(alpha * 0.65));
+    }
+}
+
 /// See [`App::tints`].
 pub(crate) fn mask_tints(show: bool, edits: &crate::edits::Edits) -> Vec<MaskTint> {
     if !show {
@@ -1336,5 +1409,20 @@ mod tint_tests {
         e.move_layer(a, 1);
         let t = mask_tints(true, &e);
         assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [c, a, d]);
+    }
+
+    /// Zoomed past the proxy, the full-size tile stays on screen during a
+    /// stroke although the edits moved on; otherwise only while it matches
+    /// (#136).
+    #[test]
+    fn detail_tile_stays_while_painting() {
+        let mut e = Edits::default();
+        let tile = e.stack().clone();
+        let id = e.brush_layer();
+        e.ensure_brush(id);
+        let t = mask_tints(true, &e);
+        assert!(detail_current(&tile, &[], true, e.stack(), &t));
+        assert!(!detail_current(&tile, &[], false, e.stack(), &t));
+        assert!(detail_current(e.stack(), &t, false, e.stack(), &t));
     }
 }

@@ -9,6 +9,13 @@
 //!
 //! Points 468–472 and 473–477 are the two irises (centre, then four points
 //! on the iris edge), in MediaPipe's published mesh order.
+//!
+//! The detector's eye keypoints can misread the tilt of a three-quarter face
+//! with hair over an eye by 20° either way (#132), and the model corrects only
+//! part of a crooked crop. So, as MediaPipe's own tracking does, the crop is
+//! rebuilt from the mesh's own eye line and the model runs again
+//! ([`recrop`]), up to [`MAX_PASSES`] times, while that line still turns by
+//! more than [`RECROP_DEGREES`].
 
 use crate::ImageId;
 use crate::cache::Entry;
@@ -33,7 +40,18 @@ const SIDE: u32 = 256;
 /// Crop side relative to the detector box's longer side.
 pub const CROP_SCALE: f32 = 1.5;
 /// Bump when the crop or mapping changes.
-const PREPROC_VERSION: u32 = 1;
+const PREPROC_VERSION: u32 = 2;
+/// Re-crop when the mesh's eye line differs from the crop's by more than
+/// this (#132).
+pub const RECROP_DEGREES: f64 = 3.0;
+/// Most landmark runs per face (the first plus re-crops).
+pub const MAX_PASSES: usize = 3;
+/// A re-cropped mesh is kept unless its presence drops by more than this.
+const PRESENCE_SLACK: f32 = 0.05;
+/// Mesh points of the two eyes (corner pairs): subject's right, then left,
+/// matching the detector's keypoints 0 and 1.
+const RIGHT_EYE: [usize; 2] = [33, 133];
+const LEFT_EYE: [usize; 2] = [362, 263];
 
 /// One face's mesh, in upright image pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,9 +132,85 @@ const INPUT: InputSpec = InputSpec {
 /// Image → crop for one face: centred on the box, eyes level.
 pub fn face_crop(face: &Face) -> Affine {
     let [re, le, ..] = face.keypoints;
-    let angle = f64::from(le.y - re.y).atan2(f64::from(le.x - re.x));
     let side = face.rect.w.max(face.rect.h) * CROP_SCALE;
-    Affine::aligned_crop(face.rect.center(), angle, side, SIDE)
+    Affine::aligned_crop(face.rect.center(), eye_angle(re, le), side, SIDE)
+}
+
+/// Angle of the line from the subject's right eye to the left one, radians.
+pub fn eye_angle(right: Point, left: Point) -> f64 {
+    f64::from(left.y - right.y).atan2(f64::from(left.x - right.x))
+}
+
+fn mean_of(points: &[[f32; 3]], idx: &[usize]) -> Point {
+    let n = idx.len() as f32;
+    let (x, y) = idx.iter().fold((0.0, 0.0), |(x, y), &i| {
+        (x + points[i][0], y + points[i][1])
+    });
+    Point::new(x / n, y / n)
+}
+
+impl FaceMesh {
+    /// The mesh's eye centres (subject's right, left), from the eye corners.
+    pub fn eye_centres(&self) -> (Point, Point) {
+        (
+            mean_of(&self.points, &RIGHT_EYE),
+            mean_of(&self.points, &LEFT_EYE),
+        )
+    }
+
+    /// The mesh's own eye line, radians (see [`eye_angle`]).
+    pub fn eye_angle(&self) -> f64 {
+        let (r, l) = self.eye_centres();
+        eye_angle(r, l)
+    }
+}
+
+/// Image → crop rebuilt from a mesh (#132): the same size as the detector
+/// crop, turned to the mesh's eye line and centred on the middle of its
+/// points. `None` when the mesh is too unsure to steer the crop.
+pub fn recrop(mesh: &FaceMesh, side: f32) -> Option<Affine> {
+    if mesh.presence < crate::scene::MIN_PRESENCE {
+        return None;
+    }
+    let (mut lo, mut hi) = (
+        Point::new(f32::MAX, f32::MAX),
+        Point::new(f32::MIN, f32::MIN),
+    );
+    for p in &mesh.points {
+        lo = Point::new(lo.x.min(p[0]), lo.y.min(p[1]));
+        hi = Point::new(hi.x.max(p[0]), hi.y.max(p[1]));
+    }
+    let centre = Point::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+    Some(Affine::aligned_crop(centre, mesh.eye_angle(), side, SIDE))
+}
+
+/// Difference of two angles in degrees, folded into 0..180.
+fn degrees_apart(a: f64, b: f64) -> f64 {
+    let d = (a - b).to_degrees().rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// The crop's eye line: the angle that maps to level in it.
+fn crop_angle(crop: &Affine) -> Option<f64> {
+    let back = crop.inverse()?;
+    let (a, b) = (
+        back.apply(Point::new(0.0, 0.0)),
+        back.apply(Point::new(1.0, 0.0)),
+    );
+    Some(eye_angle(a, b))
+}
+
+/// Whether to run again on `next` after a mesh found on `crop`.
+fn should_recrop(crop: &Affine, next: &Affine) -> bool {
+    match (crop_angle(crop), crop_angle(next)) {
+        (Some(a), Some(b)) => degrees_apart(a, b) > RECROP_DEGREES,
+        _ => false,
+    }
+}
+
+/// Keep a re-cropped mesh over the one before unless it is clearly less sure.
+fn keep_recropped(before: &FaceMesh, after: &FaceMesh) -> bool {
+    after.presence + PRESENCE_SLACK >= before.presence
 }
 
 impl Analyzer for FaceLandmarker {
@@ -156,7 +250,6 @@ impl Analyzer for FaceLandmarker {
         let mut shrunk: HashMap<u32, ImageF32> = HashMap::new();
         for (i, face) in det.faces.iter().enumerate() {
             ctx.cancel.check()?;
-            let crop = face_crop(face);
             let side = face.rect.w.max(face.rect.h) * CROP_SCALE;
             let factor = (side / SIDE as f32).floor() as u32;
             let (src, image_to_src) = if factor >= 2 {
@@ -168,13 +261,31 @@ impl Analyzer for FaceLandmarker {
             } else {
                 (img, Affine::scale_translate(1.0, 1.0, 0.0, 0.0))
             };
-            let src_to_crop = image_to_src
+            let src_to_image = image_to_src
                 .inverse()
-                .ok_or_else(|| AnalyzeError::Output("degenerate prefilter".into()))?
-                .then(&crop);
-            let input = warp_to_tensor(src, &src_to_crop, &INPUT)?;
-            let outputs = session.run(&[input])?;
-            meshes.push(decode(i, &outputs, &crop, side)?);
+                .ok_or_else(|| AnalyzeError::Output("degenerate prefilter".into()))?;
+            let mut run = |crop: &Affine| -> Result<FaceMesh, AnalyzeError> {
+                let input = warp_to_tensor(src, &src_to_image.then(crop), &INPUT)?;
+                let outputs = session.run(&[input])?;
+                decode(i, &outputs, crop, side)
+            };
+            let mut crop = face_crop(face);
+            let mut mesh = run(&crop)?;
+            for _ in 1..MAX_PASSES {
+                let Some(next) = recrop(&mesh, side) else {
+                    break;
+                };
+                if !should_recrop(&crop, &next) {
+                    break;
+                }
+                ctx.cancel.check()?;
+                let again = run(&next)?;
+                if !keep_recropped(&mesh, &again) {
+                    break;
+                }
+                (crop, mesh) = (next, again);
+            }
+            meshes.push(mesh);
         }
         Ok(Entry {
             meta: FaceLandmarks {

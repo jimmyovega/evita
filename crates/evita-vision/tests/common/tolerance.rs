@@ -38,6 +38,10 @@ pub mod face {
 pub mod landmarks {
     pub const ORIENTATION_NME: f32 = 0.01;
     pub const GOLDEN_NME: f32 = 0.005;
+    /// A re-cropped mesh (#132) against the mesh from a straight crop: the
+    /// final crop differs by up to the re-crop threshold (3°): about 0.01 on
+    /// the portrait. One pass alone gives 0.04.
+    pub const RECROP_NME: f32 = 0.02;
     pub const GPU_NME: f32 = 0.001;
     pub const PRESENCE: f32 = 0.01;
     pub const FP16_NME: f32 = 0.005;

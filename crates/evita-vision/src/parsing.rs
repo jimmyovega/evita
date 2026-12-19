@@ -18,7 +18,7 @@ use crate::ImageId;
 use crate::cache::Entry;
 use crate::face::{Face, FaceDetections};
 use crate::geom::{Affine, Point};
-use crate::landmarks::FaceLandmarks;
+use crate::landmarks::{FaceLandmarks, FaceMesh};
 use crate::mask::MaskPlane;
 use crate::preprocess::{InputSpec, box_downscale, warp_to_tensor};
 use crate::runner::{AnalyzeError, Analyzer, Photo, RunCtx};
@@ -42,7 +42,9 @@ const SIDE: u32 = 512;
 /// Crop pixels over which coverage fades to 0 at the crop's edge.
 const EDGE_FADE: f32 = 12.0;
 /// Bump when the crop, the decoding or the stored layout changes.
-const PREPROC_VERSION: u32 = 1;
+/// 2: crop turned by the landmark mesh's eye line (#132), detector score
+/// stored (#134).
+const PREPROC_VERSION: u32 = 2;
 
 /// Face regions, as groups of the model's classes. Left/right pairs are merged:
 /// the dataset's left/right labels are not reliable enough to tell apart.
@@ -118,6 +120,10 @@ pub const SKIN: &[Region] = &[Region::FaceSkin, Region::Nose, Region::Ears, Regi
 pub struct ParsedFace {
     /// Index into the [`FaceDetections`] the parse was computed from.
     pub face: usize,
+    /// The detector's score for that face: a confident detection keeps its
+    /// parse even when the landmarker is unsure, as on a profile (#134).
+    #[serde(default)]
+    pub score: f32,
     /// Upright image pixels → 512×512 crop pixels (the [`Affine`] coefficients).
     pub image_to_crop: [f64; 6],
     /// Index of this face's label plane in the cache entry.
@@ -134,10 +140,12 @@ pub struct FaceParsing {
 }
 
 /// The parsing analyser. It needs each photo's detections, so build it after
-/// the detection batch: `FaceParser::new(detector_sha, detections)`.
+/// the detection batch: `FaceParser::new(detector_sha, detections)`, and
+/// after the landmarks when there are any: `.with_landmarks(..)`.
 #[derive(Debug, Clone)]
 pub struct FaceParser {
     detections: HashMap<ImageId, FaceDetections>,
+    landmarks: HashMap<ImageId, FaceLandmarks>,
     version: u32,
 }
 
@@ -151,8 +159,27 @@ impl FaceParser {
             .finalize();
         Self {
             detections,
+            landmarks: HashMap::new(),
             version: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
         }
+    }
+
+    /// Turn each crop by its face's landmark mesh rather than the detector's
+    /// eye points (#132), which can be 20° off on a three-quarter face with
+    /// hair over an eye. `landmarks_version` is the landmarker's cache
+    /// version, so new landmarks recompute the parse.
+    pub fn with_landmarks(
+        mut self,
+        landmarks_version: u32,
+        landmarks: HashMap<ImageId, FaceLandmarks>,
+    ) -> Self {
+        let h = Sha256::new()
+            .chain_update(self.version.to_le_bytes())
+            .chain_update(landmarks_version.to_le_bytes())
+            .finalize();
+        self.version = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+        self.landmarks = landmarks;
+        self
     }
 }
 
@@ -169,8 +196,16 @@ const INPUT: InputSpec = InputSpec {
 
 /// Image → 512×512 parsing crop for one face: centred on the box, eyes level.
 pub fn parse_crop(face: &Face) -> Affine {
+    parse_crop_with(face, None)
+}
+
+/// As [`parse_crop`], eyes levelled by the face's mesh when it is confident
+/// (#132), else by the detector's eye points.
+pub fn parse_crop_with(face: &Face, mesh: Option<&FaceMesh>) -> Affine {
     let [re, le, ..] = face.keypoints;
-    let angle = f64::from(le.y - re.y).atan2(f64::from(le.x - re.x));
+    let angle = mesh
+        .filter(|m| m.presence >= crate::scene::MIN_PRESENCE)
+        .map_or_else(|| crate::landmarks::eye_angle(re, le), FaceMesh::eye_angle);
     let side = face.rect.w.max(face.rect.h) * PARSE_CROP_SCALE;
     Affine::aligned_crop(face.rect.center(), angle, side, SIDE)
 }
@@ -212,7 +247,11 @@ impl Analyzer for FaceParser {
         let mut shrunk: HashMap<u32, ImageF32> = HashMap::new();
         for (i, face) in det.faces.iter().enumerate() {
             ctx.cancel.check()?;
-            let crop = parse_crop(face);
+            let mesh = self
+                .landmarks
+                .get(photo.id)
+                .and_then(|l| l.meshes.iter().find(|m| m.face == i));
+            let crop = parse_crop_with(face, mesh);
             let side = face.rect.w.max(face.rect.h) * PARSE_CROP_SCALE;
             let factor = (side / SIDE as f32).floor() as u32;
             let (src, image_to_src) = if factor >= 2 {
@@ -233,6 +272,7 @@ impl Analyzer for FaceParser {
             let labels = decode(&outputs)?;
             faces.push(ParsedFace {
                 face: i,
+                score: face.score,
                 image_to_crop: crop.0,
                 plane: planes.len(),
             });
@@ -280,20 +320,24 @@ pub fn decode(outputs: &[evita_ml::Tensor]) -> Result<MaskPlane, AnalyzeError> {
     MaskPlane::new(SIDE, SIDE, labels).map_err(|e| AnalyzeError::Output(e.to_string()))
 }
 
-/// Which faces to use: all, or only those the landmarker believes are faces
-/// (drops detector false positives such as a raised hand).
+/// Which faces to use: all, or those that are faces: a confident detection
+/// ([`crate::scene::SURE_FACE_SCORE`]) or a mesh the landmarker believes. That
+/// drops detector false positives such as a raised hand, which score low on
+/// both, but keeps a real profile, which the landmarker (made for faces
+/// towards the camera) scores low (#134).
 pub(crate) fn kept_faces<'a>(
     parsing: &'a Entry<FaceParsing>,
     landmarks: Option<&'a FaceLandmarks>,
     min_presence: f32,
 ) -> impl Iterator<Item = &'a ParsedFace> {
     parsing.meta.faces.iter().filter(move |f| {
-        landmarks.is_none_or(|l| {
-            l.meshes
-                .iter()
-                .find(|m| m.face == f.face)
-                .is_some_and(|m| m.presence >= min_presence)
-        })
+        f.score >= crate::scene::SURE_FACE_SCORE
+            || landmarks.is_none_or(|l| {
+                l.meshes
+                    .iter()
+                    .find(|m| m.face == f.face)
+                    .is_some_and(|m| m.presence >= min_presence)
+            })
     })
 }
 
@@ -429,6 +473,7 @@ mod tests {
             planes.push(decode(&[logits_for(label)]).unwrap());
             meta.faces.push(ParsedFace {
                 face: i,
+                score: f.score,
                 image_to_crop: parse_crop(f).0,
                 plane: i,
             });
@@ -518,7 +563,11 @@ mod tests {
     #[test]
     fn faces_combine_and_low_presence_faces_drop_out() {
         let a = face(250.0, 300.0, 100.0);
-        let b = face(750.0, 300.0, 100.0);
+        // A detector false positive (a raised hand): unsure on both counts.
+        let b = Face {
+            score: 0.6,
+            ..face(750.0, 300.0, 100.0)
+        };
         let p = parsed(1000, 600, &[(a, &|_, _| 1), (b, &|_, _| 1)]);
         let m = region_mask(&p, None, 0.0, &[Region::FaceSkin], Frame::whole(1000, 600));
         assert!(m[300 * 1000 + 250] > 0.99 && m[300 * 1000 + 750] > 0.99);
@@ -551,10 +600,15 @@ mod tests {
             "the low-presence face is left out"
         );
 
+        // Only the false positive, unsure on both counts: no skin mask.
+        let only_b = Face {
+            score: 0.6,
+            ..face(750.0, 300.0, 100.0)
+        };
         let masks = VisionMasks {
-            parsing: Some(p),
+            parsing: Some(parsed(1000, 600, &[(only_b, &|_, _| 1)])),
             landmarks: Some(FaceLandmarks {
-                meshes: vec![mesh(0, 0.0), mesh(1, 0.0)],
+                meshes: vec![mesh(0, 0.0)],
                 ..lm
             }),
             min_presence: 0.5,
@@ -569,6 +623,44 @@ mod tests {
                 .raster(AiSource::Skin, Frame::whole(1000, 600))
                 .is_none()
         );
+    }
+
+    /// A profile (#134): the detector is sure, the landmarker made for faces
+    /// towards the camera is not. The face keeps its parse (Skin); its mesh is
+    /// left out elsewhere.
+    #[test]
+    fn a_confident_profile_keeps_its_skin() {
+        let profile = Face {
+            score: 0.91,
+            ..face(500.0, 300.0, 100.0)
+        };
+        let p = parsed(1000, 600, &[(profile, &|_, _| 1)]);
+        let mesh = FaceMesh {
+            face: 0,
+            points: Vec::new(),
+            presence: 0.12,
+            irises: [Iris {
+                center: Point::default(),
+                radius: 0.0,
+            }; 2],
+        };
+        let lm = FaceLandmarks {
+            width: 1000,
+            height: 600,
+            meshes: vec![mesh],
+        };
+        let masks = VisionMasks {
+            parsing: Some(p),
+            landmarks: Some(lm.clone()),
+            min_presence: 0.5,
+            ..Default::default()
+        };
+        assert!(masks.has(AiSource::Skin), "the profile keeps its skin");
+        let m = masks
+            .raster(AiSource::Skin, Frame::whole(1000, 600))
+            .unwrap();
+        assert!(m[300 * 1000 + 500] > 0.99);
+        assert_eq!(lm.confident(0.5).count(), 0, "but its mesh isn't shown");
     }
 
     #[test]
@@ -594,5 +686,9 @@ mod tests {
         let a = FaceParser::new("a", HashMap::new());
         let b = FaceParser::new("b", HashMap::new());
         assert_ne!(a.preproc_version(), b.preproc_version());
+        // Parses aligned by a mesh are cached per landmarker.
+        let with = |k| FaceParser::new("a", HashMap::new()).with_landmarks(k, HashMap::new());
+        assert_ne!(with(1).preproc_version(), a.preproc_version());
+        assert_ne!(with(1).preproc_version(), with(2).preproc_version());
     }
 }

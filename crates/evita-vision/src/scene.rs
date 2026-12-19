@@ -19,8 +19,14 @@ use crate::runner::{
 use evita_ml::ModelStore;
 use std::collections::HashMap;
 
-/// Landmarker presence below this is not a face (a hand, a print).
+/// Landmarker presence below this: the mesh isn't usable (a hand, a print,
+/// or a profile, which the landmarker isn't made for). Meshes and irises are
+/// shown and used only above it.
 pub const MIN_PRESENCE: f32 = 0.5;
+/// A detection this confident is a face even when its mesh is unsure (a
+/// profile), so it keeps its parsing masks (#134). The detector's false
+/// positives on the public fixtures (a raised hand) score below it.
+pub const SURE_FACE_SCORE: f32 = 0.85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Stage {
@@ -263,7 +269,13 @@ pub fn analyze_scenes(
             |s, e| s.landmarks = Some(e.meta),
         );
         progress(Stage::Parsing);
-        let a = FaceParser::new(sha, faces_map(&scenes));
+        let landmarks_map: HashMap<ImageId, FaceLandmarks> = ids
+            .iter()
+            .zip(&scenes)
+            .filter_map(|(id, s)| Some((id.clone(), s.landmarks.clone()?)))
+            .collect();
+        let lm_version = FaceLandmarker::new(sha, HashMap::new()).preproc_version();
+        let a = FaceParser::new(sha, faces_map(&scenes)).with_landmarks(lm_version, landmarks_map);
         stage(
             Stage::Parsing,
             &a,

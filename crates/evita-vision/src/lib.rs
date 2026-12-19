@@ -27,6 +27,7 @@ pub mod parsing;
 pub mod people;
 pub mod pose;
 pub mod preprocess;
+pub mod refine;
 pub mod runner;
 pub mod scene;
 

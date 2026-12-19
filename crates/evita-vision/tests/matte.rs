@@ -358,7 +358,7 @@ fn model_contract() {
 }
 
 /// Edge inputs: tiny, extreme aspect ratios, flat grey. No panic, values in
-/// range, plane matches the computed input size.
+/// range, plane at the refined size.
 #[test]
 fn edge_inputs() {
     let Some(mut m) = session(BackendKind::Cpu, MATTE_MODEL) else {
@@ -370,7 +370,8 @@ fn edge_inputs() {
             *px = [0.3, 0.3, 0.3, 1.0];
         }
         let e = matte(m.as_mut(), &img);
-        let (mw, mh) = evita_vision::matte::input_size(w, h, 1024);
+        // Refined against the photo (#131), at most 2048 on the long side.
+        let (mw, mh) = evita_vision::refine::refined_size(w, h);
         assert_eq!(
             (e.planes[0].width(), e.planes[0].height()),
             (mw, mh),
@@ -444,7 +445,7 @@ fn dump_matte() {
         .unwrap();
 }
 
-/// A 24 MP photo end to end (downscale, warp, model, decode) on
+/// A 24 MP photo end to end (downscale, warp, model, decode, refine) on
 /// `EVITA_BACKEND`. Run in release: prints the time per photo.
 #[test]
 #[ignore = "timing: cargo test --release -p evita-vision --test matte -- --ignored twenty_four"]
@@ -473,12 +474,19 @@ fn twenty_four_megapixels() {
     let runs = 5;
     for _ in 0..runs {
         let e = matte(s.as_mut(), &img);
-        assert_eq!((e.planes[0].width(), e.planes[0].height()), (768, 512));
+        assert_eq!((e.planes[0].width(), e.planes[0].height()), (2048, 1365));
     }
+    let total = t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+    // The refinement on its own (CPU, #131).
+    let coarse = evita_vision::mask::MaskPlane::new(768, 512, vec![128; 768 * 512]).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..runs {
+        evita_vision::refine::refine(&img, &coarse);
+    }
+    let refine = t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
     eprintln!(
-        "{}: 24 MP matte {:.0} ms per photo",
+        "{}: 24 MP matte {total:.0} ms per photo, of which refinement {refine:.0} ms",
         kind.name(),
-        t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs)
     );
 }
 

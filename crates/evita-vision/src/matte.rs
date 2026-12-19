@@ -288,6 +288,103 @@ impl Analyzer for PeopleMatte {
     }
 }
 
+/// Matte plane pixels around a region that still belong to it (its soft edge).
+const PEOPLE_EDGE: usize = 3;
+
+/// The matte keeping only the regions with a person in them (#131): a
+/// connected region (alpha ≥ 0.5) is kept when a confident face centre or at
+/// least 3 visible pose body points fall in it, with its soft edge. `faces`
+/// and `points` are in image pixels. `None` when there is nothing to go by
+/// (no face and no point): then the matte is left as it is.
+pub fn people_only(
+    matte: &Entry<Matte>,
+    faces: &[Rect],
+    points: &[Vec<[f32; 2]>],
+) -> Option<Entry<Matte>> {
+    let plane = matte.planes.first()?;
+    if faces.is_empty() && points.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let (w, h) = (plane.width() as usize, plane.height() as usize);
+    let (kx, ky) = (
+        w as f32 / matte.meta.width.max(1) as f32,
+        h as f32 / matte.meta.height.max(1) as f32,
+    );
+    // Label the regions.
+    let mut label = vec![0u32; w * h];
+    let mut next = 0u32;
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if label[start] != 0 || plane.data()[start] < 128 {
+            continue;
+        }
+        next += 1;
+        label[start] = next;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            let mut visit = |j: usize| {
+                if label[j] == 0 && plane.data()[j] >= 128 {
+                    label[j] = next;
+                    stack.push(j);
+                }
+            };
+            if x > 0 {
+                visit(i - 1);
+            }
+            if x + 1 < w {
+                visit(i + 1);
+            }
+            if y > 0 {
+                visit(i - w);
+            }
+            if y + 1 < h {
+                visit(i + w);
+            }
+        }
+    }
+    let at = |x: f32, y: f32| -> u32 {
+        let (px, py) = ((x * kx) as isize, (y * ky) as isize);
+        if px < 0 || py < 0 || px as usize >= w || py as usize >= h {
+            0
+        } else {
+            label[py as usize * w + px as usize]
+        }
+    };
+    let mut keep = vec![false; next as usize + 1];
+    for f in faces {
+        let c = f.center();
+        keep[at(c.x, c.y) as usize] = true;
+    }
+    for person in points {
+        let mut votes: HashMap<u32, usize> = HashMap::new();
+        for p in person {
+            *votes.entry(at(p[0], p[1])).or_default() += 1;
+        }
+        for (l, n) in votes {
+            if n >= 3 {
+                keep[l as usize] = true;
+            }
+        }
+    }
+    keep[0] = false;
+    let mut near: Vec<f32> = label
+        .iter()
+        .map(|&l| f32::from(u8::from(keep[l as usize])))
+        .collect();
+    evita_core::edge::dilate(&mut near, w, h, PEOPLE_EDGE);
+    let data = plane
+        .data()
+        .iter()
+        .zip(&near)
+        .map(|(&v, &n)| if n > 0.5 { v } else { 0 })
+        .collect();
+    Some(Entry {
+        meta: matte.meta.clone(),
+        planes: vec![MaskPlane::new(plane.width(), plane.height(), data).expect("same size")],
+    })
+}
+
 /// Model output `[1, 1, mh, mw]` alpha in 0..1 → a mask plane.
 pub fn decode(outputs: &[evita_ml::Tensor], mw: u32, mh: u32) -> Result<MaskPlane, AnalyzeError> {
     let [alpha] = outputs else {

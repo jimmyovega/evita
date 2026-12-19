@@ -737,6 +737,7 @@ mod tests {
         l.mask.sources.push(MaskItem {
             combine: Combine::Add,
             source: MaskSource::Ai(AiSource::Background),
+            edge: Default::default(),
         });
         l.mask.invert = true;
         l.ops.push(EditOp::new("exposure").with("ev", -0.5));
@@ -808,12 +809,37 @@ mod tests {
         assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
     }
 
+    /// #131: edge settings round-trip, are left out of the file when unset,
+    /// and are refused out of range.
+    #[test]
+    fn mask_edge_settings_round_trip_and_are_checked() {
+        use crate::layer::{AiSource, Combine};
+        let mut l = Layer::new(LayerId(1), "Subject");
+        l.mask.add_ai(AiSource::Subject, Combine::Add);
+        let mut p = sample();
+        p.images[0].layers.push(l);
+        assert!(!p.to_json().contains("\"edge\""), "unset: not written");
+        p.images[0].layers[0].mask.sources[0].edge = crate::Edge {
+            grow: -0.01,
+            feather: 0.02,
+            threshold: 0.3,
+            people_only: true,
+        };
+        let json = p.to_json();
+        assert!(json.contains("\"people_only\": true"), "{json}");
+        assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
+        let bad = json.replace("\"threshold\": 0.3", "\"threshold\": 2.0");
+        let e = Project::from_json(bad.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("edge settings"), "{e}");
+    }
+
     #[test]
     fn duplicate_ai_sources_load_once() {
         use crate::layer::{AiSource, Combine, MaskItem, MaskSource};
         let item = |c| MaskItem {
             combine: c,
             source: MaskSource::Ai(AiSource::Background),
+            edge: Default::default(),
         };
         let mut l = Layer::new(LayerId(1), "bg");
         l.mask.sources = vec![

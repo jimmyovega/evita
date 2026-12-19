@@ -74,6 +74,7 @@ fn edits() -> EditStack {
     bg.mask.sources.push(MaskItem {
         combine: Combine::Subtract,
         source: MaskSource::Brush(stroke(vec![[0.5, 0.5]], 0.1)),
+        edge: Default::default(),
     });
     bg.mask.invert = true;
     bg.ops = vec![

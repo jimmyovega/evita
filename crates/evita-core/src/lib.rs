@@ -4,12 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod color;
+pub mod edge;
 pub mod edit;
 pub mod image;
 pub mod layer;
 pub mod mask;
 pub mod project;
 
+pub use edge::Edge;
 pub use edit::{EditGraph, EditOp, EffectId};
 pub use image::ImageF32;
 pub use layer::{

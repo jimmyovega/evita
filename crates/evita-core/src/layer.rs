@@ -200,9 +200,22 @@ pub struct SourceRows<'a> {
 }
 
 impl MaskSpec {
+    /// Whether the mask already holds this AI source.
+    pub fn has_ai(&self, source: AiSource) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.source == MaskSource::Ai(source))
+    }
+
     /// Add an AI source so that a brush source that adds stays after it (the
-    /// brush paints on, and erases from, what is below it).
-    pub fn add_ai(&mut self, source: AiSource, combine: Combine) {
+    /// brush paints on, and erases from, what is below it). A mask holds each
+    /// AI source at most once (#140): the same source twice only distorts its
+    /// soft edges (add, intersect) or empties the mask (subtract), so adding
+    /// one that is already there does nothing and returns `false`.
+    pub fn add_ai(&mut self, source: AiSource, combine: Combine) -> bool {
+        if self.has_ai(source) {
+            return false;
+        }
         let item = MaskItem {
             combine,
             source: MaskSource::Ai(source),
@@ -211,6 +224,24 @@ impl MaskSpec {
             Some(i) if self.sources[i].combine == Combine::Add => self.sources.insert(i, item),
             _ => self.sources.push(item),
         }
+        true
+    }
+
+    /// Drop repeated AI sources, keeping the first of each with its combine
+    /// mode and the order of the rest (#140; files written before the rule).
+    /// Returns how many were dropped.
+    pub fn dedup_ai(&mut self) -> usize {
+        let before = self.sources.len();
+        let mut seen = Vec::new();
+        self.sources.retain(|s| match s.source {
+            MaskSource::Ai(a) if seen.contains(&a) => false,
+            MaskSource::Ai(a) => {
+                seen.push(a);
+                true
+            }
+            MaskSource::Brush(_) => true,
+        });
+        before - self.sources.len()
     }
 
     /// A mask made of one brush source.
@@ -443,6 +474,12 @@ impl EditStack {
     pub fn validate(&self) -> Result<(), LayerError> {
         validate_layers(&self.layers)
     }
+}
+
+/// Drop repeated AI sources in every layer's mask ([`MaskSpec::dedup_ai`]);
+/// how many were dropped in all.
+pub fn dedup_mask_sources(layers: &mut [Layer]) -> usize {
+    layers.iter_mut().map(|l| l.mask.dedup_ai()).sum()
 }
 
 /// Check a photo's layers: count, unique ids, name lengths, masks.
@@ -720,6 +757,45 @@ mod tests {
         assert_eq!(spec.brush_index(), Some(2));
         assert_eq!(spec.sources[1].source, MaskSource::Ai(AiSource::Skin));
         assert_eq!(spec.brush().unwrap().strokes.len(), 2);
+    }
+
+    #[test]
+    fn each_ai_source_at_most_once() {
+        let mut spec = MaskSpec::from_brush(Mask::default());
+        assert!(spec.add_ai(AiSource::Background, Combine::Add));
+        assert!(!spec.add_ai(AiSource::Background, Combine::Add));
+        assert!(!spec.add_ai(AiSource::Background, Combine::Subtract));
+        assert!(spec.add_ai(AiSource::Subject, Combine::Subtract));
+        assert_eq!(spec.sources.len(), 3, "brush, background, subject");
+
+        // Files written before the rule: the first of each is kept, in order.
+        let ai = |a, c| MaskItem {
+            combine: c,
+            source: MaskSource::Ai(a),
+        };
+        let mut old = MaskSpec {
+            sources: vec![
+                ai(AiSource::Subject, Combine::Add),
+                ai(AiSource::Background, Combine::Subtract),
+                ai(AiSource::Subject, Combine::Intersect),
+                ai(AiSource::Background, Combine::Add),
+                ai(AiSource::Skin, Combine::Add),
+                ai(AiSource::Background, Combine::Add),
+            ],
+            invert: false,
+        };
+        old.brush_mut();
+        assert_eq!(old.dedup_ai(), 3);
+        assert_eq!(
+            old.sources[..3],
+            [
+                ai(AiSource::Subject, Combine::Add),
+                ai(AiSource::Background, Combine::Subtract),
+                ai(AiSource::Skin, Combine::Add),
+            ]
+        );
+        assert_eq!(old.brush_index(), Some(3), "brush untouched");
+        assert_eq!(old.dedup_ai(), 0);
     }
 
     #[test]

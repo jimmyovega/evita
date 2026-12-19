@@ -220,8 +220,13 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
     }
     ui.horizontal_wrapped(|ui| {
         for a in AiSource::ALL {
-            let r = ui.button(format!("+ {}", a.label()));
-            let r = if ai.has(a) {
+            // One of each source per mask (#140): the row already there
+            // changes how it combines.
+            let present = layer.mask.has_ai(a);
+            let r = ui.add_enabled(!present, egui::Button::new(format!("+ {}", a.label())));
+            let r = if present {
+                r.on_disabled_hover_text("Already in this mask")
+            } else if ai.has(a) {
                 r
             } else {
                 r.on_hover_text(ai_missing_reason(a))

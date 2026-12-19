@@ -75,6 +75,16 @@ pub struct EditGraph {
 }
 
 impl EditGraph {
+    /// Start from `stack` with no history: undo can't go back past it (edits
+    /// restored from disk, #137).
+    pub fn from_stack(stack: EditStack) -> Self {
+        Self {
+            stack,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
     pub fn stack(&self) -> &EditStack {
         &self.stack
     }

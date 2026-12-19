@@ -6,7 +6,7 @@ use crate::{
     overlay::Overlays,
     photo,
     photo::{Job, Loaded, Loader, OpenCache, Output, Photo, Status},
-    preview::{Preview, Shared},
+    preview::{MaskTint, Preview, Shared, TINT_OTHER, TINT_SELECTED},
     privacy,
     view::View,
 };
@@ -19,7 +19,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -70,6 +69,34 @@ struct Painting {
     last_screen: Pos2,
 }
 
+/// What closing waits for once the user answered the export prompt (#141).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseWhen {
+    /// "Wait and close": the export finishes, then the editor closes.
+    ExportDone,
+    /// "Cancel export and close": closes as soon as no file is being written.
+    Cancelled,
+}
+
+/// What to do with a close request (the window's close button or File >
+/// Quit) given the export state (#141).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseStep {
+    /// Close now.
+    Close,
+    /// Keep the window open (ask, or wait for the export).
+    Hold,
+}
+
+/// `exporting`: an export runs; `writing`: it is writing its file.
+fn close_step(exporting: bool, writing: bool, when: Option<CloseWhen>) -> CloseStep {
+    match (exporting, when) {
+        (false, _) => CloseStep::Close,
+        (true, Some(CloseWhen::Cancelled)) if !writing => CloseStep::Close,
+        (true, _) => CloseStep::Hold,
+    }
+}
+
 #[derive(Debug)]
 struct Current {
     index: usize,
@@ -106,7 +133,20 @@ pub struct EditorApp {
     reveal_selected: bool,
     last_interaction: Instant,
     detail_wanted: Option<(Rect, f32)>,
-    export_rx: Option<mpsc::Receiver<export::Finished>>,
+    export_rx: Option<export::Running>,
+    /// The "export in progress" prompt shown when closing during an export,
+    /// and what the user chose there (#141).
+    close_prompt: bool,
+    close_when: Option<CloseWhen>,
+    /// Saved edits between sessions (#137); `None` without a data folder.
+    edits_store: Option<crate::autosave::Store>,
+    /// The current photo's committed edits waiting to be saved, and since
+    /// when they last changed.
+    pending_save: Option<(evita_core::EditStack, Instant)>,
+    /// Edit > Revert to original is asking for confirmation.
+    revert_prompt: bool,
+    /// Shown after the photo's name in the status line once it opens.
+    status_note: Option<String>,
     last_export_s: Option<f32>,
     status: String,
     error: Option<String>,
@@ -191,6 +231,12 @@ impl EditorApp {
             last_interaction: Instant::now(),
             detail_wanted: None,
             export_rx: None,
+            close_prompt: false,
+            close_when: None,
+            edits_store: crate::autosave::Store::open(),
+            pending_save: None,
+            revert_prompt: false,
+            status_note: None,
             last_export_s: None,
             status: "Open photos to start (File > Open, or drop files here).".into(),
             error: None,
@@ -235,6 +281,7 @@ impl EditorApp {
             return;
         }
         self.finish_stroke(true);
+        self.save_edits(true);
         self.selected = Some(index);
         self.reveal_selected = true;
         let p = &mut self.photos[index];
@@ -277,6 +324,10 @@ impl EditorApp {
             ));
         }
         p.status = Status::Ready;
+        if p.content.is_none() {
+            p.content.clone_from(&loaded.content);
+            restore_edits(p, self.edits_store.as_ref(), &mut self.status_note);
+        }
         let (Some(sh), Some(r)) = (self.gpu.clone(), renderer) else {
             self.error = Some("No GPU available: the editor needs one to preview.".into());
             return;
@@ -298,6 +349,9 @@ impl EditorApp {
             }
         }
         self.status = format!("{} — {}×{}", p.name, dims[0], dims[1]);
+        if let Some(note) = self.status_note.take() {
+            self.status = format!("{} · {note}", self.status);
+        }
         self.current = Some(Current {
             index,
             loaded,
@@ -382,8 +436,8 @@ impl EditorApp {
             }
             p.analysis = state;
         }
-        if let Some(rx) = &self.export_rx
-            && let Ok(f) = rx.try_recv()
+        if let Some(job) = &self.export_rx
+            && let Ok(f) = job.rx.try_recv()
         {
             self.export_rx = None;
             self.last_export_s = Some(f.seconds);
@@ -393,6 +447,7 @@ impl EditorApp {
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             match f.result {
                 Ok(note) => self.status = format!("Exported {name} ({note}, {:.1} s)", f.seconds),
+                Err(e) if e == export::CANCELLED => self.status = "Export cancelled".into(),
                 Err(e) => self.error = Some(format!("Export failed: {e}")),
             }
         }
@@ -631,6 +686,18 @@ impl EditorApp {
                 if ui.add_enabled(r, egui::Button::new("Redo  Ctrl+Shift+Z")).clicked() {
                     self.redo();
                 }
+                ui.separator();
+                let edited = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| self.photos[c.index].edits.is_edited());
+                if ui
+                    .add_enabled(edited, egui::Button::new("Revert to original…"))
+                    .on_hover_text("Remove every edit of this photo, including the saved ones")
+                    .clicked()
+                {
+                    self.revert_prompt = true;
+                }
             });
             ui.menu_button("View", |ui| {
                 if ui.button("Fit  F").clicked() {
@@ -684,11 +751,11 @@ impl EditorApp {
         });
     }
 
-    /// The layer whose mask "Show mask" tints, if any.
-    fn overlay(&self, edits: &crate::edits::Edits) -> Option<LayerId> {
-        self.show_mask
-            .then(|| edits.selected_layer().map(|l| l.id))
-            .flatten()
+    /// The masks "Show mask" tints (#138): every checked mask, in render
+    /// order so a higher mask in the list is drawn on top, the selected one
+    /// stronger. Nothing when Show mask is off.
+    fn tints(&self, edits: &crate::edits::Edits) -> Vec<MaskTint> {
+        mask_tints(self.show_mask, edits)
     }
 
     fn report_info(&self) -> privacy::ReportInfo {
@@ -768,8 +835,18 @@ impl EditorApp {
         egui::ScrollArea::vertical()
             .max_height(180.0)
             .show(ui, |ui| {
+                let start = if e.was_restored() {
+                    "Restored edits"
+                } else {
+                    "Original"
+                };
                 if ui
-                    .selectable_label(e.history().is_empty(), "Original")
+                    .selectable_label(e.history().is_empty(), start)
+                    .on_hover_text(if e.was_restored() {
+                        "Edits saved in an earlier session (Edit > Revert to original removes them)"
+                    } else {
+                        "The photo as it was opened"
+                    })
                     .clicked()
                 {
                     undo_to = Some(0);
@@ -962,6 +1039,9 @@ impl EditorApp {
             let edits = &mut self.photos[pi].edits;
             let layer_id = edits.brush_layer();
             edits.ensure_brush(layer_id);
+            // Painting on a mask that is off turns it back on, in the same
+            // undo step as the stroke (#138): otherwise the stroke is invisible.
+            edits.set_visible(layer_id, true);
             let layer = edits.layer(layer_id).cloned().expect("just made sure");
             let strokes_so_far = layer.mask.brush().map_or(0, |m| m.strokes.len());
             let cur = self.current.as_mut().expect("checked");
@@ -1012,17 +1092,35 @@ impl EditorApp {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         painter.image(cur.preview.after.id, img_rect, uv, Color32::WHITE);
         let edits = &self.photos[cur.index].edits;
-        let overlay = self.overlay(edits);
+        let tints = self.tints(edits);
+        // While painting, keep the last full-size tile even though it is one
+        // stroke behind, so the photo stays sharp, and draw the stroke live on
+        // top (#136). It renders again once the stroke is done.
         if let Some(d) = &cur.preview.detail
-            && &d.edits == edits.stack()
-            && d.overlay == overlay
-            && self.painting.is_none()
+            && detail_current(
+                &d.edits,
+                &d.tints,
+                self.painting.is_some(),
+                edits.stack(),
+                &tints,
+            )
         {
             let r = Rect::from_min_max(
                 self.view.image_to_screen(canvas, d.image_rect.min),
                 self.view.image_to_screen(canvas, d.image_rect.max),
             );
             painter.image(d.tex.id, r, d.uv, Color32::WHITE);
+            if let Some(p) = &self.painting {
+                let color = edits.layer(p.layer).map_or([255, 255, 255], |l| l.color);
+                draw_live_stroke(
+                    &painter.with_clip_rect(r.intersect(canvas)),
+                    &self.view,
+                    canvas,
+                    full.x.max(full.y),
+                    &p.stroke,
+                    color,
+                );
+            }
         }
         if self.compare == Compare::Split {
             let x = img_rect.min.x + img_rect.width() * self.split;
@@ -1137,15 +1235,29 @@ impl EditorApp {
             return;
         };
         let edits = &self.photos[cur.index].edits;
-        let overlay = self
-            .show_mask
-            .then(|| edits.selected_layer().map(|l| l.id))
-            .flatten();
+        let tints = mask_tints(self.show_mask, edits);
         if self.needs_render {
             self.needs_render = false;
             let t = std::time::Instant::now();
-            crate::logging::debug(|| format!("preview render start: {:?}", edits.stack()));
-            if let Err(e) = cur.preview.render(edits.stack(), overlay) {
+            // A summary, not the stack: the stack holds every brush point and
+            // made debug logs grow by megabytes a minute while painting.
+            crate::logging::debug(|| {
+                let s = edits.stack();
+                let points: usize = s
+                    .layers
+                    .iter()
+                    .filter_map(|l| l.mask.brush())
+                    .flat_map(|m| &m.strokes)
+                    .map(|st| st.points.len())
+                    .sum();
+                format!(
+                    "preview render start: {} ops, {} layers, {} mask sources, {points} brush points",
+                    s.ops.len(),
+                    s.layers.len(),
+                    s.layers.iter().map(|l| l.mask.sources.len()).sum::<usize>()
+                )
+            });
+            if let Err(e) = cur.preview.render(edits.stack(), &tints) {
                 privacy::log(&format!("preview render failed: {e}"));
                 self.error = Some(format!("Preview failed: {e}"));
             }
@@ -1165,7 +1277,7 @@ impl EditorApp {
         {
             let stale = cur.preview.detail.as_ref().is_none_or(|d| {
                 &d.edits != edits.stack()
-                    || d.overlay != overlay
+                    || d.tints != tints
                     || !d.image_rect.expand(1.0).contains_rect(region)
             });
             if stale {
@@ -1176,13 +1288,308 @@ impl EditorApp {
                 });
                 if let Err(e) =
                     cur.preview
-                        .render_detail(&mut r, &full, edits.stack(), region, scale, overlay)
+                        .render_detail(&mut r, &full, edits.stack(), region, scale, &tints)
                 {
                     self.error = Some(format!("Detail view failed: {e}"));
                 }
             }
         }
     }
+}
+
+/// Whether to draw the full-size tile: it matches the edits and tints, or a
+/// stroke is in progress (then it is one stroke behind, and the live stroke is
+/// drawn over it, #136).
+fn detail_current(
+    tile_edits: &evita_core::EditStack,
+    tile_tints: &[MaskTint],
+    painting: bool,
+    edits: &evita_core::EditStack,
+    tints: &[MaskTint],
+) -> bool {
+    painting || (tile_edits == edits && tile_tints == tints)
+}
+
+/// The stroke being painted, as dabs over the full-size tile (#136): the
+/// layer colour for painting, a dark grey for erasing, with the brush
+/// hardness as the falloff. `long` is the photo's long edge in pixels (stroke
+/// points and radius are relative to it).
+fn draw_live_stroke(
+    painter: &egui::Painter,
+    view: &View,
+    canvas: Rect,
+    long: f32,
+    s: &Stroke,
+    color: [u8; 3],
+) {
+    let r_px = s.radius * long * view.zoom;
+    if r_px < 0.5 || s.points.is_empty() {
+        return;
+    }
+    let base = if s.erase {
+        Color32::from_gray(40)
+    } else {
+        Color32::from_rgb(color[0], color[1], color[2])
+    };
+    let alpha = (TINT_SELECTED * s.opacity).clamp(0.05, 1.0);
+    let to = |p: [f32; 2]| view.image_to_screen(canvas, pos2(p[0] * long, p[1] * long));
+    let pts: Vec<Pos2> = s.points.iter().map(|&p| to(p)).collect();
+    // One band per level (a polyline plus round ends), so translucent paint
+    // doesn't pile up where dabs would overlap: a soft rim at the full radius
+    // and the hard core inside it.
+    let band = |r: f32, c: Color32| {
+        if pts.len() > 1 {
+            painter.add(egui::Shape::line(pts.clone(), UiStroke::new(2.0 * r, c)));
+        }
+        for &p in [pts[0], pts[pts.len() - 1]].iter().take(pts.len().min(2)) {
+            painter.circle_filled(p, r, c);
+        }
+    };
+    band(r_px, base.gamma_multiply(alpha * 0.35));
+    let core = r_px * s.hardness.clamp(0.0, 1.0);
+    if core > 0.5 {
+        band(core, base.gamma_multiply(alpha * 0.65));
+    }
+}
+
+impl EditorApp {
+    /// Save edits that changed (#137). `force`: every photo's, now (switching
+    /// photos, closing); otherwise the current photo's, once its edits have
+    /// been still for [`crate::autosave::IDLE_SECS`].
+    fn save_edits(&mut self, force: bool) {
+        let Some(store) = &self.edits_store else {
+            return;
+        };
+        if !force {
+            let Some(cur) = &self.current else { return };
+            let p = &self.photos[cur.index];
+            let now = p.edits.committed();
+            if *now == p.saved {
+                self.pending_save = None;
+                return;
+            }
+            match &self.pending_save {
+                Some((s, since))
+                    if s == now && since.elapsed().as_secs_f32() >= crate::autosave::IDLE_SECS => {}
+                Some((s, _)) if s == now => return,
+                _ => {
+                    self.pending_save = Some((now.clone(), Instant::now()));
+                    return;
+                }
+            }
+        }
+        self.pending_save = None;
+        for p in &mut self.photos {
+            let (Some(key), now) = (&p.content, p.edits.committed()) else {
+                continue;
+            };
+            if *now == p.saved {
+                continue;
+            }
+            match store.save(key, now) {
+                Ok(bytes) => {
+                    crate::logging::debug(|| format!("edits saved for {}: {bytes} bytes", p.id));
+                    p.saved = now.clone();
+                }
+                Err(e) => privacy::log(&format!("could not save the edits of {}: {e}", p.id)),
+            }
+        }
+    }
+
+    /// Edit > Revert to original: asks, then drops every edit of the current
+    /// photo, saved ones included (#137).
+    fn revert_dialog(&mut self, ctx: &egui::Context) {
+        if !self.revert_prompt {
+            return;
+        }
+        let Some(i) = self.current.as_ref().map(|c| c.index) else {
+            self.revert_prompt = false;
+            return;
+        };
+        let name = self.photos[i].name.clone();
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("revert-original")).show(ctx, |ui| {
+            ui.heading("Revert to original?");
+            ui.label(format!(
+                "This removes every edit of {name}, including the saved ones. It can't be undone."
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Revert").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(yes) = answer else { return };
+        self.revert_prompt = false;
+        if !yes {
+            return;
+        }
+        self.finish_stroke(false);
+        let p = &mut self.photos[i];
+        p.edits = crate::edits::Edits::default();
+        p.saved = evita_core::EditStack::default();
+        if let (Some(store), Some(key)) = (&self.edits_store, &p.content) {
+            store.remove(key);
+        }
+        privacy::log(&format!("reverted {} to the original", p.id));
+        self.pending_save = None;
+        self.needs_render = true;
+        self.status = format!("{name}: reverted to the original");
+    }
+
+    /// Closing during an export asks first, then waits or cancels (#141).
+    /// With no export running, closing works as before.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let exporting = self.export_rx.is_some();
+        let writing = self
+            .export_rx
+            .as_ref()
+            .is_some_and(export::Running::writing);
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing {
+            // Keep the edits, whatever happens next (#137).
+            self.finish_stroke(true);
+            self.save_edits(true);
+        }
+        if closing && exporting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.close_when.is_none() {
+                self.close_prompt = true;
+            }
+        }
+        if self.close_when.is_some()
+            && close_step(exporting, writing, self.close_when) == CloseStep::Close
+        {
+            // A cancelled export that hasn't started writing just stops with
+            // the process: it leaves no file.
+            self.export_rx = None;
+            self.close_when = None;
+            self.close_prompt = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.close_prompt {
+            return;
+        }
+        let Some(job) = &self.export_rx else {
+            self.close_prompt = false;
+            return;
+        };
+        let secs = job.started.elapsed().as_secs();
+        let name = job.name.clone();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("export-close")).show(ctx, |ui| {
+            ui.heading("Export in progress");
+            ui.label(format!("Exporting {name}… ({secs} s)"));
+            match self.close_when {
+                Some(CloseWhen::ExportDone) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Closing when the export is written.");
+                    });
+                }
+                Some(CloseWhen::Cancelled) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Cancelling: finishing the file write, then closing.");
+                    });
+                }
+                None => {
+                    ui.label("Closing now would lose this export.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Wait and close").clicked() {
+                            choice = Some(Some(CloseWhen::ExportDone));
+                        }
+                        if ui.button("Cancel export and close").clicked() {
+                            choice = Some(Some(CloseWhen::Cancelled));
+                        }
+                        if ui.button("Keep editing").clicked() {
+                            choice = Some(None);
+                        }
+                    });
+                }
+            }
+        });
+        match choice {
+            Some(Some(w)) => {
+                if w == CloseWhen::Cancelled {
+                    job.cancel();
+                }
+                self.close_when = Some(w);
+            }
+            Some(None) => self.close_prompt = false,
+            None => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+/// Restore a photo's saved edits when it is first opened (#137). Edits made
+/// before it finished opening win over the saved ones.
+fn restore_edits(
+    p: &mut crate::photo::Photo,
+    store: Option<&crate::autosave::Store>,
+    note: &mut Option<String>,
+) {
+    use crate::autosave::Loaded;
+    let (Some(store), Some(key)) = (store, &p.content) else {
+        return;
+    };
+    match store.load(key) {
+        Loaded::None => {}
+        _ if p.edits.is_edited() => {}
+        Loaded::Edits {
+            stack,
+            from_previous,
+        } => {
+            privacy::log(&format!(
+                "restored the edits of {}: {} layers{}",
+                p.id,
+                stack.layers.len(),
+                if from_previous {
+                    ", from the previous copy"
+                } else {
+                    ""
+                }
+            ));
+            p.saved = stack.clone();
+            p.edits = crate::edits::Edits::restored(stack);
+            *note = Some(if from_previous {
+                "edits restored (the latest save was damaged; this is the one before)".into()
+            } else {
+                "edits restored".into()
+            });
+        }
+        Loaded::Unreadable(e) => {
+            privacy::log(&format!("saved edits of {} unreadable: {e}", p.id));
+            *note = Some("saved edits could not be read".into());
+        }
+    }
+}
+
+/// See [`App::tints`].
+pub(crate) fn mask_tints(show: bool, edits: &crate::edits::Edits) -> Vec<MaskTint> {
+    if !show {
+        return Vec::new();
+    }
+    let sel = edits.selected_layer().map(|l| l.id);
+    edits
+        .stack()
+        .layers
+        .iter()
+        .filter(|l| l.visible)
+        .map(|l| MaskTint {
+            layer: l.id,
+            strength: if sel == Some(l.id) {
+                TINT_SELECTED
+            } else {
+                TINT_OTHER
+            },
+        })
+        .collect()
 }
 
 /// Proxy long edge: `EVITA_PROXY_PX` or 2048, within what one GPU buffer holds.
@@ -1247,6 +1654,10 @@ impl eframe::App for EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.canvas(ui));
 
+        self.handle_close(&ctx);
+        self.save_edits(false);
+        self.revert_dialog(&ctx);
+
         if let Some(msg) = self.error.clone() {
             egui::Window::new("Problem")
                 .collapsible(false)
@@ -1275,5 +1686,109 @@ impl eframe::App for EditorApp {
         if self.detail_wanted.is_some() || self.painting.is_some() || self.export_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+    use crate::edits::{Edits, Target};
+
+    /// Show mask tints every checked mask in render order (the top of the
+    /// list last, so on top), the selected one stronger; unchecked masks and
+    /// Show mask off tint nothing (#138).
+    #[test]
+    fn show_mask_tints_every_checked_mask() {
+        let mut e = Edits::default();
+        let a = e.add_layer();
+        let b = e.add_layer();
+        let c = e.add_layer();
+        let d = e.add_layer();
+        e.select(Target::Layer(b));
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [a, b, c, d]);
+        assert_eq!(t[1].strength, TINT_SELECTED);
+        assert!(
+            t.iter()
+                .filter(|t| t.layer != b)
+                .all(|t| t.strength == TINT_OTHER)
+        );
+
+        e.set_visible(b, false);
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [a, c, d]);
+        assert!(mask_tints(false, &e).is_empty());
+
+        // Up moves a mask later in render order: its tint is drawn on top.
+        e.move_layer(a, 1); // past the unchecked b
+        e.move_layer(a, 1);
+        let t = mask_tints(true, &e);
+        assert_eq!(t.iter().map(|t| t.layer).collect::<Vec<_>>(), [c, a, d]);
+    }
+
+    /// Zoomed past the proxy, the full-size tile stays on screen during a
+    /// stroke although the edits moved on; otherwise only while it matches
+    /// (#136).
+    #[test]
+    fn detail_tile_stays_while_painting() {
+        let mut e = Edits::default();
+        let tile = e.stack().clone();
+        let id = e.brush_layer();
+        e.ensure_brush(id);
+        let t = mask_tints(true, &e);
+        assert!(detail_current(&tile, &[], true, e.stack(), &t));
+        assert!(!detail_current(&tile, &[], false, e.stack(), &t));
+        assert!(detail_current(e.stack(), &t, false, e.stack(), &t));
+    }
+
+    /// Opening a photo restores its saved edits once (#137); edits made
+    /// before it finished opening are kept instead.
+    #[test]
+    fn opening_restores_saved_edits() {
+        let dir = crate::autosave::edits_dir().unwrap().join("open");
+        let store = crate::autosave::Store::new(dir);
+        let mut saved = Edits::default();
+        saved.set_param(Target::Global, crate::edits::EXPOSURE, "ev", 0.5);
+        saved.commit("Exposure");
+        store.save("k1", saved.committed()).unwrap();
+
+        let mut p = crate::photo::Photo::new(PathBuf::from("a.jpg"));
+        p.content = Some("k1".into());
+        let mut note = None;
+        restore_edits(&mut p, Some(&store), &mut note);
+        assert_eq!(p.edits.stack(), saved.committed());
+        assert!(p.edits.was_restored() && note.is_some());
+        assert_eq!(&p.saved, saved.committed(), "not saved again");
+
+        let mut q = crate::photo::Photo::new(PathBuf::from("b.jpg"));
+        q.content = Some("k1".into());
+        q.edits
+            .set_param(Target::Global, crate::edits::EXPOSURE, "ev", -1.0);
+        q.edits.commit("Exposure");
+        let before = q.edits.stack().clone();
+        restore_edits(&mut q, Some(&store), &mut None);
+        assert_eq!(q.edits.stack(), &before, "newer edits win");
+    }
+
+    /// Closing during an export (#141): held while asking or waiting; closes
+    /// once the export is done, or at once on cancel unless the file is being
+    /// written; with no export it closes as before.
+    #[test]
+    fn close_waits_for_or_cancels_an_export() {
+        use CloseStep::{Close, Hold};
+        assert_eq!(
+            close_step(false, false, None),
+            Close,
+            "no export: as before"
+        );
+        assert_eq!(close_step(true, false, None), Hold, "ask first");
+        assert_eq!(close_step(true, false, Some(CloseWhen::ExportDone)), Hold);
+        assert_eq!(close_step(false, false, Some(CloseWhen::ExportDone)), Close);
+        assert_eq!(close_step(true, false, Some(CloseWhen::Cancelled)), Close);
+        assert_eq!(
+            close_step(true, true, Some(CloseWhen::Cancelled)),
+            Hold,
+            "never cut a file being written"
+        );
     }
 }

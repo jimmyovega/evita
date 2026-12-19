@@ -172,7 +172,7 @@ impl Preset {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let p: Self = match parse_versioned(bytes, "preset", PRESET_VERSION)? {
+        let mut p: Self = match parse_versioned(bytes, "preset", PRESET_VERSION)? {
             (1, bytes) => {
                 let v1: PresetV1 = parse(bytes, "preset")?;
                 let e = migrate_ops(v1.ops);
@@ -187,6 +187,8 @@ impl Preset {
         };
         check_str("preset", &p.name)?;
         check_edits("preset", &p.ops, &p.layers)?;
+        // One of each AI source per mask (#140), for files written before.
+        crate::layer::dedup_mask_sources(&mut p.layers);
         Ok(p)
     }
 
@@ -201,7 +203,7 @@ impl Preset {
 
 impl Project {
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let p: Self = match parse_versioned(bytes, "project", PROJECT_VERSION)? {
+        let mut p: Self = match parse_versioned(bytes, "project", PROJECT_VERSION)? {
             (1, bytes) => {
                 let v1: ProjectV1 = parse(bytes, "project")?;
                 Project {
@@ -224,6 +226,10 @@ impl Project {
         for img in &p.images {
             check_str("project", &img.source)?;
             check_edits("project", &img.ops, &img.layers)?;
+        }
+        // One of each AI source per mask (#140), for files written before.
+        for img in &mut p.images {
+            crate::layer::dedup_mask_sources(&mut img.layers);
         }
         Ok(p)
     }
@@ -731,6 +737,29 @@ mod tests {
             Project::from_json(p.to_json().as_bytes()),
             Err(ProjectError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_ai_sources_load_once() {
+        use crate::layer::{AiSource, Combine, MaskItem, MaskSource};
+        let item = |c| MaskItem {
+            combine: c,
+            source: MaskSource::Ai(AiSource::Background),
+        };
+        let mut l = Layer::new(LayerId(1), "bg");
+        l.mask.sources = vec![
+            item(Combine::Subtract),
+            item(Combine::Add),
+            item(Combine::Add),
+        ];
+        let mut p = sample();
+        p.images[0].layers.push(l);
+        let back = Project::from_json(p.to_json().as_bytes()).unwrap();
+        assert_eq!(
+            back.images[0].layers[0].mask.sources,
+            [item(Combine::Subtract)]
+        );
+        assert_eq!(Project::from_json(back.to_json().as_bytes()).unwrap(), back);
     }
 
     #[test]

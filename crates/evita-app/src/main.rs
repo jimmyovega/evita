@@ -5,6 +5,7 @@
 
 mod analysis;
 mod app;
+mod autosave;
 mod edits;
 mod export;
 mod layout;

@@ -33,12 +33,35 @@ pub struct Edits {
     redo_labels: Vec<String>,
     /// The selected target (a view setting, not part of history).
     selected: Target,
+    /// Restored from disk (#137): History shows where it starts.
+    restored: bool,
 }
 
 impl Edits {
     /// Edits to render now (live, including an uncommitted drag or stroke).
     pub fn stack(&self) -> &EditStack {
         &self.live
+    }
+
+    /// Edits as of the last undo step (what is saved to disk, #137).
+    pub fn committed(&self) -> &EditStack {
+        self.graph.stack()
+    }
+
+    /// Edits restored from disk (#137): they are the starting point, so undo
+    /// can't go back past them.
+    pub fn restored(stack: EditStack) -> Self {
+        Self {
+            graph: EditGraph::from_stack(stack.clone()),
+            live: stack,
+            restored: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these edits were restored from disk.
+    pub fn was_restored(&self) -> bool {
+        self.restored
     }
 
     pub fn selected(&self) -> Target {
@@ -136,8 +159,8 @@ impl Edits {
 
     // ---- layers (all live; commit to record) ---------------------------
 
-    /// Add an empty layer (one empty brush source) after the others and
-    /// select it.
+    /// Add an empty layer (one empty brush source) after the others, so at
+    /// the top of the Masks list, and select it.
     pub fn add_layer(&mut self) -> LayerId {
         let id = self.live.next_id();
         self.live
@@ -199,7 +222,8 @@ impl Edits {
         }
     }
 
-    /// Move a layer up (`-1`, earlier in render order) or down (`+1`).
+    /// Move a layer by `delta` places in render order: `+1` is later, which
+    /// the Masks list shows as up (the top of the list is applied last).
     pub fn move_layer(&mut self, id: LayerId, delta: isize) {
         let Some(i) = self.live.layer_index(id) else {
             return;
@@ -439,6 +463,30 @@ mod tests {
         let names: Vec<_> = e.stack().layers.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["Sky", "Mask 1"]);
         assert_eq!(e.stack().layers[0].id, b);
+    }
+
+    #[test]
+    fn an_ai_source_is_added_once() {
+        let mut e = Edits::default();
+        let a = e.add_layer();
+        e.commit("Add mask");
+        e.add_ai_source(a, AiSource::Background, Combine::Add);
+        e.commit("Mask sources");
+        e.add_ai_source(a, AiSource::Background, Combine::Add);
+        e.commit("Mask sources");
+        let m = &e.layer(a).unwrap().mask;
+        let n = m
+            .sources
+            .iter()
+            .filter(|s| s.source == evita_core::MaskSource::Ai(AiSource::Background))
+            .count();
+        assert_eq!(n, 1);
+        assert_eq!(e.history().len(), 2, "the second click is no step");
+        assert!(m.brush().is_some(), "brush as before");
+        e.undo();
+        assert!(!e.layer(a).unwrap().mask.has_ai(AiSource::Background));
+        e.redo();
+        assert!(e.layer(a).unwrap().mask.has_ai(AiSource::Background));
     }
 
     #[test]

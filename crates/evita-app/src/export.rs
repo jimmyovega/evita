@@ -6,7 +6,11 @@ use evita_effects::{RenderOptions, render_with};
 use evita_io::{EncodeOptions, ExifPolicy, OutFormat, encode_file};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -68,17 +72,54 @@ pub struct Finished {
     pub seconds: f32,
 }
 
+/// Shared between the editor and an export's worker (#141).
+#[derive(Debug, Default)]
+pub struct Control {
+    /// Set by the editor: stop before writing, or remove a file this export
+    /// just created.
+    pub cancel: AtomicBool,
+    /// Set by the worker while the file is being written (encode and rename).
+    pub writing: AtomicBool,
+}
+
+/// An export in progress.
+#[derive(Debug)]
+pub struct Running {
+    pub rx: mpsc::Receiver<Finished>,
+    pub control: Arc<Control>,
+    pub started: Instant,
+    /// Output file name, for the close prompt only (never logged).
+    pub name: String,
+}
+
+impl Running {
+    /// Ask the export to stop. Before the write it ends without a file; a
+    /// write already under way finishes and the file is removed if this
+    /// export created it.
+    pub fn cancel(&self) {
+        self.control.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the file is being written now (closing then would cut it).
+    pub fn writing(&self) -> bool {
+        self.control.writing.load(Ordering::SeqCst)
+    }
+}
+
 /// Render and write on a worker thread. The OS save dialog has already asked
 /// about replacing an existing file.
-pub fn spawn(
-    req: Request,
-    gpu: Option<Arc<Shared>>,
-    repaint: egui::Context,
-) -> mpsc::Receiver<Finished> {
+pub fn spawn(req: Request, gpu: Option<Arc<Shared>>, repaint: egui::Context) -> Running {
     let (tx, rx) = mpsc::channel();
+    let control = Arc::new(Control::default());
+    let name = req
+        .out
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let ctl = Arc::clone(&control);
+    privacy::log(&format!("export {}: started", req.id));
     std::thread::spawn(move || {
         let t = Instant::now();
-        let result = run(&req, gpu.as_deref());
+        let result = run_with(&req, gpu.as_deref(), &ctl);
         let seconds = t.elapsed().as_secs_f32();
         match &result {
             Ok(note) => privacy::log(&format!("export {}: {note}, {seconds:.2}s", req.id)),
@@ -91,10 +132,23 @@ pub fn spawn(
         });
         repaint.request_repaint();
     });
-    rx
+    Running {
+        rx,
+        control,
+        started: Instant::now(),
+        name,
+    }
 }
 
+/// Message of an export stopped by [`Running::cancel`].
+pub const CANCELLED: &str = "cancelled";
+
+#[cfg(test)]
 fn run(req: &Request, gpu: Option<&Shared>) -> Result<String, String> {
+    run_with(req, gpu, &Control::default())
+}
+
+fn run_with(req: &Request, gpu: Option<&Shared>, ctl: &Control) -> Result<String, String> {
     if same_file(&req.source, &req.out) {
         return Err("that is the original photo; choose another name".into());
     }
@@ -106,12 +160,26 @@ fn run(req: &Request, gpu: Option<&Shared>) -> Result<String, String> {
         &*req.ai,
     )
     .map_err(|e| e.to_string())?;
+    if ctl.cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED.into());
+    }
     let opts = EncodeOptions {
         exif: exif_policy(req.keep_gps),
         source_exif: req.exif.clone(),
     };
-    let enc = encode_file(&img, &req.out, format_for(&req.out), &opts, true)
-        .map_err(|e| e.to_string())?;
+    let existed = req.out.exists();
+    ctl.writing.store(true, Ordering::SeqCst);
+    let enc = encode_file(&img, &req.out, format_for(&req.out), &opts, true);
+    ctl.writing.store(false, Ordering::SeqCst);
+    let enc = enc.map_err(|e| e.to_string())?;
+    if ctl.cancel.load(Ordering::SeqCst) {
+        // Cancelled during the write. Remove the file if this export made it;
+        // a file it replaced is gone either way, so the complete new one stays.
+        if !existed {
+            let _ = std::fs::remove_file(&req.out);
+            return Err(CANCELLED.into());
+        }
+    }
     let mut note = if rep.gpu_ops > 0 { "gpu" } else { "cpu" }.to_owned();
     if let Some(f) = rep.gpu_failure {
         note = format!("cpu (GPU failed: {f})");
@@ -181,6 +249,19 @@ mod tests {
         run(&req, None).unwrap();
         let back = evita_io::decode_file(&req.out, &Default::default()).unwrap();
         assert!((back.image.get(0, 0)[0] - 0.4).abs() < 1e-3);
+
+        // Cancelled (#141): no output and no .part file left behind.
+        let ctl = Control::default();
+        ctl.cancel.store(true, Ordering::SeqCst);
+        req.out = d.join("cancelled.png");
+        assert_eq!(run_with(&req, None, &ctl).unwrap_err(), CANCELLED);
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("cancelled"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!ctl.writing.load(Ordering::SeqCst));
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -148,6 +148,31 @@ fn to_display(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(display, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
 }
 
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+// Tint a mask over a linear image the way `to_display` does (mixed in sRGB),
+// writing linear again, so several masks can be stacked before the display
+// pass (#138). Pixels outside the mask are copied unchanged.
+@compute @workgroup_size(8, 8)
+fn tint(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
+    let s = src[i];
+    let m = clamp(mask[i], 0.0, 1.0) * p.value;
+    if (m <= 0.0) {
+        dst[i] = s;
+        return;
+    }
+    let c = mix(srgb_encode(s.rgb), unpack4x8unorm(p.color).rgb, m);
+    dst[i] = vec4<f32>(srgb_decode(c), s.a);
+}
+
 // ---- masked blend --------------------------------------------------------
 // dst = mix(src, effect, mask): limits any effect to a brush mask. The effect's
 // output is bound at `gf`.

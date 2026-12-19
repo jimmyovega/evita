@@ -157,6 +157,7 @@ pub struct Kernels {
     skin_pack: wgpu::ComputePipeline,
     skin_combine: wgpu::ComputePipeline,
     to_display: wgpu::ComputePipeline,
+    tint: wgpu::ComputePipeline,
     mask_blend: wgpu::ComputePipeline,
     /// Bound in place of an absent mask.
     no_mask: wgpu::Buffer,
@@ -185,6 +186,7 @@ impl Kernels {
             skin_pack: pipeline("skin_pack"),
             skin_combine: pipeline("skin_combine"),
             to_display: pipeline("to_display"),
+            tint: pipeline("tint"),
             mask_blend: pipeline("mask_blend"),
             no_mask: ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("no-mask"),

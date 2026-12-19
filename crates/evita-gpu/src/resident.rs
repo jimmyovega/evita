@@ -413,19 +413,50 @@ impl Kernels {
     }
 
     /// Write `src` (linear) into an `Rgba8Unorm` storage texture of the same
-    /// size, sRGB-encoded, for display. With `overlay`, that mask is tinted on
-    /// top in its colour.
+    /// size, sRGB-encoded, for display. Each of `overlays` is tinted on top in
+    /// its colour, in order, so a later one covers an earlier one where they
+    /// overlap (#138).
     pub fn display_into(
         &self,
         ctx: &GpuContext,
         enc: &mut wgpu::CommandEncoder,
         src: &GpuImage,
         target: &wgpu::TextureView,
-        overlay: Option<Overlay<'_>>,
+        overlays: &[Overlay<'_>],
     ) {
-        if let Some(o) = overlay {
+        for o in overlays {
             assert_eq!((o.mask.width, o.mask.height), (src.width, src.height));
         }
+        // All but the last are tinted into the image first; the display pass
+        // tints the last.
+        let (last, rest) = match overlays.split_last() {
+            Some((l, r)) => (Some(*l), r),
+            None => (None, &[][..]),
+        };
+        let mut tinted: Option<GpuImage> = None;
+        for o in rest {
+            let input = tinted.as_ref().unwrap_or(src);
+            let dst = self.new_image(ctx, src.width, src.height);
+            let p = Params {
+                value: o.strength,
+                color: u32::from_le_bytes([o.color[0], o.color[1], o.color[2], 255]),
+                ..Params::whole(src.width, src.height)
+            };
+            self.dispatch(
+                ctx,
+                enc,
+                &self.tint,
+                p,
+                &[
+                    (0, Res::Buf(&input.buf)),
+                    (1, Res::Buf(&dst.buf)),
+                    (3, Res::Buf(&o.mask.buf)),
+                ],
+            );
+            tinted = Some(dst);
+        }
+        let src = tinted.as_ref().unwrap_or(src);
+        let overlay = last;
         let p = Params {
             value: overlay.map_or(0.0, |o| o.strength),
             flags: if overlay.is_some() { 2 } else { 0 },

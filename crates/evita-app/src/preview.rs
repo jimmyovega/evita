@@ -22,7 +22,19 @@ use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, Overlay, wgpu};
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
 /// How strongly "Show mask" tints.
-const OVERLAY_STRENGTH: f32 = 0.45;
+/// "Show mask" tint strength of the selected mask (the one the brush paints
+/// on) and of the other checked masks (#138).
+pub const TINT_SELECTED: f32 = 0.45;
+pub const TINT_OTHER: f32 = 0.25;
+const _: () = assert!(TINT_SELECTED > TINT_OTHER);
+
+/// One mask tinted over the preview ("Show mask"). A list of them is drawn in
+/// order, so a later one covers an earlier one where they overlap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskTint {
+    pub layer: LayerId,
+    pub strength: f32,
+}
 
 /// The GPU shared by the canvas, the preview and export (one device).
 #[derive(Debug)]
@@ -197,7 +209,7 @@ pub struct Detail {
     pub uv: egui::Rect,
     /// Edits it was rendered with; drawn only while they still match.
     pub edits: EditStack,
-    pub overlay: Option<LayerId>,
+    pub tints: Vec<MaskTint>,
 }
 
 /// What one render stage's pixels depend on: the whole-image ops, or a
@@ -283,7 +295,7 @@ impl Preview {
         let after = DisplayTex::new(&sh, renderer, w, h);
         let mut enc = sh.ctx.device.create_command_encoder(&Default::default());
         sh.kernels
-            .display_into(&sh.ctx, &mut enc, &src, &before.view, None);
+            .display_into(&sh.ctx, &mut enc, &src, &before.view, &[]);
         sh.ctx.queue.submit([enc.finish()]);
         Self {
             scale: w.max(h) as f32 / full[0].max(full[1]) as f32,
@@ -384,17 +396,17 @@ impl Preview {
         self.masks.len()
     }
 
-    /// Render `edits` into the `after` texture. With `overlay`, that layer's
-    /// mask is tinted on top in its colour. Re-renders only from the first
+    /// Render `edits` into the `after` texture, with each of `tints` tinted on
+    /// top in its layer's colour, in order. Re-renders only from the first
     /// stage that changed since the last render (or the layer being painted).
-    pub fn render(&mut self, edits: &EditStack, overlay: Option<LayerId>) -> Result<(), String> {
+    pub fn render(&mut self, edits: &EditStack, tints: &[MaskTint]) -> Result<(), String> {
         let t = Instant::now();
         let steps = steps(edits, self.scale).map_err(|e| e.to_string())?;
         let live_layer = self.live.as_ref().map(|l| l.layer);
         for l in &edits.layers {
             // A live stroke keeps writing into its cached GPU mask; don't
             // replace it underneath.
-            if (l.renders() || overlay == Some(l.id)) && live_layer != Some(l.id) {
+            if (l.renders() || tints.iter().any(|t| t.layer == l.id)) && live_layer != Some(l.id) {
                 self.sync_mask(l);
             }
         }
@@ -457,17 +469,20 @@ impl Preview {
             .or(saved.as_ref().map(|c| &c.img))
             .or(base.as_ref().map(|c| &c.img))
             .unwrap_or(&self.src);
-        let ov = overlay.and_then(|id| {
-            let l = edits.layer(id)?;
-            let c = self.masks.get(&id)?;
-            Some(Overlay {
-                mask: &c.gpu,
-                strength: OVERLAY_STRENGTH,
-                color: l.color,
+        let ov: Vec<Overlay<'_>> = tints
+            .iter()
+            .filter_map(|t| {
+                let l = edits.layer(t.layer)?;
+                let c = self.masks.get(&t.layer)?;
+                Some(Overlay {
+                    mask: &c.gpu,
+                    strength: t.strength,
+                    color: l.color,
+                })
             })
-        });
+            .collect();
         sh.kernels
-            .display_into(&sh.ctx, &mut enc, out, &self.after.view, ov);
+            .display_into(&sh.ctx, &mut enc, out, &self.after.view, &ov);
         sh.ctx.queue.submit([enc.finish()]);
         // Wait, so a fast drag can't queue up frames and the timing is real.
         let _ = sh.ctx.device.poll(wgpu::PollType::wait_indefinitely());
@@ -559,7 +574,7 @@ impl Preview {
     }
 
     /// Render `region` (full-size pixels) of `full` with `ops` for 1:1 viewing,
-    /// at `scale` ≤ 1 rendered pixels per full pixel.
+    /// at `scale` â‰¤ 1 rendered pixels per full pixel.
     pub fn render_detail(
         &mut self,
         renderer: &mut egui_wgpu::Renderer,
@@ -567,7 +582,7 @@ impl Preview {
         edits: &EditStack,
         region: egui::Rect,
         scale: f32,
-        overlay: Option<LayerId>,
+        tints: &[MaskTint],
     ) -> Result<(), String> {
         let t = Instant::now();
         let steps = steps(edits, scale).map_err(|e| e.to_string())?;
@@ -609,12 +624,15 @@ impl Preview {
         let (k, ctx) = (&sh.kernels, &sh.ctx);
         let src = k.upload(ctx, &crop);
         let mut rasters = layer_rasters(edits, &steps, frame, &*self.ai);
-        // The overlay layer may have no steps yet (nothing adjusted).
-        let ov_index = overlay.and_then(|id| edits.layer_index(id));
-        if let Some(li) = ov_index
-            && rasters[li].is_none()
-        {
-            rasters[li] = Some(edits.layers[li].mask.rasterize_region(frame, &*self.ai));
+        // Tinted layers may have no steps yet (nothing adjusted).
+        let tinted: Vec<(usize, f32)> = tints
+            .iter()
+            .filter_map(|t| Some((edits.layer_index(t.layer)?, t.strength)))
+            .collect();
+        for &(li, _) in &tinted {
+            if rasters[li].is_none() {
+                rasters[li] = Some(edits.layers[li].mask.rasterize_region(frame, &*self.ai));
+            }
         }
         let masks: Vec<Option<GpuMask>> = rasters
             .iter()
@@ -641,14 +659,17 @@ impl Preview {
             }
             None => DisplayTex::new(&sh, renderer, cw, ch),
         };
-        let ov = ov_index.and_then(|li| {
-            Some(Overlay {
-                mask: masks[li].as_ref()?,
-                strength: OVERLAY_STRENGTH,
-                color: edits.layers[li].color,
+        let ov: Vec<Overlay<'_>> = tinted
+            .iter()
+            .filter_map(|&(li, strength)| {
+                Some(Overlay {
+                    mask: masks[li].as_ref()?,
+                    strength,
+                    color: edits.layers[li].color,
+                })
             })
-        });
-        k.display_into(ctx, &mut enc, out, &tex.view, ov);
+            .collect();
+        k.display_into(ctx, &mut enc, out, &tex.view, &ov);
         ctx.queue.submit([enc.finish()]);
         let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
         let in_rect = egui::Rect::from_min_size(
@@ -665,7 +686,7 @@ impl Preview {
             image_rect: core,
             uv,
             edits: edits.clone(),
-            overlay,
+            tints: tints.to_vec(),
         });
         self.last_detail_ms = Some(t.elapsed().as_secs_f32() * 1000.0);
         Ok(())

@@ -87,6 +87,9 @@ impl Scene {
             landmarks: self.landmarks.clone(),
             min_presence: MIN_PRESENCE,
             matte: self.matte.clone(),
+            faces: self.faces.clone(),
+            poses: self.poses.clone(),
+            ..Default::default()
         }
     }
 

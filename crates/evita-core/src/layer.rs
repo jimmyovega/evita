@@ -23,6 +23,7 @@
 //! editor lists it from the top, as Photoshop and Lightroom do: the last layer
 //! is shown first, is applied last and so wins where masks overlap (#138).
 
+use crate::edge::Edge;
 use crate::mask::{Frame, Mask, MaskError};
 use crate::{EditOp, project::MAX_STRING};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ pub enum LayerError {
     LongName { id: u32, len: usize },
     #[error("brush masks have {0} points in all (limit {MAX_PHOTO_POINTS})")]
     TooManyPoints(usize),
+    #[error("layer {id}: a mask source's edge settings are out of range")]
+    BadEdge { id: u32 },
     #[error(transparent)]
     Mask(#[from] MaskError),
 }
@@ -152,6 +155,19 @@ pub struct MaskItem {
     #[serde(default)]
     pub combine: Combine,
     pub source: MaskSource,
+    /// Edge controls (#131); AI sources only, ignored on a brush.
+    #[serde(default, skip_serializing_if = "Edge::is_default")]
+    pub edge: Edge,
+}
+
+impl MaskItem {
+    pub fn new(combine: Combine, source: MaskSource) -> Self {
+        Self {
+            combine,
+            source,
+            edge: Edge::default(),
+        }
+    }
 }
 
 /// A layer's mask: sources combined in order from nothing, then inverted if
@@ -174,6 +190,11 @@ pub trait AiMasks {
     /// Coverage 0..1 for the part of the image `frame` covers, `frame.len()`
     /// values, row-major.
     fn raster(&self, source: AiSource, frame: Frame) -> Option<Vec<f32>>;
+    /// As [`Self::raster`], keeping only the parts with a person in them
+    /// (Subject and Background, #131). By default the same as `raster`.
+    fn raster_people(&self, source: AiSource, frame: Frame) -> Option<Vec<f32>> {
+        self.raster(source, frame)
+    }
 }
 
 /// No AI masks available (until scene analysis lands, and in tests).
@@ -238,10 +259,7 @@ impl MaskSpec {
         if self.has_ai(source) {
             return false;
         }
-        let item = MaskItem {
-            combine,
-            source: MaskSource::Ai(source),
-        };
+        let item = MaskItem::new(combine, MaskSource::Ai(source));
         match self.brush_index() {
             Some(i) if self.sources[i].combine == Combine::Add => self.sources.insert(i, item),
             _ => self.sources.push(item),
@@ -272,6 +290,7 @@ impl MaskSpec {
             sources: vec![MaskItem {
                 combine: Combine::Add,
                 source: MaskSource::Brush(mask),
+                edge: Edge::default(),
             }],
             invert: false,
         }
@@ -293,6 +312,7 @@ impl MaskSpec {
                 self.sources.push(MaskItem {
                     combine: Combine::Add,
                     source: MaskSource::Brush(Mask::default()),
+                    edge: Edge::default(),
                 });
                 self.sources.len() - 1
             }
@@ -321,6 +341,9 @@ impl MaskSpec {
             if let MaskSource::Brush(m) = &s.source {
                 m.validate()?;
             }
+            if !s.edge.is_valid() {
+                return Err(LayerError::BadEdge { id });
+            }
         }
         Ok(())
     }
@@ -348,10 +371,26 @@ impl MaskSpec {
                         keep: Some(keep),
                     })
                 }
-                MaskSource::Ai(a) => ai
-                    .raster(*a, frame)
-                    .filter(|r| r.len() == frame.len())
-                    .map(|value| SourceRaster { value, keep: None }),
+                MaskSource::Ai(a) => {
+                    let e = &s.edge;
+                    // The filters need context around the frame (#131).
+                    let padded = if e.filters() { e.padded(&frame) } else { frame };
+                    let raster = if e.people_only {
+                        ai.raster_people(*a, padded)
+                    } else {
+                        ai.raster(*a, padded)
+                    };
+                    raster
+                        .filter(|r| r.len() == padded.len())
+                        .map(|r| {
+                            if e.filters() {
+                                e.apply(r, &padded, &frame)
+                            } else {
+                                r
+                            }
+                        })
+                        .map(|value| SourceRaster { value, keep: None })
+                }
             })
             .collect()
     }
@@ -639,6 +678,7 @@ mod tests {
         let item = |c, s| MaskItem {
             combine: c,
             source: s,
+            edge: Edge::default(),
         };
         for invert in [false, true] {
             for (c2, c3) in [
@@ -699,6 +739,7 @@ mod tests {
             sources: vec![MaskItem {
                 combine: Combine::Add,
                 source: MaskSource::Ai(AiSource::Skin),
+                edge: Edge::default(),
             }],
             invert: false,
         };
@@ -713,6 +754,7 @@ mod tests {
         spec.sources.push(MaskItem {
             combine: Combine::Intersect,
             source: MaskSource::Ai(AiSource::Subject),
+            edge: Edge::default(),
         });
         assert!(
             spec.rasterize_region(f, &NoAiMasks)
@@ -788,6 +830,7 @@ mod tests {
         spec.sources.push(MaskItem {
             combine: Combine::Add,
             source: MaskSource::Ai(AiSource::Subject),
+            edge: Edge::default(),
         });
         let subject = vec![0.0; f.len()];
         assert_eq!(
@@ -806,6 +849,7 @@ mod tests {
         spec.sources.push(MaskItem {
             combine: Combine::Subtract,
             source: MaskSource::Brush(dot(0.4, 0.3, 0.1)),
+            edge: Edge::default(),
         });
         let whole = spec.rasterize_region(f, &NoAiMasks);
         let rs = spec.source_rasters(f, &NoAiMasks);
@@ -825,6 +869,7 @@ mod tests {
             sources: vec![MaskItem {
                 combine: Combine::Add,
                 source: MaskSource::Ai(AiSource::Subject),
+                edge: Edge::default(),
             }],
             invert: false,
         };
@@ -856,6 +901,7 @@ mod tests {
         let ai = |a, c| MaskItem {
             combine: c,
             source: MaskSource::Ai(a),
+            edge: Edge::default(),
         };
         let mut old = MaskSpec {
             sources: vec![
@@ -933,6 +979,45 @@ mod tests {
         assert_eq!(r.layers[2], user);
     }
 
+    /// #131: an AI source's edge settings change its raster (with context
+    /// around a tile) and pick the people-only raster; a brush ignores them.
+    #[test]
+    fn edge_settings_apply_to_ai_sources() {
+        struct Block;
+        impl AiMasks for Block {
+            fn has(&self, _: AiSource) -> bool {
+                true
+            }
+            fn raster(&self, _: AiSource, f: Frame) -> Option<Vec<f32>> {
+                Some(
+                    (0..f.len() as u32)
+                        .map(|i| f32::from(u8::from((40..60).contains(&(f.x0 + i % f.w)))))
+                        .collect(),
+                )
+            }
+            fn raster_people(&self, _: AiSource, f: Frame) -> Option<Vec<f32>> {
+                Some(vec![0.0; f.len()])
+            }
+        }
+        let mut spec = MaskSpec::default();
+        spec.add_ai(AiSource::Subject, Combine::Add);
+        let f = Frame::whole(100, 10);
+        let plain = spec.rasterize_region(f, &Block);
+        assert_eq!((plain[39], plain[40]), (0.0, 1.0));
+        spec.sources[0].edge.grow = 0.05;
+        let grown = spec.rasterize_region(f, &Block);
+        assert_eq!((grown[34], grown[35]), (0.0, 1.0));
+        // A tile far from the block still sees it through the halo.
+        let tile = Frame { x0: 60, w: 10, ..f };
+        let part = spec.rasterize_region(tile, &Block);
+        assert_eq!(part[..10], grown[60..70]);
+        spec.sources[0].edge.people_only = true;
+        assert!(spec.rasterize_region(f, &Block).iter().all(|&v| v == 0.0));
+        // Out-of-range values are refused, as in a bad file.
+        spec.sources[0].edge.grow = 1.0;
+        assert_eq!(spec.validate(7), Err(LayerError::BadEdge { id: 7 }));
+    }
+
     #[test]
     fn validation() {
         let mut s = EditStack::default();
@@ -949,7 +1034,8 @@ mod tests {
         s.layers[1].mask.sources = vec![
             MaskItem {
                 combine: Combine::Add,
-                source: MaskSource::Ai(AiSource::Skin)
+                source: MaskSource::Ai(AiSource::Skin),
+                edge: Edge::default(),
             };
             MAX_MASK_SOURCES + 1
         ];
@@ -965,6 +1051,7 @@ mod tests {
         l.mask.sources.push(MaskItem {
             combine: Combine::Subtract,
             source: MaskSource::Ai(AiSource::Background),
+            edge: Edge::default(),
         });
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.contains(r#""source":{"ai":"background"}"#), "{json}");

@@ -26,6 +26,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 /// on) and of the other checked masks (#138).
 pub const TINT_SELECTED: f32 = 0.45;
 pub const TINT_OTHER: f32 = 0.25;
+const _: () = assert!(TINT_SELECTED > TINT_OTHER);
 
 /// One mask tinted over the preview ("Show mask"). A list of them is drawn in
 /// order, so a later one covers an earlier one where they overlap.

@@ -19,7 +19,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -70,6 +69,34 @@ struct Painting {
     last_screen: Pos2,
 }
 
+/// What closing waits for once the user answered the export prompt (#141).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseWhen {
+    /// "Wait and close": the export finishes, then the editor closes.
+    ExportDone,
+    /// "Cancel export and close": closes as soon as no file is being written.
+    Cancelled,
+}
+
+/// What to do with a close request (the window's close button or File >
+/// Quit) given the export state (#141).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseStep {
+    /// Close now.
+    Close,
+    /// Keep the window open (ask, or wait for the export).
+    Hold,
+}
+
+/// `exporting`: an export runs; `writing`: it is writing its file.
+fn close_step(exporting: bool, writing: bool, when: Option<CloseWhen>) -> CloseStep {
+    match (exporting, when) {
+        (false, _) => CloseStep::Close,
+        (true, Some(CloseWhen::Cancelled)) if !writing => CloseStep::Close,
+        (true, _) => CloseStep::Hold,
+    }
+}
+
 #[derive(Debug)]
 struct Current {
     index: usize,
@@ -106,7 +133,11 @@ pub struct EditorApp {
     reveal_selected: bool,
     last_interaction: Instant,
     detail_wanted: Option<(Rect, f32)>,
-    export_rx: Option<mpsc::Receiver<export::Finished>>,
+    export_rx: Option<export::Running>,
+    /// The "export in progress" prompt shown when closing during an export,
+    /// and what the user chose there (#141).
+    close_prompt: bool,
+    close_when: Option<CloseWhen>,
     last_export_s: Option<f32>,
     status: String,
     error: Option<String>,
@@ -191,6 +222,8 @@ impl EditorApp {
             last_interaction: Instant::now(),
             detail_wanted: None,
             export_rx: None,
+            close_prompt: false,
+            close_when: None,
             last_export_s: None,
             status: "Open photos to start (File > Open, or drop files here).".into(),
             error: None,
@@ -382,8 +415,8 @@ impl EditorApp {
             }
             p.analysis = state;
         }
-        if let Some(rx) = &self.export_rx
-            && let Ok(f) = rx.try_recv()
+        if let Some(job) = &self.export_rx
+            && let Ok(f) = job.rx.try_recv()
         {
             self.export_rx = None;
             self.last_export_s = Some(f.seconds);
@@ -393,6 +426,7 @@ impl EditorApp {
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             match f.result {
                 Ok(note) => self.status = format!("Exported {name} ({note}, {:.1} s)", f.seconds),
+                Err(e) if e == export::CANCELLED => self.status = "Export cancelled".into(),
                 Err(e) => self.error = Some(format!("Export failed: {e}")),
             }
         }
@@ -1258,6 +1292,88 @@ fn draw_live_stroke(
     }
 }
 
+impl EditorApp {
+    /// Closing during an export asks first, then waits or cancels (#141).
+    /// With no export running, closing works as before.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let exporting = self.export_rx.is_some();
+        let writing = self
+            .export_rx
+            .as_ref()
+            .is_some_and(export::Running::writing);
+        if ctx.input(|i| i.viewport().close_requested()) && exporting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.close_when.is_none() {
+                self.close_prompt = true;
+            }
+        }
+        if self.close_when.is_some()
+            && close_step(exporting, writing, self.close_when) == CloseStep::Close
+        {
+            // A cancelled export that hasn't started writing just stops with
+            // the process: it leaves no file.
+            self.export_rx = None;
+            self.close_when = None;
+            self.close_prompt = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.close_prompt {
+            return;
+        }
+        let Some(job) = &self.export_rx else {
+            self.close_prompt = false;
+            return;
+        };
+        let secs = job.started.elapsed().as_secs();
+        let name = job.name.clone();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("export-close")).show(ctx, |ui| {
+            ui.heading("Export in progress");
+            ui.label(format!("Exporting {name}… ({secs} s)"));
+            match self.close_when {
+                Some(CloseWhen::ExportDone) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Closing when the export is written.");
+                    });
+                }
+                Some(CloseWhen::Cancelled) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Cancelling: finishing the file write, then closing.");
+                    });
+                }
+                None => {
+                    ui.label("Closing now would lose this export.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Wait and close").clicked() {
+                            choice = Some(Some(CloseWhen::ExportDone));
+                        }
+                        if ui.button("Cancel export and close").clicked() {
+                            choice = Some(Some(CloseWhen::Cancelled));
+                        }
+                        if ui.button("Keep editing").clicked() {
+                            choice = Some(None);
+                        }
+                    });
+                }
+            }
+        });
+        match choice {
+            Some(Some(w)) => {
+                if w == CloseWhen::Cancelled {
+                    job.cancel();
+                }
+                self.close_when = Some(w);
+            }
+            Some(None) => self.close_prompt = false,
+            None => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
 /// See [`App::tints`].
 pub(crate) fn mask_tints(show: bool, edits: &crate::edits::Edits) -> Vec<MaskTint> {
     if !show {
@@ -1342,6 +1458,8 @@ impl eframe::App for EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.canvas(ui));
 
+        self.handle_close(&ctx);
+
         if let Some(msg) = self.error.clone() {
             egui::Window::new("Problem")
                 .collapsible(false)
@@ -1397,7 +1515,6 @@ mod tint_tests {
                 .filter(|t| t.layer != b)
                 .all(|t| t.strength == TINT_OTHER)
         );
-        assert!(TINT_SELECTED > TINT_OTHER);
 
         e.set_visible(b, false);
         let t = mask_tints(true, &e);
@@ -1424,5 +1541,27 @@ mod tint_tests {
         assert!(detail_current(&tile, &[], true, e.stack(), &t));
         assert!(!detail_current(&tile, &[], false, e.stack(), &t));
         assert!(detail_current(e.stack(), &t, false, e.stack(), &t));
+    }
+
+    /// Closing during an export (#141): held while asking or waiting; closes
+    /// once the export is done, or at once on cancel unless the file is being
+    /// written; with no export it closes as before.
+    #[test]
+    fn close_waits_for_or_cancels_an_export() {
+        use CloseStep::{Close, Hold};
+        assert_eq!(
+            close_step(false, false, None),
+            Close,
+            "no export: as before"
+        );
+        assert_eq!(close_step(true, false, None), Hold, "ask first");
+        assert_eq!(close_step(true, false, Some(CloseWhen::ExportDone)), Hold);
+        assert_eq!(close_step(false, false, Some(CloseWhen::ExportDone)), Close);
+        assert_eq!(close_step(true, false, Some(CloseWhen::Cancelled)), Close);
+        assert_eq!(
+            close_step(true, true, Some(CloseWhen::Cancelled)),
+            Hold,
+            "never cut a file being written"
+        );
     }
 }

@@ -59,7 +59,8 @@ const MIN_BODY_POINTS: usize = 3;
 /// Bump when the boxes, the crop, the decoding or the filtering change.
 /// 4: overlapping person boxes, hand claims resolved (#135).
 /// 5: the outermost people keep the region out to its edge.
-const PREPROC_VERSION: u32 = 5;
+/// 6: of the person box and the column, the pose that sees more of the body.
+const PREPROC_VERSION: u32 = 6;
 /// Two wrists closer than this (in face widths) are one hand claimed twice.
 const SAME_HAND: f32 = 0.35;
 
@@ -271,6 +272,30 @@ pub fn person_boxes(matte: &Entry<Matte>, faces: &FaceDetections) -> Vec<PersonR
     out
 }
 
+/// How many of the 17 body points are visible.
+fn body_points(points: &[[f32; 3]]) -> usize {
+    points[parts::BODY]
+        .iter()
+        .filter(|q| q[2] >= VISIBLE)
+        .count()
+}
+
+/// Of the poses tried for one face, in order of preference, the one that lands
+/// on the face and sees the most body points (ties: the earlier one).
+fn best_on_face(tried: Vec<PersonPose>, face: &Rect) -> Option<PersonPose> {
+    let mut best: Option<PersonPose> = None;
+    for p in tried {
+        if nose_in(&p.points, face)
+            && best
+                .as_ref()
+                .is_none_or(|b| body_points(&p.points) > body_points(&b.points))
+        {
+            best = Some(p);
+        }
+    }
+    best
+}
+
 /// A split pose belongs to its face when its nose is visible and inside the
 /// face box.
 fn nose_in(points: &[[f32; 3]], face: &Rect) -> bool {
@@ -461,15 +486,20 @@ impl Analyzer for PoseEstimator {
             // or a print leaves fewer than two, and the region is one person.
             let mut split = Vec::new();
             for ((bbox, face), column) in region.split.iter().zip(&region.columns) {
-                // The person box first; if the model looked at the neighbour
-                // in it, the narrower column.
+                // Both the person box and the column; keep the pose that lands
+                // on this face and sees more of the body (ties: the person
+                // box). The person box can miss a body that leans away from
+                // the face (M3 re-check); the column misses one that leans
+                // across the cut, and keeps the model on this person when the
+                // person box shows it the neighbour.
+                let mut tried = Vec::with_capacity(2);
                 for b in [bbox, column] {
-                    let points = run(b)?;
-                    if nose_in(&points, face) {
-                        split.push(PersonPose { bbox: *b, points });
-                        break;
-                    }
+                    tried.push(PersonPose {
+                        bbox: *b,
+                        points: run(b)?,
+                    });
                 }
+                split.extend(best_on_face(tried, face));
             }
             if split.len() >= 2 {
                 people.extend(split);
@@ -481,9 +511,7 @@ impl Analyzer for PoseEstimator {
                 });
             }
         }
-        people.retain(|p| {
-            p.points[..17].iter().filter(|q| q[2] >= VISIBLE).count() >= MIN_BODY_POINTS
-        });
+        people.retain(|p| body_points(&p.points) >= MIN_BODY_POINTS);
         resolve_hands(&mut people);
         people.truncate(MAX_PEOPLE);
         Ok(Entry {
@@ -767,6 +795,48 @@ mod tests {
         assert!(!nose_in(&p, &face), "not visible");
         p[parts::NOSE] = [200.0, 130.0, 0.9];
         assert!(!nose_in(&p, &face), "outside");
+    }
+
+    /// M3 re-check: a man leaning sideways behind his neighbour. His person
+    /// box (around his face) saw 12 of 17 body points, the column 16; the
+    /// first pose on his face used to win.
+    #[test]
+    fn the_pose_that_sees_more_of_the_body_wins() {
+        let face = Rect::new(100.0, 100.0, 50.0, 50.0);
+        let pose = |seen: usize, nose: [f32; 3]| {
+            let mut p = vec![[0.0f32; 3]; POSE_POINTS];
+            for q in p.iter_mut().take(seen) {
+                *q = [120.0, 130.0, 0.9];
+            }
+            p[parts::NOSE] = nose;
+            PersonPose {
+                bbox: Rect::new(f32::from(u8::try_from(seen).unwrap()), 0.0, 1.0, 1.0),
+                points: p,
+            }
+        };
+        let on = [120.0, 130.0, 0.9];
+        let off = [400.0, 130.0, 0.9];
+        let pick =
+            |tried: Vec<PersonPose>| best_on_face(tried, &face).map(|p| body_points(&p.points));
+        assert_eq!(
+            pick(vec![pose(12, on), pose(16, on)]),
+            Some(16),
+            "more body wins"
+        );
+        assert_eq!(pick(vec![pose(16, on), pose(12, on)]), Some(16));
+        assert_eq!(
+            pick(vec![pose(12, on), pose(17, off)]),
+            Some(12),
+            "off the face never wins"
+        );
+        assert_eq!(pick(vec![pose(17, off), pose(16, off)]), None);
+        // A tie keeps the person box (tried first).
+        let tie = best_on_face(vec![pose(14, on), pose(14, on)], &face).unwrap();
+        assert_eq!(tie.bbox.x, 14.0);
+        let mut first = pose(14, on);
+        first.bbox.y = 1.0;
+        let tie = best_on_face(vec![first, pose(14, on)], &face).unwrap();
+        assert_eq!(tie.bbox.y, 1.0, "the earlier one");
     }
 
     #[test]

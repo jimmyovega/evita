@@ -58,7 +58,8 @@ const MAX_PEOPLE: usize = 16;
 const MIN_BODY_POINTS: usize = 3;
 /// Bump when the boxes, the crop, the decoding or the filtering change.
 /// 4: overlapping person boxes, hand claims resolved (#135).
-const PREPROC_VERSION: u32 = 4;
+/// 5: the outermost people keep the region out to its edge.
+const PREPROC_VERSION: u32 = 5;
 /// Two wrists closer than this (in face widths) are one hand claimed twice.
 const SAME_HAND: f32 = 0.35;
 
@@ -230,11 +231,20 @@ pub fn person_boxes(matte: &Entry<Matte>, faces: &FaceDetections) -> Vec<PersonR
             })
             .map(|(f, body)| (crate::people::intersect(body, &r), *f))
             .collect();
-        let split = if inside.len() >= 2 {
+        let mut split = if inside.len() >= 2 {
             inside
         } else {
             Vec::new()
         };
+        // The outermost people keep the region out to its edge on their outer
+        // side: a box three face widths wide cuts off broad shoulders or an
+        // arm at the frame edge (M3 re-check), which the columns kept.
+        if let Some((b, _)) = split.first_mut() {
+            *b = Rect::new(r.x, b.y, b.x + b.w - r.x, b.h);
+        }
+        if let Some((b, _)) = split.last_mut() {
+            *b = Rect::new(b.x, b.y, r.x + r.w - b.x, b.h);
+        }
         let cx: Vec<f32> = split.iter().map(|(_, f)| f.center().x).collect();
         let columns = (0..cx.len())
             .map(|k| {
@@ -610,14 +620,15 @@ mod tests {
         assert_eq!(r[0].bbox, Rect::new(100.0, 50.0, 800.0, 450.0));
         // The face boxes come along, scaled to the image.
         assert_eq!(r[0].split[0].1, Rect::new(260.0, 60.0, 80.0, 80.0));
-        // Each box is centred on its face (3 face widths), clipped to the
-        // region: not a column cut halfway between the faces.
+        // Each box reaches 1.5 face widths past its face towards the other
+        // person (not a column cut halfway between the faces), and out to the
+        // region's edge on the outer side.
         let b: Vec<Rect> = r[0].split.iter().map(|s| s.0).collect();
         assert_eq!(
             b,
             [
-                Rect::new(180.0, 50.0, 240.0, 450.0),
-                Rect::new(480.0, 50.0, 240.0, 450.0)
+                Rect::new(100.0, 50.0, 320.0, 450.0),
+                Rect::new(480.0, 50.0, 420.0, 450.0)
             ]
         );
         // A low-score face doesn't split.
@@ -641,10 +652,40 @@ mod tests {
         );
         let r = &person_boxes(&m, &d)[0];
         let (a, b) = (r.split[0].0, r.split[1].0);
-        assert!((a.center().x - 240.0).abs() < 1e-3 && (b.center().x - 290.0).abs() < 1e-3);
+        // Each reaches 1.5 face widths past its own face towards the other.
+        assert!((a.x + a.w - 240.0 - 60.0).abs() < 1e-3 && (b.x - 290.0 + 60.0).abs() < 1e-3);
         assert!(crate::people::intersect(&a, &b).w > 50.0, "{a:?} {b:?}");
         // His hand at her chin (below her face centre) is in his box too.
         assert!(b.x < 240.0 && b.y < 170.0);
+    }
+
+    /// M3 re-check: a broad-shouldered person at the edge of a group, the
+    /// region running to the frame edge well past three face widths. Their
+    /// box keeps that side (a shoulder and crossed arm were cut off); the
+    /// middle person's box is unchanged.
+    #[test]
+    fn the_person_at_the_edge_keeps_the_frame_edge() {
+        let m = matte(1000, 500, 100, 50, |x, y| {
+            (5..100).contains(&x) && (5..50).contains(&y)
+        });
+        let d = dets(
+            1000,
+            500,
+            vec![
+                face_at(300.0, 100.0),
+                face_at(500.0, 100.0),
+                face_at(780.0, 60.0),
+            ],
+        );
+        let r = &person_boxes(&m, &d)[0];
+        let b: Vec<Rect> = r.split.iter().map(|s| s.0).collect();
+        assert_eq!(b[2].x + b[2].w, 1000.0, "right edge kept: {:?}", b[2]);
+        assert_eq!(b[0].x, 50.0, "left edge kept: {:?}", b[0]);
+        let mid = b[1];
+        assert!(
+            (mid.center().x - 500.0).abs() < 1e-3 && mid.w < 200.0,
+            "{mid:?}"
+        );
     }
 
     /// Body points of a standing person facing the camera with face centre

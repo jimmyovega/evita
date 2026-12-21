@@ -9,6 +9,8 @@
 //!   the analyser's next smaller tile. When the tiles run out, or on any other
 //!   GPU failure, the photo runs on the CPU. A lost device (Vega 10 gfx timeout,
 //!   DXGI device removed) also sends the rest of the batch to the CPU.
+//! - **Known-wrong pairs.** A model a GPU backend runs without error but
+//!   computes wrongly ([`GPU_WRONG`]) runs on the CPU from the start.
 //! - **Cancel** between photos and inside analysers (between tiles). A cancelled
 //!   photo is never cached, so no partial entry exists.
 
@@ -24,6 +26,29 @@ use std::sync::{
 };
 use std::time::Instant;
 use thiserror::Error;
+
+/// (GPU backend name, model, why): pairs whose GPU output is wrong without
+/// any error, so the runner uses the CPU for them. Each entry has a test that
+/// fails once the backend gets it right, so it can be removed then.
+///
+/// - WebGPU / MODNet: ONNX Runtime's WebGPU EP (ort 2.0.0-rc.15, Dawn on
+///   Vulkan, Vega 10 RADV) computes a 3x3 Conv wrongly when its input channel
+///   count is a multiple of 3 but not of 4 (6, 9, ... 99; exactly 3 is fine).
+///   MODNet's `Conv_304` has 99 and every matte came out wrong (IoU vs CPU
+///   0.12-0.89 over the fixtures; M3 Omarchy gate). No other manifest model
+///   has such a Conv. Test: `matte::gpu_matches_cpu`.
+const GPU_WRONG: &[(&str, &str, &str)] = &[(
+    "webgpu",
+    "modnet_photographic",
+    "ONNX Runtime WebGPU computes one of its convolutions wrongly",
+)];
+
+fn gpu_wrong(backend: &str, model: &str) -> Option<&'static str> {
+    GPU_WRONG
+        .iter()
+        .find(|(b, m, _)| *b == backend && *m == model)
+        .map(|(_, _, why)| *why)
+}
 
 /// A photo to analyse: its content id and the upright decoded pixels.
 #[derive(Debug, Clone, Copy)]
@@ -179,13 +204,20 @@ impl Runner {
         photos: &[Photo<'_>],
         cancel: &CancelToken,
     ) -> BatchReport<A::Meta> {
+        let wrong = self
+            .gpu
+            .as_deref()
+            .and_then(|g| gpu_wrong(g.name(), analyzer.model()));
+        if let Some(why) = wrong {
+            log::info!("analysis: {} runs on the CPU: {why}", analyzer.model());
+        }
         let mut b = Batch {
             runner: self,
             store,
             model: None,
             model_err: None,
             gpu: None,
-            gpu_dead: self.gpu.is_none(),
+            gpu_dead: self.gpu.is_none() || wrong.is_some(),
             tile_floor: 0,
             cpu: None,
             loads: Vec::new(),
@@ -379,5 +411,26 @@ impl Batch<'_> {
                 tile: first_tile,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_wrong_pairs_name_real_models_and_backends() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = evita_ml::Manifest::load(&root.join("models/manifest.toml")).unwrap();
+        for (backend, model, _) in GPU_WRONG {
+            assert!(BackendKind::parse(backend).is_ok(), "{backend}");
+            assert!(
+                manifest.models.iter().any(|m| m.name == *model),
+                "{model} is not in the manifest"
+            );
+        }
+        assert!(gpu_wrong("webgpu", "modnet_photographic").is_some());
+        assert!(gpu_wrong("directml", "modnet_photographic").is_none());
+        assert!(gpu_wrong("webgpu", "yunet_2023mar").is_none());
     }
 }

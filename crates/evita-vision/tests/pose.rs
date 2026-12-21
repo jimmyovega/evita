@@ -41,9 +41,16 @@ fn sessions_in(s: &ModelStore, kind: BackendKind) -> Option<Sessions> {
         return None;
     };
     let b = kind.create().unwrap();
+    // As the runner does (GPU_WRONG in runner.rs): MODNet on WebGPU gives
+    // wrong mattes, so it runs on the CPU there; the person boxes come from it.
+    let matte = if kind == BackendKind::WebGpu {
+        BackendKind::Cpu.create().unwrap()
+    } else {
+        kind.create().unwrap()
+    };
     Some(Sessions {
         det: b.load(&d).unwrap(),
-        matte: b.load(&m).unwrap(),
+        matte: matte.load(&m).unwrap(),
         pose: b.load(&p).unwrap(),
         det_sha: s.sha256_of(YUNET_MODEL).unwrap(),
         matte_sha: s.sha256_of(MATTE_MODEL).unwrap(),

@@ -472,10 +472,19 @@ fn landmarks_go_through_the_analysis_cache() {
 #[test]
 #[ignore = "debug helper: CROP_OUT=<png> FIXTURE=<id>"]
 fn dump_crop() {
+    // Like dump_matte: a plain `-- --ignored` run (the M3 gate's step 6) has
+    // neither variable set, and must skip rather than fail.
+    let (Ok(id), true) = (
+        std::env::var("FIXTURE"),
+        std::env::var_os("CROP_OUT").is_some(),
+    ) else {
+        eprintln!("skipped: set CROP_OUT=<png> FIXTURE=<id>");
+        return;
+    };
     let Some((mut det, mut lm, sha)) = sessions(BackendKind::Cpu) else {
         return;
     };
-    let img = load(&std::env::var("FIXTURE").unwrap()).unwrap();
+    let img = load(&id).unwrap();
     let (d, l) = analyse(det.as_mut(), lm.as_mut(), &sha, &img);
     let f = d.faces[0];
     let crop = evita_vision::face_crop(&f);

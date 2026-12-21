@@ -1026,7 +1026,10 @@ fn gate_ui_local_layers() {
             h.state().photos[0].edits.stack().layers.len() == 10,
             "expected 10 masks"
         );
-        let time = |h: &mut H, label: &str| -> Result<(f64, usize), String> {
+        // `analysis`: scene analysis lands mid-drag (it lands late on a slow
+        // machine: the M3 Omarchy gate). That must not cost brush-only masks
+        // their checkpoint, so simulate it here and every machine checks it.
+        let time = |h: &mut H, label: &str, analysis: bool| -> Result<(f64, usize), String> {
             // The list scrolls (top mask first, #138): bring the row into view.
             h.get(by().label(label)).scroll_to_me();
             for _ in 0..5 {
@@ -1038,7 +1041,14 @@ fn gate_ui_local_layers() {
             let r = slider_rect(h, "Exposure");
             let mut ms = Vec::new();
             let mut stages = 0;
+            let mut frame = 0;
             drag(h, r.center(), r.center() + vec2(60.0, 0.0), 12, |h| {
+                frame += 1;
+                if analysis && frame == 4 {
+                    let cur = h.state_mut().current.as_mut().expect("open");
+                    cur.preview
+                        .set_ai(std::sync::Arc::new(evita_core::NoAiMasks));
+                }
                 let pv = &h.state().current.as_ref().expect("open").preview;
                 if let Some(m) = pv.last_ms {
                     ms.push(f64::from(m));
@@ -1048,8 +1058,8 @@ fn gate_ui_local_layers() {
             })?;
             Ok((median(&mut ms), stages))
         };
-        let (last_ms, last_stages) = time(&mut h, "Mask 10")?;
-        let (first_ms, first_stages) = time(&mut h, "Mask 1")?;
+        let (last_ms, last_stages) = time(&mut h, "Mask 10", true)?;
+        let (first_ms, first_stages) = time(&mut h, "Mask 1", false)?;
         check!(
             last_stages == 1,
             "a change on the last mask re-rendered {last_stages} stages"

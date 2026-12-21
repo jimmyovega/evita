@@ -304,8 +304,17 @@ fn gpu_matches_cpu() {
     for (id, _) in fixtures() {
         let Some(img) = load(&id) else { continue };
         let (a, b) = (matte(c.as_mut(), &img), matte(g.as_mut(), &img));
-        worst_iou = worst_iou.min(iou(&a, &b));
-        worst_diff = worst_diff.max(mean_abs(&a, &b));
+        let (v, d) = (iou(&a, &b), mean_abs(&a, &b));
+        if v <= tol::matte::GPU_IOU || d >= tol::matte::GPU_DIFF {
+            // Public fixtures only: their ids are safe to print.
+            eprintln!(
+                "{id} ({}x{}): IoU vs CPU {v:.5}, mean |diff| {d:.5}",
+                img.width(),
+                img.height()
+            );
+        }
+        worst_iou = worst_iou.min(v);
+        worst_diff = worst_diff.max(d);
     }
     eprintln!(
         "{}: worst IoU vs CPU {worst_iou:.5}, worst mean |diff| {worst_diff:.5}",

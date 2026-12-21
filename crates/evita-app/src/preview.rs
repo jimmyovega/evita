@@ -13,8 +13,8 @@
 
 use crate::proxy;
 use evita_core::{
-    AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSpec, NoAiMasks, SourceRaster,
-    SourceRows, Stroke,
+    AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSource, MaskSpec, NoAiMasks,
+    SourceRaster, SourceRows, Stroke,
     mask::{Frame, PixelRect, StrokeRaster, composite, composite_keep},
 };
 use evita_effects::{Gpu, Step, layer_rasters, steps};
@@ -226,6 +226,13 @@ struct Checkpoint {
     img: GpuImage,
 }
 
+/// Whether `spec`'s pixels depend on the AI mask sources.
+fn uses_ai(spec: &MaskSpec) -> bool {
+    spec.sources
+        .iter()
+        .any(|s| matches!(s.source, MaskSource::Ai(_)))
+}
+
 /// The stages of `edits` (those with steps) and the steps each runs.
 fn stages(edits: &EditStack, steps: &[Step]) -> Vec<(StageKey, Range<usize>)> {
     let mut out: Vec<(StageKey, Range<usize>)> = Vec::new();
@@ -349,13 +356,29 @@ impl Preview {
     }
 
     /// New AI mask sources (analysis finished): masks that use them are
-    /// rasterised again on the next render.
+    /// rasterised again on the next render, and rendering restarts from the
+    /// first stage whose mask uses them. Brush-only masks, and the checkpoint
+    /// before them, are kept: analysis landing mid-edit must not make the next
+    /// slider move re-render every layer (M3 Omarchy gate, layers mission).
     pub fn set_ai(&mut self, ai: Arc<dyn AiMasks + Send + Sync>) {
         self.ai = ai;
         let live = self.live.as_ref().map(|l| l.layer);
-        self.masks.retain(|id, _| live == Some(*id));
-        self.checkpoint = None;
-        self.last_stages.clear();
+        self.masks
+            .retain(|id, c| live == Some(*id) || !uses_ai(&c.spec));
+        if let Some(first) = self
+            .last_stages
+            .iter()
+            .position(|k| matches!(k, StageKey::Layer(spec, _) if uses_ai(spec)))
+        {
+            self.last_stages.truncate(first);
+            if self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.stages.len() > first)
+            {
+                self.checkpoint = None;
+            }
+        }
         self.detail = None;
     }
 

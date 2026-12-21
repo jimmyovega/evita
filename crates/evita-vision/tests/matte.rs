@@ -320,7 +320,19 @@ fn gpu_matches_cpu() {
         "{}: worst IoU vs CPU {worst_iou:.5}, worst mean |diff| {worst_diff:.5}",
         kind.name()
     );
-    assert!(worst_iou > tol::matte::GPU_IOU && worst_diff < tol::matte::GPU_DIFF);
+    let matches = worst_iou > tol::matte::GPU_IOU && worst_diff < tol::matte::GPU_DIFF;
+    if kind == BackendKind::WebGpu {
+        // ONNX Runtime's WebGPU EP gets MODNet's 99-channel 3x3 Conv wrong
+        // (runner.rs GPU_WRONG), so the runner keeps MODNet on the CPU there.
+        // Once an ONNX Runtime update fixes it, drop that entry and this branch.
+        assert!(
+            !matches,
+            "WebGPU now matches the CPU: remove the webgpu/MODNet entry from GPU_WRONG in runner.rs"
+        );
+        eprintln!("webgpu: known wrong, so the runner uses the CPU for MODNet");
+        return;
+    }
+    assert!(matches);
 }
 
 /// #39: the local fp16 copy against fp32, on the CPU and EVITA_BACKEND.

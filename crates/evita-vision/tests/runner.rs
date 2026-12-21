@@ -457,6 +457,33 @@ fn other_gpu_errors_fall_back_per_photo() {
         }));
 }
 
+/// MODNet on WebGPU computes a wrong matte without any error (M3 Omarchy
+/// gate): the runner never loads it there, while other models still use the
+/// GPU.
+#[test]
+fn a_model_the_gpu_gets_wrong_runs_on_the_cpu() {
+    let ts = TestStore::new(
+        "vision-wrong",
+        &[
+            ("modnet_photographic", b"not parsed by the fake backend"),
+            ("mean", b"not parsed by the fake backend"),
+        ],
+    );
+    let live = Arc::new(AtomicUsize::new(0));
+    let runner = Runner::new(
+        Some(FakeBackend::new("webgpu", Fail::Never, &live)),
+        FakeBackend::new("fake-cpu", Fail::Never, &live),
+    );
+    let p = photos(2);
+    let modnet = MeanAnalyzer::new("modnet_photographic", &[64]);
+    let rep = runner.run_batch(&modnet, &ts.store, None, &refs(&p), &CancelToken::default());
+    assert_eq!(rep.loads, ["fake-cpu"], "MODNet never loads on WebGPU");
+    let other = MeanAnalyzer::new("mean", &[64]);
+    let rep = runner.run_batch(&other, &ts.store, None, &refs(&p), &CancelToken::default());
+    assert_eq!(rep.loads, ["webgpu"], "other models still use the GPU");
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn cancel_leaves_no_session_and_no_partial_entry() {
     let ts = fake_store();

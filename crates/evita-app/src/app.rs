@@ -125,6 +125,8 @@ pub struct EditorApp {
     brush: Brush,
     painting: Option<Painting>,
     heal: spots::HealTool,
+    /// Blemish candidates for the open photo (#151).
+    blemishes: Option<spots::Detected>,
     compare: Compare,
     split: f32,
     show_mask: bool,
@@ -225,6 +227,7 @@ impl EditorApp {
             },
             painting: None,
             heal: spots::HealTool::default(),
+            blemishes: None,
             compare: Compare::Off,
             split: 0.5,
             show_mask: true,
@@ -823,9 +826,31 @@ impl EditorApp {
 
         ui.add_space(8.0);
         ui.heading("Spots");
-        if let Some(label) = spots::panel(ui, &mut self.photos[i].edits, &mut self.heal) {
-            commit = commit.or(Some(label));
+        let scene = self.photos[i].analysis.scene().cloned();
+        let skin = scene.is_some()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.preview.ai().has(evita_core::AiSource::Skin));
+        let out = spots::panel(ui, &mut self.photos[i].edits, &mut self.heal, skin);
+        if let Some(b) = out.blemishes {
+            let cur = self.current.as_ref().expect("a photo is open");
+            let auto = match (b, &scene) {
+                (Some(b), Some(scene)) => {
+                    let d = spots::detected(&mut self.blemishes, i, scene, &cur.loaded.full);
+                    spots::auto_spots(&d.candidates, b, &cur.preview, self.photos[i].edits.spots())
+                }
+                _ => Vec::new(),
+            };
+            self.photos[i].edits.set_blemishes(b, auto);
             changed = true;
+        }
+        if out.commit.is_some() || out.blemishes.is_some() {
+            changed = true;
+        }
+        commit = commit.or(out.commit);
+        if let Some(l) = out.commit_on_release {
+            self.pending_commit = Some(l);
         }
 
         if let Some(label) = commit {

@@ -64,6 +64,22 @@ impl VisionMasks {
     }
 }
 
+impl VisionMasks {
+    /// Where automatic blemish removal looks ([`crate::parsing::blemish_area`]),
+    /// `None` without a usable face parse.
+    pub fn blemish_area(&self, frame: Frame) -> Option<Vec<f32>> {
+        if !self.has(AiSource::Skin) {
+            return None;
+        }
+        Some(crate::parsing::blemish_area(
+            self.parsing.as_ref()?,
+            self.landmarks.as_ref(),
+            self.min_presence,
+            frame,
+        ))
+    }
+}
+
 impl AiMasks for VisionMasks {
     fn raster_people(&self, source: AiSource, frame: Frame) -> Option<Vec<f32>> {
         if !self.has(source) {

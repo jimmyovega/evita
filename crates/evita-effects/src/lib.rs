@@ -14,6 +14,7 @@
 //! proxy shows what the export will look like.
 #![forbid(unsafe_code)]
 
+pub mod blemish;
 pub mod heal;
 
 use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};
@@ -532,6 +533,7 @@ mod tests {
             ops: ops.to_vec(),
             layers: Vec::new(),
             spots: Vec::new(),
+            blemishes: None,
         }
     }
 
@@ -587,6 +589,7 @@ mod tests {
             ops: vec![],
             layers: vec![hidden],
             spots: Vec::new(),
+            blemishes: None,
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -615,6 +618,7 @@ mod tests {
                 ops: vec![],
                 layers: vec![layer(1, half_mask(), &ops)],
                 spots: Vec::new(),
+                blemishes: None,
             };
             let msg = validate(&e).unwrap_err().to_string();
             assert!(msg.starts_with("layer \"L1\": op 1"), "{msg}");
@@ -644,6 +648,7 @@ mod tests {
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
             spots: Vec::new(),
+            blemishes: None,
         };
         let (out, _) = render(&e, img(), None).unwrap();
         let m = half_mask().rasterize(4, 3);
@@ -663,6 +668,7 @@ mod tests {
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
             spots: Vec::new(),
+            blemishes: None,
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -701,11 +707,13 @@ mod tests {
             ops: vec![],
             layers: vec![a.clone(), b.clone()],
             spots: Vec::new(),
+            blemishes: None,
         };
         let only = |l: &Layer| EditStack {
             ops: vec![],
             layers: vec![l.clone()],
             spots: Vec::new(),
+            blemishes: None,
         };
         let base = pattern(w, h);
         let (out, _) = render(&both, base.clone(), None).unwrap();
@@ -754,6 +762,7 @@ mod tests {
                 &[EditOp::new("skin.smooth").with("size", 6.0)],
             )],
             spots: Vec::new(),
+            blemishes: None,
         };
         let (before, _) = render(&base_edits, pattern(w, h), None).unwrap();
         let mut added = base_edits.clone();
@@ -810,6 +819,7 @@ mod tests {
             radius: 6.0 / 64.0,
             offset: [-36.0 / 64.0, 0.0],
             mode: SpotMode::Clone,
+            auto: false,
         };
         let mut edits = global(&[EditOp::new("exposure").with("ev", 1.0)]);
         edits.spots = vec![spot];
@@ -845,6 +855,7 @@ mod tests {
             ops: vec![],
             layers: vec![layer(1, mask, &[EditOp::new("exposure").with("ev", -0.5)])],
             spots: Vec::new(),
+            blemishes: None,
         };
         let (full, _) = render(&e, whole.clone(), None).unwrap();
         let (x0, y0, cw, ch) = (7u32, 5u32, 20u32, 18u32);

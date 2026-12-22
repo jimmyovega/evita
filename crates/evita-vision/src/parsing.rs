@@ -397,6 +397,62 @@ pub fn region_mask(
     regions: &[Region],
     frame: Frame,
 ) -> Vec<f32> {
+    region_mask_with(parsing, landmarks, min_presence, regions, frame, |p| {
+        std::borrow::Cow::Borrowed(p)
+    })
+}
+
+/// Where automatic blemish removal looks (#151): facial skin, the neck and
+/// the upper part of the nose. The lower part of the nose (nostrils, the
+/// shadow under the tip) and the ears are left out, and so is everything
+/// that isn't skin (eyes, brows, lips, mouth, hair, glasses).
+pub fn blemish_area(
+    parsing: &Entry<FaceParsing>,
+    landmarks: Option<&FaceLandmarks>,
+    min_presence: f32,
+    frame: Frame,
+) -> Vec<f32> {
+    let regions = [Region::FaceSkin, Region::Nose, Region::Neck];
+    region_mask_with(parsing, landmarks, min_presence, &regions, frame, |p| {
+        std::borrow::Cow::Owned(without_nostrils(p))
+    })
+}
+
+/// Of the nose's rows in the crop (eyes level), the share from the top that
+/// is kept for blemish removal; below it are the nostrils.
+pub const NOSE_KEPT: f32 = 0.55;
+
+/// `plane` with the lower part of the nose relabelled as background.
+fn without_nostrils(plane: &MaskPlane) -> MaskPlane {
+    let nose = Region::Nose.classes()[0];
+    let mut data = plane.data().to_vec();
+    let w = plane.width() as usize;
+    let rows: Vec<usize> = data
+        .chunks(w)
+        .enumerate()
+        .filter(|(_, r)| r.contains(&nose))
+        .map(|(y, _)| y)
+        .collect();
+    if let (Some(&y0), Some(&y1)) = (rows.first(), rows.last()) {
+        let cut = y0 + ((y1 - y0 + 1) as f32 * NOSE_KEPT).round() as usize;
+        let start = cut.min(data.len() / w) * w;
+        for v in data[start..].iter_mut() {
+            if *v == nose {
+                *v = 0;
+            }
+        }
+    }
+    MaskPlane::new(plane.width(), plane.height(), data).expect("same size")
+}
+
+fn region_mask_with(
+    parsing: &Entry<FaceParsing>,
+    landmarks: Option<&FaceLandmarks>,
+    min_presence: f32,
+    regions: &[Region],
+    frame: Frame,
+    prep: impl for<'p> Fn(&'p MaskPlane) -> std::borrow::Cow<'p, MaskPlane>,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; frame.len()];
     if frame.is_empty() || frame.full_w == 0 || frame.full_h == 0 {
         return out;
@@ -416,6 +472,8 @@ pub fn region_mask(
         let Some(plane) = parsing.planes.get(f.plane) else {
             continue;
         };
+        let plane = prep(plane);
+        let plane = &*plane;
         let to_crop = frame_to_image.then(&Affine(f.image_to_crop));
         let Some(from_crop) = to_crop.inverse() else {
             continue;
@@ -740,6 +798,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #151: blemish removal looks at skin, neck and the upper nose; never
+    /// at the nostrils, ears, eyes or lips.
+    #[test]
+    fn blemish_area_leaves_out_the_nostrils_and_non_skin() {
+        // Crop: skin everywhere, a nose block (crop rows 200..300, columns
+        // 220..290), an ear on the left, an eye and lips.
+        let label = |x: usize, y: usize| -> u8 {
+            if (220..290).contains(&x) && (200..300).contains(&y) {
+                10
+            } else if x < 60 {
+                7
+            } else if (100..180).contains(&x) && (150..180).contains(&y) {
+                4
+            } else if (200..310).contains(&x) && (350..390).contains(&y) {
+                12
+            } else {
+                1
+            }
+        };
+        let f = face(500.0, 400.0, 200.0);
+        let p = parsed(1000, 800, &[(f, &label)]);
+        let masks = VisionMasks {
+            parsing: Some(p),
+            ..Default::default()
+        };
+        let frame = Frame::whole(1000, 800);
+        let m = masks.blemish_area(frame).unwrap();
+        // Crop (x, y) → image: the crop spans 300..700 and 200..600.
+        let at = |x: f32, y: f32| {
+            let (ix, iy) = (300.0 + x * 400.0 / 512.0, 200.0 + y * 400.0 / 512.0);
+            m[iy as usize * 1000 + ix as usize]
+        };
+        assert!(at(400.0, 250.0) > 0.99, "cheek");
+        assert!(at(255.0, 215.0) > 0.99, "bridge of the nose");
+        assert!(at(255.0, 290.0) < 0.01, "nostrils");
+        assert!(at(30.0, 250.0) < 0.01, "ear");
+        assert!(at(140.0, 165.0) < 0.01, "eye");
+        assert!(at(255.0, 370.0) < 0.01, "lips");
+        assert!(VisionMasks::default().blemish_area(frame).is_none());
     }
 
     /// #152: a project's old Face source (now Skin + Brows + Eyes + Lips +

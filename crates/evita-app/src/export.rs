@@ -239,6 +239,7 @@ mod tests {
                 ops: vec![evita_core::EditOp::new("exposure").with("ev", 1.0)],
                 layers: Vec::new(),
                 spots: Vec::new(),
+                blemishes: None,
             },
             keep_gps: false,
             id: "photo-test".into(),

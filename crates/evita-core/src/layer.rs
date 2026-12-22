@@ -672,11 +672,17 @@ pub struct EditStack {
     /// to the photo: presets never hold them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spots: Vec<Spot>,
+    /// Automatic blemish removal's settings (#151); `None` when it's off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blemishes: Option<crate::spot::AutoBlemishes>,
 }
 
 impl EditStack {
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.layers.is_empty() && self.spots.is_empty()
+        self.ops.is_empty()
+            && self.layers.is_empty()
+            && self.spots.is_empty()
+            && self.blemishes.is_none()
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {
@@ -706,6 +712,9 @@ impl EditStack {
     /// Check limits, ids and masks (done for every project and preset read).
     pub fn validate(&self) -> Result<(), LayerError> {
         validate_layers(&self.layers)?;
+        if let Some(b) = &self.blemishes {
+            b.validate()?;
+        }
         Ok(crate::spot::validate_spots(&self.spots)?)
     }
 }
@@ -769,6 +778,7 @@ impl EditStack {
                 .chain(self.layers.iter().cloned())
                 .collect(),
             spots: self.spots.clone(),
+            blemishes: self.blemishes,
         })
     }
 }
@@ -1115,12 +1125,14 @@ mod tests {
             ops: vec![exposure.clone()],
             layers: vec![user.clone()],
             spots: Vec::new(),
+            blemishes: None,
         };
         assert!(matches!(plain.for_render(), Cow::Borrowed(_)));
         let everywhere = EditStack {
             ops: vec![exposure.clone(), skin.clone().with(EVERYWHERE, 1.0)],
             layers: Vec::new(),
             spots: Vec::new(),
+            blemishes: None,
         };
         assert!(matches!(everywhere.for_render(), Cow::Borrowed(_)));
 
@@ -1128,6 +1140,7 @@ mod tests {
             ops: vec![exposure.clone(), skin.clone(), blur.clone()],
             layers: vec![user.clone()],
             spots: Vec::new(),
+            blemishes: None,
         };
         let r = s.for_render();
         assert_eq!(r.ops, [exposure]);

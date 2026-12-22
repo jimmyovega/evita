@@ -1117,7 +1117,8 @@ fn preview_matches_export(
     // The mask tint is drawn into the preview; compare without it.
     h.state_mut().show_mask = false;
     h.state_mut().needs_render = true;
-    wait(h, "render without the mask tint", 30.0, |a| ready(a, 0))?;
+    let open = h.state().current.as_ref().map_or(0, |c| c.index);
+    wait(h, "render without the mask tint", 30.0, |a| ready(a, open))?;
     let out = dir.join("export-ai.png");
     let ctx = h.ctx.clone();
     h.state_mut().export_to(&ctx, out.clone());
@@ -1533,5 +1534,358 @@ fn gate_ui_heal_spots() {
         Ok(format!(
             "3 planted spots healed by click (contrast {before:?} -> {after:?} luma), preview vs export {all:.2}/255; clone + move, undo/redo and project round trip ok"
         ))
+    });
+}
+
+/// Wait for photo `i`'s analysis to finish (or be unavailable).
+fn analysed(h: &mut H, i: usize, secs: f64) -> Result<Option<Arc<evita_vision::Scene>>, String> {
+    use crate::analysis::State;
+    wait(h, "analysis", secs, |a| {
+        matches!(
+            a.photos[i].analysis,
+            State::Done(..) | State::Unavailable(_)
+        )
+    })?;
+    Ok(h.state().photos[i].analysis.scene().cloned())
+}
+
+/// Coverage of the face parts that must never be healed (eyes, brows, lips,
+/// mouth) at `at` (long-edge units).
+fn on_parts(masks: &dyn evita_core::AiMasks, full: [u32; 2], at: [f32; 2]) -> f32 {
+    use evita_core::AiSource;
+    let long = full[0].max(full[1]) as f32;
+    let (x, y) = (
+        ((at[0] * long) as u32).min(full[0] - 1),
+        ((at[1] * long) as u32).min(full[1] - 1),
+    );
+    let frame = evita_core::mask::Frame {
+        full_w: full[0],
+        full_h: full[1],
+        x0: x,
+        y0: y,
+        w: 1,
+        h: 1,
+    };
+    [
+        AiSource::Eyes,
+        AiSource::Brows,
+        AiSource::Lips,
+        AiSource::Mouth,
+    ]
+    .into_iter()
+    .filter_map(|s| masks.raster(s, frame))
+    .map(|v| v[0])
+    .fold(0.0, f32::max)
+}
+
+/// Automatic blemish removal (#151): red spots planted on the public
+/// portrait's skin are found and healed, nothing lands on the eyes, brows,
+/// lips or mouth, preview matches export, the slider and undo work. With
+/// `EVITA_GATE_UI_PHOTOS`, aggregates over up to 20 of those photos too.
+#[test]
+fn gate_ui_blemishes() {
+    run("blemishes", |dir| {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/cache/face-portrait-unsplash.jpg");
+        if !fixture.is_file() {
+            return Ok("skipped: no public portrait (cargo xtask fetch-fixtures)".into());
+        }
+        let mut h = harness();
+        open(&mut h, vec![fixture.clone()])?;
+        let scene = analysed(&mut h, 0, 300.0)?.ok_or("no analysis of the portrait")?;
+        let masks = scene.masks();
+        let full = h
+            .state()
+            .current
+            .as_ref()
+            .ok_or("open")?
+            .loaded
+            .full
+            .clone();
+        let (w, hgt) = (full.width(), full.height());
+        let long = w.max(hgt) as f32;
+        let t = Instant::now();
+        let clean = evita_effects::blemish::detect(&full, &|f| masks.blemish_area(f));
+        let detect_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        // Plant four red spots well inside the blemish area, apart from each
+        // other and from anything found on the clean photo.
+        let cs = 400.0 / long;
+        let (cw, ch) = ((w as f32 * cs) as u32, (hgt as f32 * cs) as u32);
+        let coarse = masks
+            .blemish_area(evita_core::mask::Frame::whole(cw, ch))
+            .ok_or("no blemish area on the portrait")?;
+        let n = coarse.iter().filter(|v| **v > 0.5).count();
+        check!(n > 400, "blemish area too small ({n} px at 400 px)");
+        let skin = (n as f32).sqrt() / cs; // full px
+        let r = (0.007 * skin).max(3.0);
+        let clear = ((4.0 * r * cs).ceil() as i32).max(2);
+        let mut planted: Vec<[f32; 2]> = Vec::new();
+        'scan: for y in (clear..ch as i32 - clear).step_by(clear as usize) {
+            for x in (clear..cw as i32 - clear).step_by(clear as usize) {
+                let all_skin = (-clear..=clear).all(|dy| {
+                    (-clear..=clear)
+                        .all(|dx| coarse[((y + dy) as u32 * cw + (x + dx) as u32) as usize] > 0.99)
+                });
+                let p = [(x as f32 + 0.5) / cs, (y as f32 + 0.5) / cs];
+                // Not where the face meets the frame.
+                let edge = 8.0 * r;
+                let inside = p[0] > edge
+                    && p[1] > edge
+                    && p[0] < w as f32 - edge
+                    && p[1] < hgt as f32 - edge;
+                let apart = inside
+                    && planted
+                        .iter()
+                        .all(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 0.12 * skin)
+                    && clean.iter().all(|c| {
+                        (p[0] - c.at[0] * long).hypot(p[1] - c.at[1] * long)
+                            > c.radius * long + 4.0 * r
+                    });
+                if all_skin && apart {
+                    planted.push(p);
+                    if planted.len() == 4 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        check!(
+            planted.len() == 4,
+            "room for only {} planted spots",
+            planted.len()
+        );
+        let mut img = (*full).clone();
+        for p in &planted {
+            let (x0, x1) = ((p[0] - r - 2.0) as u32, (p[0] + r + 2.0) as u32);
+            let (y0, y1) = ((p[1] - r - 2.0) as u32, (p[1] + r + 2.0) as u32);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let d = (x as f32 + 0.5 - p[0]).hypot(y as f32 + 0.5 - p[1]);
+                    let t = (r + 0.5 - d).clamp(0.0, 1.0);
+                    let mut c = img.get(x, y);
+                    c[0] *= 1.0 - 0.1 * t;
+                    c[1] *= 1.0 - 0.45 * t;
+                    c[2] *= 1.0 - 0.45 * t;
+                    img.set(x, y, c);
+                }
+            }
+        }
+        // The clean photo's preview at the planted spots, to compare with.
+        // Re-encoded like the planted one, as a new file: a photo opened
+        // before may come back with edits saved by another mission.
+        let jpeg = |img: &ImageF32| {
+            evita_io::encode(
+                img,
+                OutFormat::Jpeg { quality: 95 },
+                &EncodeOptions {
+                    exif: ExifPolicy::Drop,
+                    source_exif: None,
+                },
+            )
+            .map(|(b, _)| b)
+            .map_err(|e| e.to_string())
+        };
+        let clean_path = dir.join("clean.jpg");
+        std::fs::write(&clean_path, jpeg(&full)?).map_err(|e| e.to_string())?;
+        h.state_mut().add_paths(vec![clean_path]);
+        h.step();
+        h.state_mut().select(1);
+        wait(&mut h, "open the clean copy", 120.0, |a| ready(a, 1))?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        let centres = |h: &H| -> Vec<i32> {
+            let (px, pw) = after_pixels(h);
+            let d = r * 0.4;
+            planted
+                .iter()
+                .map(|p| {
+                    [[0.0, 0.0], [d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d]]
+                        .iter()
+                        .map(|o| {
+                            let s = h
+                                .state()
+                                .view
+                                .image_to_screen(canvas, pos2(p[0] + o[0], p[1] + o[1]));
+                            luma(pixel_at(h, &px, pw, s))
+                        })
+                        .sum::<i32>()
+                        / 5
+                })
+                .collect()
+        };
+        let clean_px = centres(&h);
+        let path = dir.join("planted.jpg");
+        std::fs::write(&path, jpeg(&img)?).map_err(|e| e.to_string())?;
+        h.state_mut().add_paths(vec![path]);
+        h.step();
+        h.state_mut().select(2);
+        wait(&mut h, "open the planted photo", 120.0, |a| ready(a, 2))?;
+        let scene = analysed(&mut h, 2, 300.0)?.ok_or("no analysis of the planted photo")?;
+        let masks = scene.masks();
+        wait(&mut h, "render", 30.0, |a| ready(a, 2))?;
+        let off = |h: &H| -> Vec<i32> {
+            centres(h)
+                .iter()
+                .zip(&clean_px)
+                .map(|(v, c)| c - v)
+                .collect()
+        };
+        let before = off(&h);
+
+        let toggle = "Remove blemishes (beta)";
+        h.get(by().label(toggle)).scroll_to_me();
+        settle(&mut h);
+        h.get(by().label(toggle)).click();
+        h.step();
+        wait(&mut h, "render the healed blemishes", 60.0, |a| ready(a, 2))?;
+        let spots = h.state().photos[2].edits.spots().to_vec();
+        let auto: Vec<_> = spots.iter().filter(|s| s.auto).collect();
+        for (i, p) in planted.iter().enumerate() {
+            let hit = auto.iter().any(|s| {
+                (s.at[0] * long - p[0]).hypot(s.at[1] * long - p[1]) <= r + 0.3 * s.radius * long
+            });
+            check!(
+                hit,
+                "planted spot {i} not found ({} auto spots)",
+                auto.len()
+            );
+        }
+        let parts = auto
+            .iter()
+            .filter(|s| on_parts(&masks, [w, hgt], s.at) > 0.1)
+            .count();
+        check!(
+            parts == 0,
+            "{parts} auto spots on eyes, brows, lips or mouth"
+        );
+        // Darker than the clean photo there: by `before` planted, by
+        // `after` once healed (luma sums).
+        let after = off(&h);
+        check!(
+            before
+                .iter()
+                .zip(&after)
+                .all(|(b, a)| *b > 20 && a.abs() * 3 < *b),
+            "planted spots still show: {before:?} -> {after:?} (planted r {r:.1} px; spots there r {:?} px)",
+            planted
+                .iter()
+                .map(|p| auto
+                    .iter()
+                    .filter(|s| (s.at[0] * long - p[0]).hypot(s.at[1] * long - p[1]) <= 3.0 * r)
+                    .map(|s| (s.radius * long).round())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        let (_, all) = preview_matches_export(&mut h, dir, &scene)?;
+        check!(all < 0.5, "preview vs export {all:.2}/255");
+
+        // The size slider: smallest keeps fewer, largest more.
+        let count = |h: &H| {
+            h.state().photos[2]
+                .edits
+                .spots()
+                .iter()
+                .filter(|s| s.auto)
+                .count()
+        };
+        let mid = count(&h);
+        // The slider and its value box both carry the label.
+        h.query_all(by().role(Role::Slider).label("Blemish size"))
+            .next()
+            .ok_or("no Blemish size slider")?
+            .set_value_accesskit(0.0);
+        h.step();
+        let small = count(&h);
+        // The slider and its value box both carry the label.
+        h.query_all(by().role(Role::Slider).label("Blemish size"))
+            .next()
+            .ok_or("no Blemish size slider")?
+            .set_value_accesskit(1.0);
+        h.step();
+        let large = count(&h);
+        check!(
+            small <= mid && mid <= large,
+            "slider counts {small} / {mid} / {large}"
+        );
+        h.step();
+        h.get(by().label(toggle)).click();
+        h.step();
+        check!(
+            count(&h) == 0,
+            "turning it off left {} auto spots",
+            count(&h)
+        );
+        h.state_mut().undo();
+        h.step();
+        check!(
+            count(&h) == large,
+            "undo gave {} auto spots, not {large}",
+            count(&h)
+        );
+        let (done, _) = history(h.state());
+        check!(
+            done.iter().any(|d| d == "Blemish size")
+                && done.iter().any(|d| d == "Remove blemishes"),
+            "history {done:?}"
+        );
+        let mut report = format!(
+            "public portrait: {} found on the clean photo in {detect_ms:.0} ms ({} moles); 4/4 planted found and healed (darker than the clean photo by {before:?} -> {after:?} luma), 0 on parts, preview vs export {all:.2}/255; slider {small}/{mid}/{large}, off + undo ok",
+            clean.len(),
+            clean.iter().filter(|c| c.mole).count()
+        );
+
+        // Aggregates over the user's photos (local only; no names).
+        if let Some(folder) = std::env::var_os("EVITA_GATE_UI_PHOTOS") {
+            let mut h = harness();
+            open(&mut h, vec![PathBuf::from(folder)])?;
+            let total = h.state().photos.len();
+            let (mut counts, mut ms, mut on, mut faces) = (Vec::new(), Vec::new(), 0usize, 0usize);
+            for i in 0..total.min(20) {
+                h.state_mut().select(i);
+                if wait(&mut h, "open", 120.0, |a| ready(a, i)).is_err() {
+                    continue;
+                }
+                let Some(scene) = analysed(&mut h, i, 300.0)? else {
+                    continue;
+                };
+                let masks = scene.masks();
+                if !evita_core::AiMasks::has(&masks, evita_core::AiSource::Skin) {
+                    continue;
+                }
+                faces += 1;
+                let full = h
+                    .state()
+                    .current
+                    .as_ref()
+                    .ok_or("open")?
+                    .loaded
+                    .full
+                    .clone();
+                let t = Instant::now();
+                let c = evita_effects::blemish::detect(&full, &|f| masks.blemish_area(f));
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                let chosen: Vec<_> = evita_effects::blemish::select(&c, 0.5, false).collect();
+                let size = [full.width(), full.height()];
+                on += chosen
+                    .iter()
+                    .filter(|s| on_parts(&masks, size, s.at) > 0.1)
+                    .count();
+                counts.push(chosen.len() as f64);
+            }
+            check!(
+                on == 0,
+                "your photos: {on} default blemish spots on eyes, brows, lips or mouth"
+            );
+            if !counts.is_empty() {
+                report += &format!(
+                    "; your photos: {faces} with a face of {} tried, spots at default size median {:.0} p95 {:.0}, 0 on parts, detect median {:.0} ms",
+                    total.min(20),
+                    median(&mut counts),
+                    p95(&mut counts),
+                    median(&mut ms)
+                );
+            }
+        }
+        Ok(report)
     });
 }

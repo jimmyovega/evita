@@ -65,13 +65,28 @@ impl VisionMasks {
 }
 
 impl VisionMasks {
-    /// Where automatic blemish removal looks ([`crate::parsing::blemish_area`]),
-    /// `None` without a usable face parse.
+    /// Facial skin for sizing the blemish brush's search
+    /// ([`crate::parsing::blemish_area`]), `None` without a usable face parse.
     pub fn blemish_area(&self, frame: Frame) -> Option<Vec<f32>> {
         if !self.has(AiSource::Skin) {
             return None;
         }
         Some(crate::parsing::blemish_area(
+            self.parsing.as_ref()?,
+            self.landmarks.as_ref(),
+            self.min_presence,
+            frame,
+        ))
+    }
+
+    /// Where the blemish brush never heals
+    /// ([`crate::parsing::blemish_keep_out`]), `None` without a usable face
+    /// parse.
+    pub fn blemish_keep_out(&self, frame: Frame) -> Option<Vec<f32>> {
+        if !self.has(AiSource::Skin) {
+            return None;
+        }
+        Some(crate::parsing::blemish_keep_out(
             self.parsing.as_ref()?,
             self.landmarks.as_ref(),
             self.min_presence,

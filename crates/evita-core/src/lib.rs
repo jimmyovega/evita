@@ -22,4 +22,4 @@ pub use layer::{
 };
 pub use mask::{Mask, Stroke};
 pub use project::{Autosave, Preset, Project, ProjectError, ProjectImage, Recovered};
-pub use spot::{AutoBlemishes, Spot, SpotMode};
+pub use spot::{Spot, SpotMode};

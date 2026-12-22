@@ -402,10 +402,8 @@ pub fn region_mask(
     })
 }
 
-/// Where automatic blemish removal looks (#151): facial skin, the neck and
-/// the upper part of the nose. The lower part of the nose (nostrils, the
-/// shadow under the tip) and the ears are left out, and so is everything
-/// that isn't skin (eyes, brows, lips, mouth, hair, glasses).
+/// Facial skin, the neck and the upper part of the nose (#151): the blemish
+/// brush sizes its search by the face this gives.
 pub fn blemish_area(
     parsing: &Entry<FaceParsing>,
     landmarks: Option<&FaceLandmarks>,
@@ -418,8 +416,39 @@ pub fn blemish_area(
     })
 }
 
+/// Where the blemish brush never heals, even when a stroke crosses it
+/// (#151): every face part that isn't skin (brows, eyes, glasses, ears,
+/// earrings, mouth, lips, necklace, clothes, hair, hat) and the lower part of
+/// the nose (nostrils, the shadow under the tip). Skin away from the face
+/// (shoulders, arms) is not kept out.
+pub fn blemish_keep_out(
+    parsing: &Entry<FaceParsing>,
+    landmarks: Option<&FaceLandmarks>,
+    min_presence: f32,
+    frame: Frame,
+) -> Vec<f32> {
+    let parts: Vec<Region> = Region::ALL
+        .into_iter()
+        .filter(|r| !matches!(r, Region::FaceSkin | Region::Nose | Region::Neck))
+        .collect();
+    let mut out = region_mask(parsing, landmarks, min_presence, &parts, frame);
+    let nose = region_mask(parsing, landmarks, min_presence, &[Region::Nose], frame);
+    let upper = region_mask_with(
+        parsing,
+        landmarks,
+        min_presence,
+        &[Region::Nose],
+        frame,
+        |p| std::borrow::Cow::Owned(without_nostrils(p)),
+    );
+    for ((o, n), u) in out.iter_mut().zip(nose).zip(upper) {
+        *o = o.max((n - u).clamp(0.0, 1.0));
+    }
+    out
+}
+
 /// Of the nose's rows in the crop (eyes level), the share from the top that
-/// is kept for blemish removal; below it are the nostrils.
+/// the blemish brush may heal; below it are the nostrils.
 pub const NOSE_KEPT: f32 = 0.55;
 
 /// `plane` with the lower part of the nose relabelled as background.
@@ -800,10 +829,10 @@ mod tests {
         }
     }
 
-    /// #151: blemish removal looks at skin, neck and the upper nose; never
-    /// at the nostrils, ears, eyes or lips.
+    /// #151: the blemish brush heals skin, the neck and the upper nose;
+    /// never the nostrils, ears, eyes or lips.
     #[test]
-    fn blemish_area_leaves_out_the_nostrils_and_non_skin() {
+    fn blemishes_keep_out_the_nostrils_and_face_parts() {
         // Crop: skin everywhere, a nose block (crop rows 200..300, columns
         // 220..290), an ear on the left, an eye and lips.
         let label = |x: usize, y: usize| -> u8 {
@@ -827,18 +856,27 @@ mod tests {
         };
         let frame = Frame::whole(1000, 800);
         let m = masks.blemish_area(frame).unwrap();
+        let out = masks.blemish_keep_out(frame).unwrap();
         // Crop (x, y) → image: the crop spans 300..700 and 200..600.
         let at = |x: f32, y: f32| {
             let (ix, iy) = (300.0 + x * 400.0 / 512.0, 200.0 + y * 400.0 / 512.0);
-            m[iy as usize * 1000 + ix as usize]
+            let i = iy as usize * 1000 + ix as usize;
+            (m[i], out[i])
         };
-        assert!(at(400.0, 250.0) > 0.99, "cheek");
-        assert!(at(255.0, 215.0) > 0.99, "bridge of the nose");
-        assert!(at(255.0, 290.0) < 0.01, "nostrils");
-        assert!(at(30.0, 250.0) < 0.01, "ear");
-        assert!(at(140.0, 165.0) < 0.01, "eye");
-        assert!(at(255.0, 370.0) < 0.01, "lips");
+        let (area, kept_out) = (|p: (f32, f32)| p.0, |p: (f32, f32)| p.1);
+        assert!(area(at(400.0, 250.0)) > 0.99, "cheek");
+        assert!(kept_out(at(400.0, 250.0)) < 0.01, "cheek");
+        assert!(area(at(255.0, 215.0)) > 0.99, "bridge of the nose");
+        assert!(kept_out(at(255.0, 215.0)) < 0.01, "bridge of the nose");
+        assert!(area(at(255.0, 290.0)) < 0.01, "nostrils");
+        assert!(kept_out(at(255.0, 290.0)) > 0.99, "nostrils");
+        assert!(kept_out(at(30.0, 250.0)) > 0.99, "ear");
+        assert!(kept_out(at(140.0, 165.0)) > 0.99, "eye");
+        assert!(kept_out(at(255.0, 370.0)) > 0.99, "lips");
+        // Away from the face: not kept out.
+        assert!(out[10 * 1000 + 10] < 0.01, "outside the face");
         assert!(VisionMasks::default().blemish_area(frame).is_none());
+        assert!(VisionMasks::default().blemish_keep_out(frame).is_none());
     }
 
     /// #152: a project's old Face source (now Skin + Brows + Eyes + Lips +

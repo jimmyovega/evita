@@ -327,7 +327,6 @@ pub fn pick_source(
             radius,
             offset: [0.0, 0.0],
             mode: SpotMode::Heal,
-            auto: false,
         },
         frame,
     );
@@ -464,7 +463,6 @@ mod tests {
             radius,
             offset,
             mode: SpotMode::Heal,
-            auto: false,
         };
         let mut out = img.clone();
         apply(&mut out, &[spot], frame);
@@ -497,7 +495,6 @@ mod tests {
             radius: 9.0 / long,
             offset: [120.0 / long, 0.0],
             mode: SpotMode::Heal,
-            auto: false,
         };
         let mut out = img.clone();
         apply(&mut out, &[spot], frame);
@@ -521,7 +518,6 @@ mod tests {
             radius: 10.0 / long,
             offset: [-30.0 / long, 20.0 / long],
             mode: SpotMode::Clone,
-            auto: false,
         };
         let mut out = img.clone();
         apply(&mut out, &[spot], frame);
@@ -548,14 +544,12 @@ mod tests {
                 radius: 9.0 / long,
                 offset: [0.0, 30.0 / long],
                 mode: SpotMode::Heal,
-                auto: false,
             },
             Spot {
                 at: [125.0 / long, 85.0 / long],
                 radius: 6.0 / long,
                 offset: [-25.0 / long, 0.0],
                 mode: SpotMode::Clone,
-                auto: false,
             },
         ];
         let mut all = img.clone();
@@ -613,7 +607,6 @@ mod tests {
             radius,
             offset: [0.0, 0.0],
             mode: SpotMode::Heal,
-            auto: false,
         };
         let o2 = pick_source(&img, frame, at, radius, &[there], Some(&skin_mask));
         let q2 = [(at[0] + o2[0]) * long, (at[1] + o2[1]) * long];
@@ -653,7 +646,6 @@ mod tests {
                     radius: r / long,
                     offset: [3.0 * r / long, 0.0],
                     mode: SpotMode::Heal,
-                    auto: false,
                 }
             })
             .collect();
@@ -685,7 +677,6 @@ mod tests {
             radius: 0.01,
             offset: [0.0, -0.05],
             mode: SpotMode::Heal,
-            auto: false,
         };
         let crop_frame = Frame {
             full_w: 1000,

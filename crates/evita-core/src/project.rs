@@ -28,8 +28,7 @@
 //!   Mouth with its combine mode and edge settings ([`crate::LEGACY_FACE`]);
 //!   it renders as before except that it now takes in the neck. A version
 //!   bump so that older builds say "update Evita" instead of a field error.
-//!   Also new in 4: a photo's healed and cloned spots and its automatic
-//!   blemish removal settings (#151).
+//!   Also new in 4: a photo's healed and cloned spots (#151).
 //!
 //! Files are always written as the current version.
 
@@ -118,9 +117,6 @@ pub struct ProjectImage {
     /// Healed and cloned spots (#151).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spots: Vec<Spot>,
-    /// Automatic blemish removal's settings (#151).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blemishes: Option<crate::spot::AutoBlemishes>,
 }
 
 impl ProjectImage {
@@ -130,7 +126,6 @@ impl ProjectImage {
             ops: edits.ops,
             layers: edits.layers,
             spots: edits.spots,
-            blemishes: edits.blemishes,
         }
     }
 
@@ -140,7 +135,6 @@ impl ProjectImage {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
             spots: self.spots.clone(),
-            blemishes: self.blemishes,
         }
     }
 }
@@ -192,7 +186,6 @@ impl Preset {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
             spots: Vec::new(),
-            blemishes: None,
         }
     }
 
@@ -259,10 +252,6 @@ impl Project {
             check_str("project", &img.source)?;
             check_edits("project", &img.ops, &img.layers)?;
             validate_spots(&img.spots).map_err(|e| ProjectError::Layers(e.into(), "project"))?;
-            if let Some(b) = &img.blemishes {
-                b.validate()
-                    .map_err(|e| ProjectError::Layers(e.into(), "project"))?;
-            }
         }
         // One of each AI source per mask (#140), for files written before.
         for img in &mut p.images {
@@ -683,7 +672,6 @@ mod tests {
                 ops: vec![EditOp::new("exposure").with("ev", 0.5)],
                 layers: Vec::new(),
                 spots: Vec::new(),
-                blemishes: None,
             }],
         }
     }
@@ -837,7 +825,6 @@ mod tests {
             radius: 0.01,
             offset: [0.0, 0.04],
             mode: SpotMode::Clone,
-            auto: false,
         }];
         let json = p.to_json();
         assert!(json.contains("\"spots\""), "{json}");
@@ -847,17 +834,6 @@ mod tests {
         let e = Project::from_json(bad.as_bytes()).unwrap_err().to_string();
         assert!(e.contains("spot 0") && e.contains("radius"), "{e}");
         assert!(!sample().to_json().contains("spots"), "none: not written");
-        // Automatic blemish settings and auto spots round-trip too.
-        p.images[0].blemishes = Some(crate::spot::AutoBlemishes {
-            size: 0.3,
-            moles: true,
-        });
-        p.images[0].spots[0].auto = true;
-        let json = p.to_json();
-        assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
-        let bad = json.replace("\"size\": 0.3", "\"size\": 3.0");
-        let e = Project::from_json(bad.as_bytes()).unwrap_err().to_string();
-        assert!(e.contains("blemish size"), "{e}");
         let pr = Preset::from_json(br#"{"version":4,"spots":[]}"#);
         assert!(pr.is_err(), "presets have no spots");
     }

@@ -12,11 +12,6 @@
 //! Positions, radii and offsets are in long-edge units (as brush strokes are),
 //! so spots render the same at any preview size. Spots belong to one photo:
 //! presets and copied settings never carry them.
-//!
-//! **Automatic blemish removal** ([`AutoBlemishes`]) finds spots on skin and
-//! adds them as ordinary heal spots marked [`Spot::auto`], so they render
-//! exactly like hand-placed ones; changing its settings replaces the auto
-//! spots and leaves the user's own alone.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,49 +54,6 @@ pub struct Spot {
     pub offset: [f32; 2],
     #[serde(default)]
     pub mode: SpotMode,
-    /// Placed by automatic blemish removal, which replaces these when its
-    /// settings change.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub auto: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-/// Automatic blemish removal's settings (#151), kept with the photo's edits
-/// so undo and reopening restore the slider with its spots.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutoBlemishes {
-    /// Largest spot removed, 0 (smallest) ..= 1 (largest).
-    pub size: f32,
-    /// Remove moles too (#12; they're identity, so off by default).
-    #[serde(default)]
-    pub moles: bool,
-}
-
-impl Default for AutoBlemishes {
-    fn default() -> Self {
-        Self {
-            size: 0.5,
-            moles: false,
-        }
-    }
-}
-
-impl AutoBlemishes {
-    /// Check the settings (done for every project read).
-    pub fn validate(&self) -> Result<(), SpotError> {
-        if self.size.is_finite() && (0.0..=1.0).contains(&self.size) {
-            Ok(())
-        } else {
-            Err(SpotError::Settings(format!(
-                "blemish size {} is outside [0, 1]",
-                self.size
-            )))
-        }
-    }
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -110,8 +62,6 @@ pub enum SpotError {
     TooMany(usize),
     #[error("spot {index}: {what}")]
     Bad { index: usize, what: String },
-    #[error("{0}")]
-    Settings(String),
 }
 
 impl Spot {
@@ -167,7 +117,6 @@ mod tests {
             radius: 0.01,
             offset: [0.03, 0.0],
             mode: SpotMode::Heal,
-            auto: false,
         }
     }
 

@@ -5,70 +5,76 @@
 //! In Clone mode a click copies from the point set with Alt-click. Dragging a
 //! spot moves it; the list deletes spots. Every action is one undo step.
 //!
-//! "Remove blemishes" finds spots on skin once per photo (`evita_effects::
-//! blemish`) and adds the ones its size slider and mole toggle choose as heal
-//! spots marked auto; moving the slider replaces them.
+//! The blemish brush (K) heals only the blemishes inside the stroke the user
+//! paints (`evita_effects::blemish`): each one it finds becomes an ordinary
+//! heal spot, so it can be moved or deleted like any other, and a stroke is
+//! one undo step. Its sensitivity and mole setting apply to the next stroke.
 
 use crate::edits::Edits;
 use crate::preview::Preview;
 use crate::view::View;
 use egui::{Color32, Painter, Pos2, Rect, Stroke as UiStroke, pos2};
 use evita_core::spot::MAX_SPOT_RADIUS;
-use evita_core::{AiSource, AutoBlemishes, ImageF32, Spot, SpotMode};
+use evita_core::{AiSource, ImageF32, Spot, SpotMode};
 use evita_effects::{blemish, heal};
 use evita_vision::Scene;
-use std::sync::Arc;
 
-/// Most spots automatic removal places on one photo.
-pub const MAX_AUTO: usize = 300;
-
-/// Detected blemish candidates for one photo's analysis.
-pub struct Detected {
-    /// The photo's index and the analysis they came from.
-    key: (usize, usize),
-    pub candidates: Vec<blemish::Candidate>,
+/// The blemish brush's settings.
+#[derive(Debug, Clone, Copy)]
+pub struct BlemishBrush {
+    /// 0 = only obvious spots, 1 = faint marks too.
+    pub sensitivity: f32,
+    /// Heal moles too (kept by default).
+    pub moles: bool,
 }
 
-/// The candidates for photo `index` with `scene`, detected on first use.
-pub fn detected<'a>(
-    cache: &'a mut Option<Detected>,
-    index: usize,
-    scene: &Arc<Scene>,
-    full: &ImageF32,
-) -> &'a Detected {
-    let key = (index, Arc::as_ptr(scene) as usize);
-    if cache.as_ref().is_none_or(|d| d.key != key) {
-        let masks = scene.masks();
-        let t = std::time::Instant::now();
-        let candidates = blemish::detect(full, &|f| masks.blemish_area(f));
-        let ms = t.elapsed().as_secs_f64() * 1e3;
-        log::info!(
-            "blemishes: {} candidates ({} moles) in {ms:.0} ms",
-            candidates.len(),
-            candidates.iter().filter(|c| c.mole).count()
-        );
-        *cache = Some(Detected { key, candidates });
+impl Default for BlemishBrush {
+    fn default() -> Self {
+        Self {
+            sensitivity: blemish::SENSITIVITY,
+            moles: false,
+        }
     }
-    cache.as_ref().expect("just set")
 }
 
-/// Heal spots for the candidates `b` chooses, with sources picked on the
-/// preview, clear of `keep` (the user's own spots) and of each other.
-pub fn auto_spots(
-    candidates: &[blemish::Candidate],
-    b: AutoBlemishes,
+/// Heal spots for the blemishes inside a stroke (`points` and `radius` in
+/// long-edge units) on the photo `full`, with sources picked on the preview,
+/// clear of `existing` spots and of each other. Spots already healed are
+/// skipped.
+pub fn blemish_spots(
+    full: &ImageF32,
     preview: &Preview,
-    keep: &[Spot],
+    scene: Option<&Scene>,
+    points: &[[f32; 2]],
+    radius: f32,
+    settings: BlemishBrush,
+    existing: &[Spot],
 ) -> Vec<Spot> {
+    let t = std::time::Instant::now();
+    let masks = scene.map(Scene::masks);
+    let skin = |f| masks.as_ref().and_then(|m| m.blemish_area(f));
+    let keep_out = |f| masks.as_ref().and_then(|m| m.blemish_keep_out(f));
+    let face = blemish::Face {
+        skin: &skin,
+        keep_out: &keep_out,
+    };
+    let stroke = blemish::Stroke { points, radius };
+    let found = blemish::find(full, stroke, &face, settings.sensitivity);
     let frame = preview.frame();
     let ai = preview.ai();
     let skin = ai
         .has(AiSource::Skin)
         .then(|| ai.raster(AiSource::Skin, frame))
         .flatten();
-    let mut placed: Vec<Spot> = keep.iter().filter(|s| !s.auto).copied().collect();
+    let mut placed: Vec<Spot> = existing.to_vec();
     let first = placed.len();
-    for c in blemish::select(candidates, b.size, b.moles).take(MAX_AUTO) {
+    for c in found.iter().filter(|c| settings.moles || !c.mole) {
+        let healed = existing
+            .iter()
+            .any(|s| (s.at[0] - c.at[0]).hypot(s.at[1] - c.at[1]) <= s.radius * 0.6);
+        if healed {
+            continue;
+        }
         let radius = c.radius.clamp(1e-4, MAX_SPOT_RADIUS);
         let offset = heal::pick_source(
             preview.proxy(),
@@ -83,10 +89,17 @@ pub fn auto_spots(
             radius,
             offset: offset.map(|v| v.clamp(-1.0, 1.0)),
             mode: SpotMode::Heal,
-            auto: true,
         });
     }
-    placed.split_off(first)
+    let out = placed.split_off(first);
+    log::info!(
+        "blemish brush: {} found ({} moles), {} healed in {:.0} ms",
+        found.len(),
+        found.iter().filter(|c| c.mole).count(),
+        out.len(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    out
 }
 
 /// What the heal tool does on the next click, and where Clone copies from.
@@ -98,7 +111,8 @@ pub struct HealTool {
     /// The spot being dragged.
     pub moving: Option<usize>,
     /// A hint for the panel (e.g. no clone source yet).
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
+    pub blemish: BlemishBrush,
 }
 
 /// The spot under `at` (long-edge units), topmost first.
@@ -121,7 +135,7 @@ pub fn new_spot(
     let offset = match tool.mode {
         SpotMode::Clone => {
             let Some(src) = tool.clone_source else {
-                tool.note = Some("Alt-click where Clone should copy from first.");
+                tool.note = Some("Alt-click where Clone should copy from first.".into());
                 return None;
             };
             [src[0] - at[0], src[1] - at[1]]
@@ -142,7 +156,6 @@ pub fn new_spot(
         radius,
         offset: offset.map(|v| v.clamp(-1.0, 1.0)),
         mode: tool.mode,
-        auto: false,
     })
 }
 
@@ -167,10 +180,10 @@ pub fn draw(
         let r = s.radius * long * view.zoom;
         let c = to_screen(s.at);
         let on = hovered == Some(i) || tool.moving == Some(i);
-        let col = match (on, s.auto) {
-            (true, _) => Color32::WHITE,
-            (false, false) => Color32::from_white_alpha(150),
-            (false, true) => Color32::from_white_alpha(70),
+        let col = if on {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(150)
         };
         ring(c, r, col, 1.0);
         if on {
@@ -199,45 +212,21 @@ pub fn draw(
 pub struct PanelOut {
     /// An undo step to record now.
     pub commit: Option<&'static str>,
-    /// One to record once the pointer is released (the size slider).
-    pub commit_on_release: Option<&'static str>,
-    /// New blemish settings: the caller places the auto spots.
-    pub blemishes: Option<Option<AutoBlemishes>>,
 }
 
-/// The Spots section of the side panel. `skin`: the photo has a face
-/// analysis to find blemishes on.
-pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, skin: bool) -> PanelOut {
+/// The Spots section of the side panel. `brush`: the blemish brush is the
+/// tool, so its settings show.
+pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, brush: bool) -> PanelOut {
     let mut out = PanelOut::default();
-    let mut b = e.blemishes();
-    let mut on = b.is_some();
-    ui.add_enabled_ui(skin, |ui| {
-        if ui
-            .checkbox(&mut on, "Remove blemishes (beta)")
-            .on_hover_text("Finds small dark or red spots on facial skin and heals them; eyes, brows, lips, nostrils and moles are left alone")
-            .on_disabled_hover_text("Needs a face: wait for the analysis to finish")
-            .changed()
-        {
-            b = on.then(AutoBlemishes::default);
-            out.blemishes = Some(b);
-            out.commit = Some(if on { "Remove blemishes" } else { "Remove blemishes off" });
-        }
-        if let Some(mut s) = b {
-            let r = ui.add(egui::Slider::new(&mut s.size, 0.0..=1.0).text("Blemish size"));
-            if r.changed() {
-                out.blemishes = Some(Some(s));
-                out.commit_on_release = Some("Blemish size");
-            }
-            if ui
-                .checkbox(&mut s.moles, "Remove moles too")
-                .on_hover_text("Moles are kept by default: they're part of what a face looks like")
-                .changed()
-            {
-                out.blemishes = Some(Some(s));
-                out.commit = Some("Remove moles");
-            }
-        }
-    });
+    if brush {
+        let b = &mut tool.blemish;
+        ui.add(egui::Slider::new(&mut b.sensitivity, 0.0..=1.0).text("Sensitivity"))
+            .on_hover_text(
+                "Low: only obvious spots. High: fainter marks too. Applies to the next stroke.",
+            );
+        ui.checkbox(&mut b.moles, "Remove moles too")
+            .on_hover_text("Moles are kept by default: they're part of what a face looks like");
+    }
     let commit = &mut out.commit;
     ui.horizontal(|ui| {
         ui.label("Spot mode:");
@@ -246,7 +235,7 @@ pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, skin: bool) 
         ui.selectable_value(&mut tool.mode, SpotMode::Clone, "Clone")
             .on_hover_text("Copies from the point you Alt-click, as it is: for hair across skin or edges next to an eye or lip");
     });
-    if let Some(n) = tool.note {
+    if let Some(n) = &tool.note {
         ui.label(egui::RichText::new(n).weak());
     }
     let n = e.spots().len();
@@ -264,8 +253,7 @@ pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, skin: bool) 
         .show(ui, |ui| {
             for (i, s) in e.spots().iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let kind = if s.auto { "Auto" } else { s.mode.label() };
-                    ui.label(format!("{kind} {}", i + 1));
+                    ui.label(format!("{} {}", s.mode.label(), i + 1));
                     if ui
                         .small_button("x")
                         .on_hover_text("Delete this spot")
@@ -294,7 +282,6 @@ mod tests {
             radius: r,
             offset: [0.0, 0.1],
             mode: SpotMode::Heal,
-            auto: false,
         };
         let spots = [s(0.5, 0.05), s(0.52, 0.05), s(0.9, 0.01)];
         assert_eq!(hit(&spots, [0.51, 0.5]), Some(1), "the later one is on top");

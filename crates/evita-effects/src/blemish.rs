@@ -1,23 +1,24 @@
-//! Automatic blemish detection (#151): small dark or red spots on skin.
+//! The blemish brush (#151): heal the small dark or red spots inside a
+//! stroke the user paints, and leave the skin between them alone.
 //!
-//! A classical detector, no model. The skin area (from face parsing, without
-//! eyes, brows, lips, mouth, hair, ears or nostrils) is box-downscaled so the
-//! skin is about [`WORK`] pixels across, whatever the photo's resolution.
-//! Then, at a few sizes relative to the skin, each pixel's centre is compared
-//! with the ring around it: darker (log brightness) or redder (log red/green)
-//! than the ring by more than the skin's own grain, with an even ring (no
-//! edge, wrinkle or hairline through it), an even centre (not a patch of
-//! stubble) and the ring all on skin. A spot
-//! among many like it (stubble, pores, freckles: texture, not blemishes)
-//! must stand well above its neighbours to count. Local maxima are merged
-//! across sizes, strongest first.
+//! A classical detector, no model. The photo is box-downscaled so the face's
+//! skin is about [`WORK`] pixels across, whatever the photo's resolution
+//! (without a face, half the photo's short side stands in for it). Then, at a
+//! few sizes relative to the skin, each pixel's centre is compared with the
+//! ring around it: darker (log brightness) or redder (log red/green) than the
+//! ring by more than the skin's own grain, with an even ring (no edge,
+//! wrinkle or hairline through it), an even centre (not a patch of stubble)
+//! and the ring clear of face parts (eyes, brows, lips, nostrils, hair; see
+//! `evita_vision::parsing::blemish_keep_out`). A spot among many like it
+//! (stubble, pores, freckles: texture, not blemishes) must stand well above
+//! its neighbours to count. Only spots centred inside the stroke are kept;
+//! local maxima are merged across sizes, strongest first.
 //!
-//! A spot much darker than its ring without being redder is marked a mole:
-//! moles are identity, so they're kept unless the user asks (#12).
-//!
-//! Detection gives [`Candidate`]s once per photo; the size slider and the
-//! mole toggle only choose among them ([`select`]), and the chosen ones
-//! become ordinary heal spots, so preview and export render the same.
+//! The user chooses where; [`threshold`] turns the sensitivity slider into
+//! how much a spot must stand out. A spot much darker than its ring without
+//! being redder is marked a mole: moles are identity, so the caller keeps
+//! them unless the user asks (#12). Each spot found becomes an ordinary heal
+//! spot, so preview and export render the same.
 
 use evita_core::ImageF32;
 use evita_core::mask::Frame;
@@ -26,20 +27,21 @@ use evita_core::mask::Frame;
 pub const WORK: f32 = 360.0;
 /// Spot sizes searched, as a share of the skin's size.
 const SCALES: [f32; 6] = [0.0042, 0.006, 0.0085, 0.012, 0.017, 0.024];
-/// The smallest and largest spot the size slider reaches (share of the skin).
-pub const SIZE_MIN: f32 = 0.0042;
-pub const SIZE_MAX: f32 = 0.025;
-/// Contrast (log units: 0.14 is about 13 %) a spot needs on clean skin.
-const THRESHOLD: f32 = 0.14;
+/// Contrast (log units) a spot needs at sensitivity 0 (only obvious spots,
+/// about 13 %) and at 1 (faint marks, about 3.5 %).
+const THRESHOLD_LOW: f32 = 0.14;
+const THRESHOLD_HIGH: f32 = 0.035;
+/// The sensitivity the brush starts at.
+pub const SENSITIVITY: f32 = 0.5;
 /// Darker than this (log units, about 30 %) and not redder: a mole.
 const MOLE_DARK: f32 = 0.3;
 /// A heal spot's radius over the detected one. The strongest response comes
 /// from a centre box inside the spot, about 0.65 of its radius, and heal is
-/// at full strength inside 0.6 of its own radius: this covers the spot and
-/// its halo.
-const COVER: f32 = 2.6;
-/// Spots stay this far inside the skin (share of its size): clear of lash
-/// lines, brow hairs and lip edges that parsing puts just outside.
+/// at full strength inside 0.6 of its own radius: this covers the spot, its
+/// halo and a spot a little bigger than the size it matched.
+const COVER: f32 = 3.2;
+/// Spots stay this far from face parts (share of the skin's size): clear of
+/// lash lines, brow hairs and lip edges that parsing puts just outside.
 const INSET: f32 = 0.02;
 /// Neighbourhood for the isolation test, in spot radii.
 const NEIGHBOURHOOD: f32 = 8.0;
@@ -49,85 +51,100 @@ const CROWD: usize = 3;
 const STAND_OUT: f32 = 2.0;
 /// Spots this weak (of the threshold) still count as neighbours.
 const WEAK: f32 = 0.6;
-/// At most this many candidates per photo.
-pub const MAX_CANDIDATES: usize = 400;
+/// At most this many spots per stroke.
+pub const MAX_SPOTS: usize = 200;
 
-/// One detected spot.
+/// One spot found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
     /// Centre, long-edge units.
     pub at: [f32; 2],
     /// Radius for a heal spot that covers it, long-edge units.
     pub radius: f32,
-    /// The spot's radius as a share of the skin's size (for the slider).
+    /// The spot's radius as a share of the skin's size.
     pub size: f32,
     /// How much it stands out (log units).
     pub contrast: f32,
     pub mole: bool,
 }
 
-/// The candidates the slider (0..=1) and the mole toggle keep, strongest
-/// first.
-pub fn select(c: &[Candidate], size: f32, moles: bool) -> impl Iterator<Item = &Candidate> {
-    // A hair over, so the smallest size searched is in at 0.
-    let limit = SIZE_MIN + (SIZE_MAX - SIZE_MIN) * size.clamp(0.0, 1.0) + 1e-6;
-    c.iter()
-        .filter(move |c| c.size <= limit && (moles || !c.mole))
+/// A brush stroke: its centre line and radius, long-edge units.
+#[derive(Debug, Clone, Copy)]
+pub struct Stroke<'a> {
+    pub points: &'a [[f32; 2]],
+    pub radius: f32,
 }
 
-/// Find spots in `img` (the whole photo) inside the area `area` gives for a
-/// frame (coverage 0..1, see `evita_vision::parsing::blemish_area`). Empty
-/// without skin.
-pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<Candidate> {
+/// What the face analysis tells the brush, for a frame (coverage 0..1);
+/// each gives `None` without a face.
+pub struct Face<'a> {
+    /// Facial skin (sets the spot sizes searched).
+    pub skin: &'a dyn Fn(Frame) -> Option<Vec<f32>>,
+    /// Where nothing is healed.
+    pub keep_out: &'a dyn Fn(Frame) -> Option<Vec<f32>>,
+}
+
+impl std::fmt::Debug for Face<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Face").finish_non_exhaustive()
+    }
+}
+
+impl Face<'_> {
+    /// No face analysis: sizes from the photo, nothing kept out.
+    pub const NONE: Face<'static> = Face {
+        skin: &|_| None,
+        keep_out: &|_| None,
+    };
+}
+
+/// The contrast a spot needs at `sensitivity` (0..=1): geometric between
+/// only obvious spots and faint marks.
+pub fn threshold(sensitivity: f32) -> f32 {
+    let s = sensitivity.clamp(0.0, 1.0);
+    THRESHOLD_LOW * (THRESHOLD_HIGH / THRESHOLD_LOW).powf(s)
+}
+
+/// The spots in `img` (the whole photo) centred inside `stroke`, strongest
+/// first. Moles are included, marked.
+pub fn find(img: &ImageF32, stroke: Stroke, face: &Face, sensitivity: f32) -> Vec<Candidate> {
     let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
+    if w == 0
+        || h == 0
+        || stroke.points.is_empty()
+        || !stroke.radius.is_finite()
+        || stroke.radius <= 0.0
+    {
         return Vec::new();
     }
     let long = w.max(h) as f32;
-    // Coarse pass: where the skin is and how big.
-    let cs = 256.0 / long;
-    let (cw, ch) = (
-        ((w as f32 * cs).ceil() as u32).max(1),
-        ((h as f32 * cs).ceil() as u32).max(1),
-    );
-    let Some(coarse) = area(Frame::whole(cw, ch)) else {
-        return Vec::new();
-    };
-    let mut n = 0usize;
-    let (mut bx0, mut by0, mut bx1, mut by1) = (u32::MAX, u32::MAX, 0, 0);
-    for y in 0..ch {
-        for x in 0..cw {
-            if coarse[(y * cw + x) as usize] > 0.5 {
-                n += 1;
-                bx0 = bx0.min(x);
-                by0 = by0.min(y);
-                bx1 = bx1.max(x + 1);
-                by1 = by1.max(y + 1);
-            }
-        }
-    }
-    if n < 64 {
-        return Vec::new();
-    }
-    let skin = (n as f32).sqrt() * (w as f32 / cw as f32);
+    let skin = skin_size(w, h, face);
     let k = ((skin / WORK).floor() as u32).max(1);
     let (ww, wh) = (w / k, h / k);
     if ww < 8 || wh < 8 {
         return Vec::new();
     }
     let s_work = skin / k as f32;
-    // Working-scale box around the skin, with room for the widest ring.
-    let to_work = ww as f32 / cw as f32;
+    // The stroke's box in working pixels, with room for the widest ring.
+    let to_work = long / k as f32;
     let inset = ((INSET * s_work).round() as u32).max(2);
-    let margin = (SCALES[SCALES.len() - 1] * s_work * 3.0).ceil() as i64 + 2 + i64::from(inset);
-    let clamp = |v: f32, m: i64, len: u32| ((v as i64) + m).clamp(0, i64::from(len)) as u32;
+    let margin = SCALES[SCALES.len() - 1] * s_work * 3.0 + 2.0 + inset as f32;
+    let rad = stroke.radius * to_work;
+    let (mut bx0, mut by0, mut bx1, mut by1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in stroke.points {
+        bx0 = bx0.min(p[0] * to_work - rad);
+        by0 = by0.min(p[1] * to_work - rad);
+        bx1 = bx1.max(p[0] * to_work + rad);
+        by1 = by1.max(p[1] * to_work + rad);
+    }
+    let clamp = |v: f32, len: u32| v.clamp(0.0, len as f32) as u32;
     let (x0, y0) = (
-        clamp(bx0 as f32 * to_work, -margin, ww),
-        clamp(by0 as f32 * to_work, -margin, wh),
+        clamp((bx0 - margin).floor(), ww),
+        clamp((by0 - margin).floor(), wh),
     );
     let (x1, y1) = (
-        clamp((bx1 as f32 * to_work).ceil(), margin, ww),
-        clamp((by1 as f32 * to_work).ceil(), margin, wh),
+        clamp((bx1 + margin).ceil(), ww),
+        clamp((by1 + margin).ceil(), wh),
     );
     let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
     if rw < 8 || rh < 8 {
@@ -141,9 +158,12 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
         w: rw,
         h: rh,
     };
-    let Some(cover) = area(frame) else {
-        return Vec::new();
+    // Where rings may lie, and where centres may be.
+    let allowed: Vec<f32> = match (face.keep_out)(frame) {
+        Some(out) => out.into_iter().map(|v| 1.0 - v.clamp(0.0, 1.0)).collect(),
+        None => vec![1.0; frame.len()],
     };
+    let inside = rasterize(stroke, to_work, frame);
     // Box-downscale the region: log brightness and log red/green.
     let (mut lum, mut red) = (vec![0.0f32; frame.len()], vec![0.0f32; frame.len()]);
     let inv = 1.0 / (k * k) as f32;
@@ -169,8 +189,9 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
         Integral::new(&lum, rw, rh),
         Integral::new(&sq, rw, rh),
         Integral::new(&red, rw, rh),
-        Integral::new(&cover, rw, rh),
+        Integral::new(&allowed, rw, rh),
     );
+    let need0 = threshold(sensitivity);
 
     // Each size: centre box vs the ring around it.
     let mut found: Vec<(u32, u32, f32, f32, f32, f32)> = Vec::new(); // x, y, r, score, dark, red
@@ -178,7 +199,7 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
         let r = rel * s_work;
         let hc = ((0.886 * r).round() as u32).max(1);
         let hs = ((2.4 * r).round() as u32).max(hc + 2);
-        // The box that must be all skin.
+        // The box that must be clear of face parts.
         let ha = hs.max(inset);
         if 2 * ha + 1 >= rw.min(rh) {
             continue;
@@ -212,7 +233,7 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
                 let rc = ir.sum(cx0, cy0, cx1, cy1);
                 let redc = (rc / cn - (ir.sum(sx0, sy0, sx1, sy1) - rc) / rn) as f32;
                 let s = dark.max(0.0) + 0.7 * redc.max(0.0);
-                let need = THRESHOLD + 3.0 * std / (2 * hc + 1) as f32;
+                let need = need0 + 3.0 * std / (2 * hc + 1) as f32;
                 if dark > -0.01
                     && s >= WEAK * need
                     && std <= 0.6 * s + 0.03
@@ -259,6 +280,9 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
             grid[((m.1 / cell) * gw + m.0 / cell) as usize].push(n);
         }
         for m in maxima.iter().filter(|m| m.5) {
+            if inside[(m.1 * rw + m.0) as usize] < 0.5 {
+                continue;
+            }
             let (gx, gy) = (m.0 / cell, m.1 / cell);
             let (mut count, mut sum) = (0usize, 0.0f32);
             for ny in gy.saturating_sub(1)..=(gy + 1).min(gh - 1) {
@@ -289,7 +313,7 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
         });
         if clear {
             kept.push(f);
-            if kept.len() == MAX_CANDIDATES {
+            if kept.len() == MAX_SPOTS {
                 break;
             }
         }
@@ -307,6 +331,65 @@ pub fn detect(img: &ImageF32, area: &dyn Fn(Frame) -> Option<Vec<f32>>) -> Vec<C
             mole: dark >= MOLE_DARK && redc <= 0.35 * dark,
         })
         .collect()
+}
+
+/// The face's skin size in photo pixels (square root of its area), from a
+/// coarse look at the skin; half the short side without a face.
+fn skin_size(w: u32, h: u32, face: &Face) -> f32 {
+    let fallback = 0.5 * w.min(h) as f32;
+    let cs = 256.0 / w.max(h) as f32;
+    let (cw, ch) = (
+        ((w as f32 * cs).ceil() as u32).max(1),
+        ((h as f32 * cs).ceil() as u32).max(1),
+    );
+    let Some(coarse) = (face.skin)(Frame::whole(cw, ch)) else {
+        return fallback;
+    };
+    let n = coarse.iter().filter(|&&v| v > 0.5).count();
+    if n < 64 {
+        return fallback;
+    }
+    (n as f32).sqrt() * (w as f32 / cw as f32)
+}
+
+/// The stroke's coverage (0 or 1) on `frame`; `scale` takes long-edge units
+/// to the frame's full size.
+fn rasterize(stroke: Stroke, scale: f32, frame: Frame) -> Vec<f32> {
+    let mut out = vec![0.0f32; frame.len()];
+    let r = stroke.radius * scale;
+    let pts: Vec<[f32; 2]> = stroke
+        .points
+        .iter()
+        .map(|p| {
+            [
+                p[0] * scale - frame.x0 as f32,
+                p[1] * scale - frame.y0 as f32,
+            ]
+        })
+        .collect();
+    let segs = pts.iter().zip(pts.iter().skip(1).chain(pts.last()));
+    for (a, b) in segs {
+        let lo = |u: f32, v: f32| (u.min(v) - r).floor().max(0.0) as u32;
+        let hi = |u: f32, v: f32, len: u32| ((u.max(v) + r).ceil().max(0.0) as u32).min(len);
+        let (xa, xb) = (lo(a[0], b[0]), hi(a[0], b[0], frame.w));
+        let (ya, yb) = (lo(a[1], b[1]), hi(a[1], b[1], frame.h));
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        for y in ya..yb {
+            for x in xa..xb {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let t = if len2 > 0.0 {
+                    (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if (px - a[0] - t * dx).hypot(py - a[1] - t * dy) <= r {
+                    out[(y * frame.w + x) as usize] = 1.0;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Summed-area table (f64, so long sums keep their precision).
@@ -360,7 +443,7 @@ mod tests {
     /// Stubble on the jaw (layout units).
     const STUBBLE: Patch = Patch([1000.0, 880.0, 1110.0, 970.0]);
 
-    struct Face {
+    struct Synth {
         img: ImageF32,
         /// Pixels per unit of the 1600×1200 layout.
         k: f32,
@@ -368,15 +451,18 @@ mod tests {
         holes: Vec<Disc>,
         oval: ([f32; 2], [f32; 2]),
         blemishes: Vec<Disc>,
+        /// A blemish only the default sensitivity finds, not the lowest.
+        faint: Disc,
         moles: Vec<Disc>,
     }
 
     /// A "face" on a 1600×1200 layout at `k` pixels per unit: a skin oval
     /// with grain and soft side light, dark eyes, brows, lips and nostrils
     /// (outside the area, as parsing leaves them out), six red blemishes and
-    /// two moles, and a patch of stubble (dense dark dots) on the jaw.
+    /// two moles, a faint red mark and a patch of stubble (dense dark dots)
+    /// on the jaw.
     /// `spots: false` leaves out the blemishes, moles, stubble and parts.
-    fn face(k: f32, spots: bool) -> Face {
+    fn face(k: f32, spots: bool) -> Synth {
         let (w, h) = ((1600.0 * k) as u32, (1200.0 * k) as u32);
         let oval = ([800.0, 600.0], [380.0, 500.0]);
         let holes = vec![
@@ -396,6 +482,7 @@ mod tests {
             ([980.0, 800.0], 11.0),
             ([620.0, 820.0], 8.0),
         ];
+        let faint = ([700.0, 580.0], 7.0);
         let moles = vec![([1040.0, 560.0], 8.0), ([560.0, 540.0], 10.0)];
         let mut img = ImageF32::new(w, h).unwrap();
         let disc = |(c, r): Disc, x: f32, y: f32| {
@@ -417,6 +504,8 @@ mod tests {
                             p[2] * (1.0 - 0.3 * t),
                         ];
                     }
+                    let t = disc(faint, fx, fy);
+                    p = [p[0], p[1] * (1.0 - 0.08 * t), p[2] * (1.0 - 0.08 * t)];
                     for &d in moles.iter().chain(&holes) {
                         let t = disc(d, fx, fy);
                         p = p.map(|v| v * (1.0 - 0.6 * t));
@@ -433,19 +522,22 @@ mod tests {
                 img.set(x, y, [p[0], p[1], p[2], 1.0]);
             }
         }
-        Face {
+        Synth {
             img,
             k,
             holes,
             oval,
             blemishes,
+            faint,
             moles,
         }
     }
 
-    /// The area as parsing would give it: the oval, without the parts and a
-    /// rim around them.
-    fn area(f: &Face) -> impl Fn(Frame) -> Option<Vec<f32>> + '_ {
+    /// A mask on a frame from a test in layout units.
+    fn mask<'a>(
+        f: &'a Synth,
+        test: impl Fn(f32, f32) -> bool + 'a,
+    ) -> impl Fn(Frame) -> Option<Vec<f32>> + 'a {
         move |fr: Frame| {
             // Frame pixels → layout units.
             let s = f.img.width() as f32 / fr.full_w as f32 / f.k;
@@ -454,34 +546,66 @@ mod tests {
                 for x in 0..fr.w {
                     let px = ((fr.x0 + x) as f32 + 0.5) * s;
                     let py = ((fr.y0 + y) as f32 + 0.5) * s;
-                    let (c, r) = f.oval;
-                    let inside = ((px - c[0]) / r[0]).powi(2) + ((py - c[1]) / r[1]).powi(2) < 1.0;
-                    let part = f
-                        .holes
-                        .iter()
-                        .any(|&(hc, hr)| (px - hc[0]).hypot(py - hc[1]) < hr + 4.0);
-                    out.push(if inside && !part { 1.0 } else { 0.0 });
+                    out.push(if test(px, py) { 1.0 } else { 0.0 });
                 }
             }
             Some(out)
         }
     }
 
+    /// Skin and keep-out as the face analysis would give them: the oval, and
+    /// the parts with a rim around them.
+    fn find_in(f: &Synth, stroke: Stroke, sensitivity: f32) -> Vec<Candidate> {
+        let (c, r) = f.oval;
+        let skin = mask(f, move |x, y| {
+            ((x - c[0]) / r[0]).powi(2) + ((y - c[1]) / r[1]).powi(2) < 1.0
+        });
+        let keep_out = mask(f, |x, y| {
+            f.holes
+                .iter()
+                .any(|&(hc, hr)| (x - hc[0]).hypot(y - hc[1]) < hr + 4.0)
+        });
+        let face = Face {
+            skin: &skin,
+            keep_out: &keep_out,
+        };
+        find(&f.img, stroke, &face, sensitivity)
+    }
+
+    /// A one-dab stroke at `c` with radius `r`, layout units.
+    fn dab(f: &Synth, c: [f32; 2], r: f32) -> ([[f32; 2]; 1], f32) {
+        let long = f.img.width().max(f.img.height()) as f32 / f.k;
+        ([[c[0] / long, c[1] / long]], r / long)
+    }
+
+    /// A stroke over the whole face.
+    fn whole_face(f: &Synth, sensitivity: f32) -> Vec<Candidate> {
+        let (p, r) = dab(f, f.oval.0, 520.0);
+        find_in(
+            f,
+            Stroke {
+                points: &p,
+                radius: r,
+            },
+            sensitivity,
+        )
+    }
+
     /// Candidate centre in layout units.
-    fn at(f: &Face, c: &Candidate) -> [f32; 2] {
+    fn at(f: &Synth, c: &Candidate) -> [f32; 2] {
         let long = f.img.width().max(f.img.height()) as f32 / f.k;
         [c.at[0] * long, c.at[1] * long]
     }
 
-    fn near(f: &Face, c: &Candidate, (d, r): Disc) -> bool {
+    fn near(f: &Synth, c: &Candidate, (d, r): Disc) -> bool {
         let p = at(f, c);
         (p[0] - d[0]).hypot(p[1] - d[1]) <= r.max(4.0)
     }
 
-    fn check(f: &Face) {
-        let found = detect(&f.img, &area(f));
-        let chosen: Vec<_> = select(&found, 1.0, false).collect();
-        for &b in &f.blemishes {
+    fn check(f: &Synth) {
+        let found = whole_face(f, SENSITIVITY);
+        let chosen: Vec<_> = found.iter().filter(|c| !c.mole).collect();
+        for &b in f.blemishes.iter().chain([&f.faint]) {
             assert!(
                 chosen.iter().any(|c| near(f, c, b)),
                 "blemish {b:?} not found: {found:?}"
@@ -490,16 +614,16 @@ mod tests {
         for &m in &f.moles {
             let c = found.iter().find(|c| near(f, c, m));
             assert!(c.is_some_and(|c| c.mole), "mole {m:?}: {c:?}");
-            assert!(
-                !chosen.iter().any(|c| near(f, c, m)),
-                "mole kept by default"
-            );
         }
         let long = f.img.width().max(f.img.height()) as f32 / f.k;
-        for c in &chosen {
+        for c in &found {
             let p = at(f, c);
             assert!(
-                f.blemishes.iter().any(|&b| near(f, c, b)),
+                f.blemishes
+                    .iter()
+                    .chain(&f.moles)
+                    .chain([&f.faint])
+                    .any(|&b| near(f, c, b)),
                 "false find at {p:?} (r {:.1}, contrast {:.3})",
                 c.radius * long,
                 c.contrast
@@ -526,9 +650,6 @@ mod tests {
             })
             .count();
         assert_eq!(stubble, 0, "spots found in the stubble");
-        // With moles on, the moles are chosen too.
-        let all = select(&found, 1.0, true).count();
-        assert_eq!(all, chosen.len() + f.moles.len());
     }
 
     #[test]
@@ -542,28 +663,92 @@ mod tests {
         check(&face(1.7, true));
     }
 
+    /// Only spots inside the stroke: a dab on one cheek heals that cheek.
     #[test]
-    fn the_size_slider_keeps_the_small_spots_first() {
+    fn only_what_the_stroke_covers() {
         let f = face(1.0, true);
-        let found = detect(&f.img, &area(&f));
-        let small: Vec<_> = select(&found, 0.0, false).collect();
-        let big = select(&found, 1.0, false).count();
-        assert!(
-            !small.is_empty() && small.len() < big,
-            "{} {big}",
-            small.len()
+        let ([p], r) = dab(&f, [610.0, 660.0], 60.0);
+        let found = find_in(
+            &f,
+            Stroke {
+                points: &[p],
+                radius: r,
+            },
+            SENSITIVITY,
         );
-        assert!(small.iter().all(|c| c.size <= SIZE_MIN + 1e-6));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(near(&f, &found[0], f.blemishes[0]));
+        // A stroke along the forehead finds the two there, nothing else.
+        let long = 1600.0;
+        let line = [[690.0 / long, 290.0 / long], [900.0 / long, 260.0 / long]];
+        let found = find_in(
+            &f,
+            Stroke {
+                points: &line,
+                radius: 40.0 / long,
+            },
+            SENSITIVITY,
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        // Painting over an eye heals nothing.
+        let ([p], r) = dab(&f, [660.0, 470.0], 45.0);
+        let found = find_in(
+            &f,
+            Stroke {
+                points: &[p],
+                radius: r,
+            },
+            1.0,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// Lower sensitivity leaves the faint mark; higher finds at least as much.
+    #[test]
+    fn sensitivity_chooses_how_faint() {
+        let f = face(1.0, true);
+        let low = whole_face(&f, 0.0);
+        assert!(!low.iter().any(|c| near(&f, c, f.faint)), "{low:?}");
+        for &b in &f.blemishes {
+            assert!(low.iter().any(|c| near(&f, c, b)), "{b:?} at 0");
+        }
+        let high = whole_face(&f, 1.0);
+        assert!(high.len() >= whole_face(&f, SENSITIVITY).len());
+        assert!(threshold(0.0) > threshold(SENSITIVITY));
+        assert!(threshold(SENSITIVITY) > threshold(1.0));
     }
 
     #[test]
-    fn no_skin_or_clean_skin_finds_nothing() {
+    fn clean_skin_or_no_stroke_finds_nothing() {
         let f = face(1.0, true);
-        assert!(detect(&f.img, &|_| None).is_empty());
-        assert!(detect(&f.img, &|fr: Frame| Some(vec![0.0; fr.len()])).is_empty());
+        let none = Stroke {
+            points: &[],
+            radius: 0.1,
+        };
+        assert!(find(&f.img, none, &Face::NONE, SENSITIVITY).is_empty());
         let clean = face(1.0, false);
-        let found = detect(&clean.img, &area(&clean));
+        let found = whole_face(&clean, SENSITIVITY);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// Without a face analysis the brush still works where it is painted.
+    #[test]
+    fn works_without_a_face() {
+        let f = face(1.0, true);
+        let ([p], r) = dab(&f, [990.0, 800.0], 60.0);
+        let found = find(
+            &f.img,
+            Stroke {
+                points: &[p],
+                radius: r,
+            },
+            &Face::NONE,
+            SENSITIVITY,
+        );
+        assert!(
+            found.iter().any(|c| near(&f, c, f.blemishes[4])),
+            "{found:?}"
+        );
     }
 
     /// Detection on a 24 MP photo:
@@ -573,9 +758,9 @@ mod tests {
     fn blemish_cost_24mp() {
         let f = face(3.54, true); // 5664×4248
         let t = std::time::Instant::now();
-        let found = detect(&f.img, &area(&f));
+        let found = whole_face(&f, SENSITIVITY);
         println!(
-            "blemish: detect on {}x{}: {:.0} ms, {} candidates",
+            "blemish: a whole-face stroke on {}x{}: {:.0} ms, {} spots",
             f.img.width(),
             f.img.height(),
             t.elapsed().as_secs_f64() * 1e3,

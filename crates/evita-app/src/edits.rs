@@ -6,8 +6,8 @@
 //! drag, one stroke or one layer action is one step in History.
 
 use evita_core::{
-    AiSource, AutoBlemishes, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Spot,
-    Stroke, spot::MAX_SPOTS,
+    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Spot, Stroke,
+    spot::MAX_SPOTS,
 };
 
 /// Effects the panels show, in render order within a target.
@@ -255,29 +255,19 @@ impl Edits {
         true
     }
 
+    /// Add spots, as many as there is room for; how many were added (live).
+    pub fn add_spots(&mut self, spots: impl IntoIterator<Item = Spot>) -> usize {
+        let room = MAX_SPOTS.saturating_sub(self.live.spots.len());
+        let before = self.live.spots.len();
+        self.live.spots.extend(spots.into_iter().take(room));
+        self.live.spots.len() - before
+    }
+
     /// Remove spot `i` (live).
     pub fn remove_spot(&mut self, i: usize) {
         if i < self.live.spots.len() {
             self.live.spots.remove(i);
         }
-    }
-
-    /// Automatic blemish removal's settings (live).
-    pub fn blemishes(&self) -> Option<AutoBlemishes> {
-        self.live.blemishes
-    }
-
-    /// Set automatic blemish removal (live): `auto` replaces the spots it
-    /// placed before; the user's own spots stay.
-    pub fn set_blemishes(&mut self, b: Option<AutoBlemishes>, auto: Vec<Spot>) {
-        self.live.spots.retain(|s| !s.auto);
-        let room = MAX_SPOTS.saturating_sub(self.live.spots.len());
-        self.live.spots.extend(
-            auto.into_iter()
-                .take(room)
-                .map(|s| Spot { auto: true, ..s }),
-        );
-        self.live.blemishes = b;
     }
 
     /// Remove every spot (live).
@@ -289,9 +279,6 @@ impl Edits {
     /// photo), keeping its source offset (live).
     pub fn move_spot(&mut self, i: usize, at: [f32; 2], max: [f32; 2]) {
         if let Some(s) = self.live.spots.get_mut(i) {
-            // Moved by hand: the user's now, kept when the blemish settings
-            // change.
-            s.auto = false;
             s.at = [at[0].clamp(0.0, max[0]), at[1].clamp(0.0, max[1])];
             // The source stays on the photo too.
             s.offset = [
@@ -416,41 +403,6 @@ mod tests {
         }
     }
 
-    /// #151: blemish settings replace only the auto spots, and undo brings
-    /// the settings back with them.
-    #[test]
-    fn blemish_settings_replace_only_the_auto_spots() {
-        use evita_core::{Spot, SpotMode};
-        let s = |x| Spot {
-            at: [x, 0.3],
-            radius: 0.01,
-            offset: [0.05, 0.0],
-            mode: SpotMode::Heal,
-            auto: false,
-        };
-        let mut e = Edits::default();
-        assert!(e.add_spot(s(0.2)));
-        e.commit("Heal spot");
-        let on = AutoBlemishes::default();
-        e.set_blemishes(Some(on), vec![s(0.4), s(0.5)]);
-        e.commit("Remove blemishes");
-        assert_eq!(e.spots().iter().filter(|s| s.auto).count(), 2);
-        let bigger = AutoBlemishes { size: 0.9, ..on };
-        e.set_blemishes(Some(bigger), vec![s(0.6), s(0.7), s(0.8)]);
-        e.commit("Blemish size");
-        assert_eq!(e.spots().len(), 4, "the hand-placed spot stays");
-        assert!(!e.spots()[0].auto);
-        // A moved auto spot becomes the user's.
-        e.move_spot(1, [0.65, 0.3], [1.0, 0.66]);
-        e.commit("Move spot");
-        e.set_blemishes(None, Vec::new());
-        e.commit("Remove blemishes off");
-        assert_eq!(e.spots().len(), 2);
-        assert!(e.undo() && e.undo() && e.undo());
-        assert_eq!(e.blemishes(), Some(on));
-        assert_eq!(e.spots().len(), 3);
-    }
-
     /// #151: each spot action is one undo step.
     #[test]
     fn spots_are_undoable_steps() {
@@ -460,7 +412,6 @@ mod tests {
             radius: 0.01,
             offset: [0.05, 0.0],
             mode: SpotMode::Heal,
-            auto: false,
         };
         let mut e = Edits::default();
         assert!(e.add_spot(s(0.2)));

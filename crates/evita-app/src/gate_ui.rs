@@ -1578,13 +1578,67 @@ fn on_parts(masks: &dyn evita_core::AiMasks, full: [u32; 2], at: [f32; 2]) -> f3
     .fold(0.0, f32::max)
 }
 
-/// Automatic blemish removal (#151): red spots planted on the public
-/// portrait's skin are found and healed, nothing lands on the eyes, brows,
-/// lips or mouth, preview matches export, the slider and undo work. With
-/// `EVITA_GATE_UI_PHOTOS`, aggregates over up to 20 of those photos too.
+/// A stroke over the whole face for the blemish brush: centre and radius in
+/// long-edge units, from the facial skin's box; `None` without a face.
+fn whole_face(masks: &evita_vision::VisionMasks, full: [u32; 2]) -> Option<([f32; 2], f32)> {
+    let long = full[0].max(full[1]) as f32;
+    let cs = 256.0 / long;
+    let (cw, ch) = ((full[0] as f32 * cs) as u32, (full[1] as f32 * cs) as u32);
+    let m = masks.blemish_area(evita_core::mask::Frame::whole(cw, ch))?;
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..ch {
+        for x in 0..cw {
+            if m[(y * cw + x) as usize] > 0.5 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    (x1 > x0).then(|| {
+        let c = [
+            (x0 + x1) as f32 / 2.0 / 256.0,
+            (y0 + y1) as f32 / 2.0 / 256.0,
+        ];
+        let r = ((x1 - x0) as f32).hypot((y1 - y0) as f32) / 2.0 / 256.0;
+        (c, r)
+    })
+}
+
+/// The blemish brush on the whole face of `full`, at `sensitivity`.
+fn brush_whole_face(
+    full: &ImageF32,
+    masks: &evita_vision::VisionMasks,
+    sensitivity: f32,
+) -> Vec<evita_effects::blemish::Candidate> {
+    use evita_effects::blemish;
+    let Some((c, r)) = whole_face(masks, [full.width(), full.height()]) else {
+        return Vec::new();
+    };
+    let skin = |f| masks.blemish_area(f);
+    let keep_out = |f| masks.blemish_keep_out(f);
+    let face = blemish::Face {
+        skin: &skin,
+        keep_out: &keep_out,
+    };
+    blemish::find(
+        full,
+        blemish::Stroke {
+            points: &[c],
+            radius: r,
+        },
+        &face,
+        sensitivity,
+    )
+}
+
+/// The blemish brush (#151): a stroke over each of four red spots planted on
+/// the public portrait's skin heals it and little else, a stroke across an
+/// eye heals nothing there even at full sensitivity, preview matches export,
+/// and undo takes back a stroke. With `EVITA_GATE_UI_PHOTOS`, aggregates of
+/// a whole-face stroke over up to 20 of those photos too.
 #[test]
 fn gate_ui_blemishes() {
     run("blemishes", |dir| {
+        use evita_effects::blemish::SENSITIVITY;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/cache/face-portrait-unsplash.jpg");
         if !fixture.is_file() {
@@ -1605,7 +1659,7 @@ fn gate_ui_blemishes() {
         let (w, hgt) = (full.width(), full.height());
         let long = w.max(hgt) as f32;
         let t = Instant::now();
-        let clean = evita_effects::blemish::detect(&full, &|f| masks.blemish_area(f));
+        let clean = brush_whole_face(&full, &masks, SENSITIVITY);
         let detect_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // Plant four red spots well inside the blemish area, apart from each
@@ -1695,22 +1749,32 @@ fn gate_ui_blemishes() {
         let canvas = h.state().probe.canvas.ok_or("no canvas")?;
         let centres = |h: &H| -> Vec<i32> {
             let (px, pw) = after_pixels(h);
-            let d = r * 0.4;
+            // Ring minus disc: how much darker the spot is than the skin
+            // around it, which is what shows. Means, because single pixels
+            // on shiny skin differ by more than a healed spot does; the ring
+            // is outside the heal spot.
+            let mean = |p: &[f32; 2], from: f32, to: f32| {
+                let n = 24i32;
+                let (mut sum, mut count) = (0, 0);
+                for dy in -n..=n {
+                    for dx in -n..=n {
+                        let (ox, oy) = (dx as f32 / n as f32 * to, dy as f32 / n as f32 * to);
+                        if !(from..=to).contains(&ox.hypot(oy)) {
+                            continue;
+                        }
+                        let s = h
+                            .state()
+                            .view
+                            .image_to_screen(canvas, pos2(p[0] + ox * r, p[1] + oy * r));
+                        sum += luma(pixel_at(h, &px, pw, s));
+                        count += 1;
+                    }
+                }
+                sum / count
+            };
             planted
                 .iter()
-                .map(|p| {
-                    [[0.0, 0.0], [d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d]]
-                        .iter()
-                        .map(|o| {
-                            let s = h
-                                .state()
-                                .view
-                                .image_to_screen(canvas, pos2(p[0] + o[0], p[1] + o[1]));
-                            luma(pixel_at(h, &px, pw, s))
-                        })
-                        .sum::<i32>()
-                        / 5
-                })
+                .map(|p| mean(p, 2.8, 3.6) - mean(p, 0.0, 1.0))
                 .collect()
         };
         let clean_px = centres(&h);
@@ -1723,115 +1787,136 @@ fn gate_ui_blemishes() {
         let scene = analysed(&mut h, 2, 300.0)?.ok_or("no analysis of the planted photo")?;
         let masks = scene.masks();
         wait(&mut h, "render", 30.0, |a| ready(a, 2))?;
-        let off = |h: &H| -> Vec<i32> {
-            centres(h)
-                .iter()
-                .zip(&clean_px)
-                .map(|(v, c)| c - v)
-                .collect()
-        };
-        let before = off(&h);
+        let before = centres(&h);
 
-        let toggle = "Remove blemishes (beta)";
-        h.get(by().label(toggle)).scroll_to_me();
-        settle(&mut h);
-        h.get(by().label(toggle)).click();
+        // A short stroke across each planted spot with the blemish brush.
+        h.key_press(Key::K);
+        h.state_mut().brush.size = 10.0 * r;
         h.step();
+        let screen = |h: &H, p: [f32; 2]| h.state().view.image_to_screen(canvas, pos2(p[0], p[1]));
+        let mut per_stroke = Vec::new();
+        for p in &planted {
+            let n0 = h.state().photos[2].edits.spots().len();
+            let (a, b) = (
+                screen(&h, [p[0] - 4.0 * r, p[1]]),
+                screen(&h, [p[0] + 4.0 * r, p[1]]),
+            );
+            drag(&mut h, a, b, 6, |_| Ok(()))?;
+            per_stroke.push(h.state().photos[2].edits.spots().len() - n0);
+        }
         wait(&mut h, "render the healed blemishes", 60.0, |a| ready(a, 2))?;
         let spots = h.state().photos[2].edits.spots().to_vec();
-        let auto: Vec<_> = spots.iter().filter(|s| s.auto).collect();
         for (i, p) in planted.iter().enumerate() {
-            let hit = auto.iter().any(|s| {
+            let hit = spots.iter().any(|s| {
                 (s.at[0] * long - p[0]).hypot(s.at[1] * long - p[1]) <= r + 0.3 * s.radius * long
             });
             check!(
                 hit,
-                "planted spot {i} not found ({} auto spots)",
-                auto.len()
+                "planted spot {i} not healed (strokes healed {per_stroke:?})"
             );
         }
-        let parts = auto
+        check!(
+            per_stroke.iter().all(|n| *n <= 3),
+            "a stroke over one spot healed {per_stroke:?}"
+        );
+        let parts = spots
             .iter()
             .filter(|s| on_parts(&masks, [w, hgt], s.at) > 0.1)
             .count();
-        check!(
-            parts == 0,
-            "{parts} auto spots on eyes, brows, lips or mouth"
-        );
-        // Darker than the clean photo there: by `before` planted, by
-        // `after` once healed (luma sums).
-        let after = off(&h);
+        check!(parts == 0, "{parts} spots on eyes, brows, lips or mouth");
+        // Darker than the skin around it: by `before` planted, by `after`
+        // once healed (luma sums).
+        let after = centres(&h);
         check!(
             before
                 .iter()
                 .zip(&after)
                 .all(|(b, a)| *b > 20 && a.abs() * 3 < *b),
-            "planted spots still show: {before:?} -> {after:?} (planted r {r:.1} px; spots there r {:?} px)",
+            "planted spots still show: {before:?} -> {after:?}, clean photo {clean_px:?} (planted r {r:.1} px; spots there [r, dx, dy, source dx, dy] {:?} px)",
             planted
                 .iter()
-                .map(|p| auto
+                .map(|p| spots
                     .iter()
                     .filter(|s| (s.at[0] * long - p[0]).hypot(s.at[1] * long - p[1]) <= 3.0 * r)
-                    .map(|s| (s.radius * long).round())
+                    .map(|s| [
+                        (s.radius * long).round(),
+                        (s.at[0] * long - p[0]).round(),
+                        (s.at[1] * long - p[1]).round(),
+                        (s.offset[0] * long).round(),
+                        (s.offset[1] * long).round()
+                    ])
                     .collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
         let (_, all) = preview_matches_export(&mut h, dir, &scene)?;
         check!(all < 0.5, "preview vs export {all:.2}/255");
 
-        // The size slider: smallest keeps fewer, largest more.
-        let count = |h: &H| {
-            h.state().photos[2]
-                .edits
-                .spots()
-                .iter()
-                .filter(|s| s.auto)
-                .count()
+        // Across an eye at full sensitivity: nothing healed on it.
+        let eye = {
+            use evita_core::AiMasks;
+            let cs = 256.0 / long;
+            let (cw, ch) = ((w as f32 * cs) as u32, (hgt as f32 * cs) as u32);
+            let m = masks
+                .raster(
+                    evita_core::AiSource::Eyes,
+                    evita_core::mask::Frame::whole(cw, ch),
+                )
+                .ok_or("no eyes on the portrait")?;
+            let pts: Vec<(u32, u32)> = (0..ch)
+                .flat_map(|y| (0..cw).map(move |x| (x, y)))
+                .filter(|&(x, y)| m[(y * cw + x) as usize] > 0.5)
+                .collect();
+            check!(!pts.is_empty(), "no eye pixels");
+            let mut xs: Vec<u32> = pts.iter().map(|p| p.0).collect();
+            xs.sort_unstable();
+            let mid = xs[xs.len() / 2];
+            let one: Vec<_> = pts.iter().filter(|p| p.0 < mid).collect();
+            let one = if one.is_empty() {
+                pts.iter().collect()
+            } else {
+                one
+            };
+            let n = one.len() as f32;
+            [
+                (one.iter().map(|p| p.0 as f32 + 0.5).sum::<f32>() / n) / cs,
+                (one.iter().map(|p| p.1 as f32 + 0.5).sum::<f32>() / n) / cs,
+            ]
         };
-        let mid = count(&h);
-        // The slider and its value box both carry the label.
-        h.query_all(by().role(Role::Slider).label("Blemish size"))
-            .next()
-            .ok_or("no Blemish size slider")?
-            .set_value_accesskit(0.0);
-        h.step();
-        let small = count(&h);
-        // The slider and its value box both carry the label.
-        h.query_all(by().role(Role::Slider).label("Blemish size"))
-            .next()
-            .ok_or("no Blemish size slider")?
-            .set_value_accesskit(1.0);
-        h.step();
-        let large = count(&h);
-        check!(
-            small <= mid && mid <= large,
-            "slider counts {small} / {mid} / {large}"
+        h.state_mut().heal.blemish.sensitivity = 1.0;
+        let n0 = h.state().photos[2].edits.spots().len();
+        let (a, b) = (
+            screen(&h, [eye[0] - 6.0 * r, eye[1]]),
+            screen(&h, [eye[0] + 6.0 * r, eye[1]]),
         );
-        h.step();
-        h.get(by().label(toggle)).click();
-        h.step();
+        drag(&mut h, a, b, 6, |_| Ok(()))?;
+        let eye_spots: Vec<_> = h.state().photos[2].edits.spots()[n0..].to_vec();
+        let on_eye = eye_spots
+            .iter()
+            .filter(|s| on_parts(&masks, [w, hgt], s.at) > 0.1)
+            .count();
         check!(
-            count(&h) == 0,
-            "turning it off left {} auto spots",
-            count(&h)
+            on_eye == 0,
+            "a stroke across an eye healed {on_eye} spots on parts"
+        );
+        // Undo takes back one stroke.
+        let before_undo = h.state().photos[2].edits.spots().len();
+        let (done, _) = history(h.state());
+        check!(
+            done.iter().filter(|d| *d == "Blemish brush").count() >= 4,
+            "history {done:?}"
         );
         h.state_mut().undo();
         h.step();
+        let undone = before_undo - h.state().photos[2].edits.spots().len();
         check!(
-            count(&h) == large,
-            "undo gave {} auto spots, not {large}",
-            count(&h)
-        );
-        let (done, _) = history(h.state());
-        check!(
-            done.iter().any(|d| d == "Blemish size")
-                && done.iter().any(|d| d == "Remove blemishes"),
-            "history {done:?}"
+            undone == eye_spots.len() || (eye_spots.is_empty() && undone == per_stroke[3]),
+            "undo took back {undone} spots"
         );
         let mut report = format!(
-            "public portrait: {} found on the clean photo in {detect_ms:.0} ms ({} moles); 4/4 planted found and healed (darker than the clean photo by {before:?} -> {after:?} luma), 0 on parts, preview vs export {all:.2}/255; slider {small}/{mid}/{large}, off + undo ok",
+            "public portrait: a whole-face stroke finds {} on the clean photo in {detect_ms:.0} ms ({} moles); 4/4 planted healed by a stroke each ({per_stroke:?} spots per stroke; darker than the skin around by {before:?} -> {after:?} luma, clean photo {clean_px:?}), 0 on parts, across an eye at full sensitivity {} spots and 0 on it, preview vs export {all:.2}/255, undo ok",
             clean.len(),
-            clean.iter().filter(|c| c.mole).count()
+            clean.iter().filter(|c| c.mole).count(),
+            eye_spots.len()
         );
 
         // Aggregates over the user's photos (local only; no names).
@@ -1840,6 +1925,7 @@ fn gate_ui_blemishes() {
             open(&mut h, vec![PathBuf::from(folder)])?;
             let total = h.state().photos.len();
             let (mut counts, mut ms, mut on, mut faces) = (Vec::new(), Vec::new(), 0usize, 0usize);
+            let (mut low, mut high) = (Vec::new(), Vec::new());
             for i in 0..total.min(20) {
                 h.state_mut().select(i);
                 if wait(&mut h, "open", 120.0, |a| ready(a, i)).is_err() {
@@ -1862,26 +1948,36 @@ fn gate_ui_blemishes() {
                     .full
                     .clone();
                 let t = Instant::now();
-                let c = evita_effects::blemish::detect(&full, &|f| masks.blemish_area(f));
+                let c = brush_whole_face(&full, &masks, SENSITIVITY);
                 ms.push(t.elapsed().as_secs_f64() * 1e3);
-                let chosen: Vec<_> = evita_effects::blemish::select(&c, 0.5, false).collect();
+                let chosen: Vec<_> = c.iter().filter(|c| !c.mole).collect();
                 let size = [full.width(), full.height()];
                 on += chosen
                     .iter()
                     .filter(|s| on_parts(&masks, size, s.at) > 0.1)
                     .count();
                 counts.push(chosen.len() as f64);
+                for (s, v) in [(0.0, &mut low), (1.0, &mut high)] {
+                    v.push(
+                        brush_whole_face(&full, &masks, s)
+                            .iter()
+                            .filter(|c| !c.mole)
+                            .count() as f64,
+                    );
+                }
             }
             check!(
                 on == 0,
-                "your photos: {on} default blemish spots on eyes, brows, lips or mouth"
+                "your photos: {on} whole-face blemish spots on eyes, brows, lips or mouth"
             );
             if !counts.is_empty() {
                 report += &format!(
-                    "; your photos: {faces} with a face of {} tried, spots at default size median {:.0} p95 {:.0}, 0 on parts, detect median {:.0} ms",
+                    "; your photos: {faces} with a face of {} tried; a whole-face stroke heals median {:.0} p95 {:.0} at the default sensitivity ({:.0} at 0, {:.0} at 1), 0 on parts, median {:.0} ms",
                     total.min(20),
                     median(&mut counts),
                     p95(&mut counts),
+                    median(&mut low),
+                    median(&mut high),
                     median(&mut ms)
                 );
             }

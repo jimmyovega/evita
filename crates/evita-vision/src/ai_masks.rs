@@ -1,12 +1,12 @@
 //! The photo's AI masks from scene analysis, for layer masks (#91): Skin and
-//! Face from face parsing (#103, #133), Subject and Background from the matte
-//! (#104).
+//! the face parts from face parsing (#103, #152), Subject and Background from
+//! the matte (#104).
 
 use crate::cache::Entry;
 use crate::face::FaceDetections;
 use crate::landmarks::FaceLandmarks;
 use crate::matte::{Matte, matte_mask, people_only};
-use crate::parsing::{FACE, FaceParsing, SKIN, kept_faces, region_mask};
+use crate::parsing::{FaceParsing, Region, SKIN, kept_faces, region_mask};
 use crate::pose::{Poses, VISIBLE};
 use evita_core::mask::Frame;
 use evita_core::{AiMasks, AiSource};
@@ -78,20 +78,19 @@ impl AiMasks for VisionMasks {
                 }
                 Some(m)
             }
-            AiSource::Skin | AiSource::Face => self.raster(source, frame),
+            _ => self.raster(source, frame),
         }
     }
 
     fn has(&self, source: AiSource) -> bool {
-        match source {
-            AiSource::Skin | AiSource::Face => self.parsing.as_ref().is_some_and(|p| {
+        if source.is_face_part() {
+            self.parsing.as_ref().is_some_and(|p| {
                 kept_faces(p, self.landmarks.as_ref(), self.min_presence)
                     .next()
                     .is_some()
-            }),
-            AiSource::Subject | AiSource::Background => {
-                self.matte.as_ref().is_some_and(|m| !m.planes.is_empty())
-            }
+            })
+        } else {
+            self.matte.as_ref().is_some_and(|m| !m.planes.is_empty())
         }
     }
 
@@ -100,13 +99,6 @@ impl AiMasks for VisionMasks {
             return None;
         }
         Some(match source {
-            AiSource::Skin | AiSource::Face => region_mask(
-                self.parsing.as_ref()?,
-                self.landmarks.as_ref(),
-                self.min_presence,
-                if source == AiSource::Skin { SKIN } else { FACE },
-                frame,
-            ),
             AiSource::Subject => matte_mask(self.matte.as_ref()?, frame),
             AiSource::Background => {
                 let mut m = matte_mask(self.matte.as_ref()?, frame);
@@ -115,7 +107,27 @@ impl AiMasks for VisionMasks {
                 }
                 m
             }
+            part => region_mask(
+                self.parsing.as_ref()?,
+                self.landmarks.as_ref(),
+                self.min_presence,
+                regions(part),
+                frame,
+            ),
         })
+    }
+}
+
+/// The parsing regions behind a face-part source (#152).
+pub fn regions(source: AiSource) -> &'static [Region] {
+    match source {
+        AiSource::Skin => SKIN,
+        AiSource::Brows => &[Region::Brows],
+        AiSource::Eyes => &[Region::Eyes],
+        AiSource::Lips => &[Region::Lips],
+        AiSource::Mouth => &[Region::Mouth],
+        AiSource::Hair => &[Region::Hair],
+        AiSource::Subject | AiSource::Background => &[],
     }
 }
 

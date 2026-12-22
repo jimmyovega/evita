@@ -286,7 +286,7 @@ impl Analysis {
         for a in ai_sources(ops) {
             let stage = match a {
                 AiSource::Subject | AiSource::Background => Stage::Matte,
-                AiSource::Skin | AiSource::Face => Stage::Parsing,
+                _ => Stage::Parsing,
             };
             if let Some((_, why)) = scene.failures.iter().find(|(s, _)| *s == stage) {
                 bail!("the {} mask needs {}: {why}", a.label(), stage.name());

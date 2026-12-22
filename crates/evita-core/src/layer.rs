@@ -105,27 +105,59 @@ impl Combine {
 }
 
 /// An AI mask, referenced by kind. Its pixels come from scene analysis
-/// (#83 subject/background, #103 skin, #133 face), computed per photo and
-/// cached.
+/// (#83 subject/background, #103 skin, #152 face parts), computed per photo
+/// and cached.
+///
+/// Skin and the face parts come from one label map per face (face parsing),
+/// so they never overlap: see [`AiSource::is_face_part`] for how adjacent
+/// ones combine. Files written before #152 may hold `"face"`, the whole face;
+/// it loads as [`LEGACY_FACE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiSource {
     Subject,
     Background,
-    /// Skin only: never eyes, brows or lips. Face and neck for now; body skin
-    /// with human parsing (#108).
+    /// Skin only: never eyes, brows or lips. Face, nose, ears and neck for
+    /// now; body skin with human parsing (#108).
     Skin,
-    /// The whole face (#133): skin, nose, brows, eyes, lips, mouth, ears. No
-    /// neck, hair, hat or clothes.
-    Face,
+    Brows,
+    Eyes,
+    Lips,
+    /// Inside of the mouth: teeth and tongue.
+    Mouth,
+    /// Hair within the crop around each face; whole-person hair is #108.
+    Hair,
 }
 
+/// What a `"face"` source in an older file becomes (#152): the old Face mask
+/// was these regions minus the neck, which Skin includes.
+pub const LEGACY_FACE: [AiSource; 5] = [
+    AiSource::Skin,
+    AiSource::Brows,
+    AiSource::Eyes,
+    AiSource::Lips,
+    AiSource::Mouth,
+];
+
 impl AiSource {
-    pub const ALL: [AiSource; 4] = [
+    pub const ALL: [AiSource; 8] = [
         AiSource::Subject,
         AiSource::Background,
-        AiSource::Face,
         AiSource::Skin,
+        AiSource::Brows,
+        AiSource::Eyes,
+        AiSource::Lips,
+        AiSource::Mouth,
+        AiSource::Hair,
+    ];
+
+    /// The face parts the editor groups in their own row (#152).
+    pub const FACE_PARTS: [AiSource; 5] = [
+        AiSource::Brows,
+        AiSource::Eyes,
+        AiSource::Lips,
+        AiSource::Mouth,
+        AiSource::Hair,
     ];
 
     pub fn label(self) -> &'static str {
@@ -133,8 +165,19 @@ impl AiSource {
             AiSource::Subject => "Subject",
             AiSource::Background => "Background",
             AiSource::Skin => "Skin",
-            AiSource::Face => "Face",
+            AiSource::Brows => "Brows",
+            AiSource::Eyes => "Eyes",
+            AiSource::Lips => "Lips",
+            AiSource::Mouth => "Mouth (teeth)",
+            AiSource::Hair => "Hair (near face)",
         }
+    }
+
+    /// Skin or a face part: a region of face parsing. These never overlap,
+    /// so adjacent ones with the same combine mode act as one source, their
+    /// union (see [`MaskSpec::combine_into`]).
+    pub fn is_face_part(self) -> bool {
+        !matches!(self, AiSource::Subject | AiSource::Background)
     }
 }
 
@@ -173,12 +216,84 @@ impl MaskItem {
 /// A layer's mask: sources combined in order from nothing, then inverted if
 /// asked. No sources selects nothing (everything when inverted).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, from = "file::MaskSpecFile")]
 pub struct MaskSpec {
     #[serde(default)]
     pub sources: Vec<MaskItem>,
     #[serde(default)]
     pub invert: bool,
+}
+
+/// A mask as files hold it: the current sources plus `"face"` from files
+/// written before #152, expanded on load.
+mod file {
+    use super::{AiSource, Combine, Edge, LEGACY_FACE, Mask, MaskItem, MaskSource, MaskSpec};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct MaskSpecFile {
+        #[serde(default)]
+        sources: Vec<ItemFile>,
+        #[serde(default)]
+        invert: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ItemFile {
+        #[serde(default)]
+        combine: Combine,
+        source: SourceFile,
+        #[serde(default)]
+        edge: Edge,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum SourceFile {
+        Brush(Mask),
+        Ai(AiFile),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AiFile {
+        Current(AiSource),
+        Legacy(Legacy),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Legacy {
+        Face,
+    }
+
+    impl From<MaskSpecFile> for MaskSpec {
+        fn from(f: MaskSpecFile) -> Self {
+            let mut sources = Vec::with_capacity(f.sources.len());
+            for i in f.sources {
+                let item = |source| MaskItem {
+                    combine: i.combine,
+                    source,
+                    edge: i.edge,
+                };
+                match i.source {
+                    SourceFile::Brush(m) => sources.push(item(MaskSource::Brush(m))),
+                    SourceFile::Ai(AiFile::Current(a)) => sources.push(item(MaskSource::Ai(a))),
+                    // Adjacent, same combine mode and edge: they act as one
+                    // source, the old Face mask plus the neck.
+                    SourceFile::Ai(AiFile::Legacy(Legacy::Face)) => {
+                        sources.extend(LEGACY_FACE.map(|a| item(MaskSource::Ai(a))));
+                    }
+                }
+            }
+            MaskSpec {
+                sources,
+                invert: f.invert,
+            }
+        }
+    }
 }
 
 /// Rasters of AI masks for the photo being rendered (from the analysis
@@ -398,10 +513,44 @@ impl MaskSpec {
     /// Combine per-source values into `out` (all the same length; a `None`
     /// source is empty). Works on any matching window of the rasters, e.g. a
     /// few rows while a stroke is painted.
+    ///
+    /// Adjacent face-part sources (Skin, Brows, Eyes, ...) with the same
+    /// combine mode and no edge filters act as one source, their union: the
+    /// parts come from one label map and never overlap, so their soft edges
+    /// sum to the coverage of the parts together. Combining them one by one
+    /// would leave a dip along every border (0.75 where two parts meet half
+    /// way), and intersecting them one by one would leave nothing.
     pub fn combine_into(&self, sources: &[Option<SourceRows<'_>>], out: &mut [f32]) {
         assert_eq!(sources.len(), self.sources.len(), "one raster per source");
         out.fill(0.0);
-        for (item, r) in self.sources.iter().zip(sources) {
+        let mut i = 0;
+        while i < self.sources.len() {
+            let run = self.part_run(i);
+            if run > 1 {
+                let combine = self.sources[i].combine;
+                let parts: Vec<&[f32]> = sources[i..i + run]
+                    .iter()
+                    .flatten()
+                    .map(|r| {
+                        assert_eq!(r.value.len(), out.len(), "source raster size");
+                        r.value
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    if combine == Combine::Intersect {
+                        out.fill(0.0);
+                    }
+                } else {
+                    for (k, m) in out.iter_mut().enumerate() {
+                        let u: f32 = parts.iter().map(|p| p[k].clamp(0.0, 1.0)).sum();
+                        *m = combine.apply(*m, u.min(1.0));
+                    }
+                }
+                i += run;
+                continue;
+            }
+            let (item, r) = (&self.sources[i], &sources[i]);
+            i += 1;
             match r {
                 // A brush adding: its strokes composite onto the mask so far.
                 Some(SourceRows {
@@ -430,6 +579,22 @@ impl MaskSpec {
                 *m = 1.0 - *m;
             }
         }
+    }
+
+    /// How many sources from `i` on combine as one face-part union (1 when
+    /// source `i` isn't a face part).
+    fn part_run(&self, i: usize) -> usize {
+        let is_part = |s: &MaskItem| {
+            matches!(s.source, MaskSource::Ai(a) if a.is_face_part()) && !s.edge.filters()
+        };
+        let first = &self.sources[i];
+        if !is_part(first) {
+            return 1;
+        }
+        1 + self.sources[i + 1..]
+            .iter()
+            .take_while(|s| is_part(s) && s.combine == first.combine)
+            .count()
     }
 
     /// The combined mask for the part of the image `frame` covers.
@@ -1065,6 +1230,148 @@ mod tests {
             r#"{"id":-1}"#,
         ] {
             assert!(serde_json::from_str::<Layer>(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+/// #152: face parts combine as one union, and old `"face"` sources expand.
+#[cfg(test)]
+mod face_part_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Planes(HashMap<AiSource, Vec<f32>>);
+
+    impl AiMasks for Planes {
+        fn has(&self, s: AiSource) -> bool {
+            self.0.contains_key(&s)
+        }
+        fn raster(&self, s: AiSource, _: Frame) -> Option<Vec<f32>> {
+            self.0.get(&s).cloned()
+        }
+    }
+
+    const W: u32 = 64;
+
+    /// Skin on the left, Eyes on the right, with a soft border (as a label
+    /// map's bilinear coverage has); Subject everywhere.
+    fn planes() -> Planes {
+        let ramp: Vec<f32> = (0..W).map(|x| (x as f32 + 0.5) / W as f32).collect();
+        Planes(HashMap::from([
+            (AiSource::Skin, ramp.iter().map(|r| 1.0 - r).collect()),
+            (AiSource::Eyes, ramp),
+            (AiSource::Subject, vec![1.0; W as usize]),
+        ]))
+    }
+
+    fn spec(items: &[(Combine, AiSource)]) -> MaskSpec {
+        MaskSpec {
+            sources: items
+                .iter()
+                .map(|&(c, a)| MaskItem::new(c, MaskSource::Ai(a)))
+                .collect(),
+            invert: false,
+        }
+    }
+
+    fn render(s: &MaskSpec) -> Vec<f32> {
+        s.rasterize_region(Frame::whole(W, 1), &planes())
+    }
+
+    #[test]
+    fn adjacent_parts_add_as_their_union_without_a_seam() {
+        use Combine::*;
+        let m = render(&spec(&[(Add, AiSource::Skin), (Add, AiSource::Eyes)]));
+        assert!(m.iter().all(|v| (v - 1.0).abs() < 1e-6), "{m:?}");
+        // Subtracted together they take the whole union away.
+        let m = render(&spec(&[
+            (Add, AiSource::Subject),
+            (Subtract, AiSource::Skin),
+            (Subtract, AiSource::Eyes),
+        ]));
+        assert!(m.iter().all(|v| v.abs() < 1e-6), "{m:?}");
+        // Intersected together they keep the union, not their overlap.
+        let m = render(&spec(&[
+            (Add, AiSource::Subject),
+            (Intersect, AiSource::Skin),
+            (Intersect, AiSource::Eyes),
+        ]));
+        assert!(m.iter().all(|v| (v - 1.0).abs() < 1e-6), "{m:?}");
+    }
+
+    #[test]
+    fn parts_with_another_mode_or_edge_filters_combine_one_by_one() {
+        use Combine::*;
+        let mid = W as usize / 2;
+        // Skin − Eyes: the eyes leave the mask.
+        let m = render(&spec(&[(Add, AiSource::Skin), (Subtract, AiSource::Eyes)]));
+        let p = planes();
+        let (sk, ey) = (&p.0[&AiSource::Skin], &p.0[&AiSource::Eyes]);
+        for x in 0..W as usize {
+            assert!((m[x] - sk[x] * (1.0 - ey[x])).abs() < 1e-6);
+        }
+        assert!(m[W as usize - 1] < 0.02, "eyes left out");
+        // An edge filter makes a part its own source again.
+        let mut s = spec(&[(Add, AiSource::Skin), (Add, AiSource::Eyes)]);
+        s.sources[1].edge.threshold = 0.01;
+        let m = render(&s);
+        assert!(m[mid] < 0.99, "combined one by one: {}", m[mid]);
+        // Subject isn't a face part.
+        assert_eq!(s.part_run(0), 1);
+        assert_eq!(
+            spec(&[(Add, AiSource::Subject), (Add, AiSource::Skin)]).part_run(0),
+            1
+        );
+    }
+
+    #[test]
+    fn a_missing_part_counts_as_empty() {
+        use Combine::*;
+        // Lips aren't in this photo: Skin + Lips is Skin.
+        let m = render(&spec(&[(Add, AiSource::Skin), (Add, AiSource::Lips)]));
+        let p = planes();
+        for (a, b) in m.iter().zip(&p.0[&AiSource::Skin]) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        // Intersecting with parts that are all missing clears the mask.
+        let m = render(&spec(&[
+            (Add, AiSource::Subject),
+            (Intersect, AiSource::Lips),
+            (Intersect, AiSource::Mouth),
+        ]));
+        assert!(m.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn legacy_face_loads_as_skin_and_parts_with_its_settings() {
+        let json = r#"{"sources":[
+            {"source":{"ai":"subject"}},
+            {"combine":"subtract","source":{"ai":"face"},"edge":{"feather":0.01}}
+        ],"invert":true}"#;
+        let m: MaskSpec = serde_json::from_str(json).unwrap();
+        assert!(m.invert);
+        assert_eq!(m.sources.len(), 6);
+        assert_eq!(m.sources[0].source, MaskSource::Ai(AiSource::Subject));
+        for (item, a) in m.sources[1..].iter().zip(LEGACY_FACE) {
+            assert_eq!(item.source, MaskSource::Ai(a));
+            assert_eq!(item.combine, Combine::Subtract);
+            assert_eq!(item.edge.feather, 0.01);
+        }
+        // Written back, it holds the parts, never "face".
+        let back = serde_json::to_string(&m).unwrap();
+        assert!(!back.contains("face"), "{back}");
+        assert_eq!(serde_json::from_str::<MaskSpec>(&back).unwrap(), m);
+    }
+
+    #[test]
+    fn unknown_sources_and_fields_are_still_refused() {
+        for bad in [
+            r#"{"sources":[{"source":{"ai":"nose"}}]}"#,
+            r#"{"sources":[{"source":{"ai":"face"},"extra":1}]}"#,
+            r#"{"sources":[],"extra":1}"#,
+            r#"{"sources":[{"source":{"pen":{}}}]}"#,
+        ] {
+            assert!(serde_json::from_str::<MaskSpec>(bad).is_err(), "{bad}");
         }
     }
 }

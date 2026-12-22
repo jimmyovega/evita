@@ -1315,6 +1315,46 @@ fn gate_ui_analysis_overlay() {
             set_exposure(&mut h, 0.5);
             wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
         }
+        // Face parts (#152): Face is gone; Skin + Eyes + Lips added from the
+        // buttons render in the export as in the preview.
+        let ai_parts = h
+            .state()
+            .current
+            .as_ref()
+            .is_some_and(|c| c.preview.ai().has(AiSource::Eyes));
+        if ai_parts {
+            first(&h, "Add mask").scroll_to_me();
+            settle(&mut h);
+            first(&h, "Add mask").click();
+            h.step();
+            let id = h.state().photos[0]
+                .edits
+                .selected_layer()
+                .ok_or("Add mask didn't select the new mask")?
+                .id;
+            check!(
+                h.query_all(by().label("+ Face")).count() == 0,
+                "+ Face is still offered"
+            );
+            for label in ["+ Skin", "+ Eyes", "+ Lips"] {
+                first(&h, label).scroll_to_me();
+                settle(&mut h);
+                first(&h, label).click();
+                h.step();
+            }
+            let n = h.state().photos[0].edits.layer(id).map_or(0, |l| {
+                l.mask
+                    .sources
+                    .iter()
+                    .filter(|s| matches!(s.source, evita_core::MaskSource::Ai(_)))
+                    .count()
+            });
+            check!(n == 3, "the part buttons added {n} AI sources, not 3");
+            set_exposure(&mut h, 0.7);
+            wait(&mut h, "render the face-part mask", 30.0, |a| ready(a, 0))?;
+            let (_, all) = preview_matches_export(&mut h, dir, &scene)?;
+            export_note += &format!("; face parts (Skin + Eyes + Lips) {all:.1}/255");
+        }
         // A slider ran no model: the same result object.
         check!(
             h.state().photos[0]

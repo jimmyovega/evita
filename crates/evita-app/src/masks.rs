@@ -9,7 +9,7 @@
 
 use crate::edits::{EXPOSURE, Edits, SKIN, Target};
 use evita_core::edge::{self, Edge};
-use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource};
+use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource, MaskSpec};
 
 /// What a panel did this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -41,24 +41,55 @@ pub fn ai_missing_reason(s: AiSource) -> &'static str {
         AiSource::Subject | AiSource::Background => {
             "Not computed yet: subject and background come from the matte in scene analysis (see Analysis below). Until then this source is empty."
         }
-        AiSource::Skin | AiSource::Face => {
-            "Not computed yet, or no face found: face and skin masks come from face parsing in scene analysis (see Analysis below). Until then this source is empty."
+        _ => {
+            "Not computed yet, or no face found: skin and face-part masks come from face parsing in scene analysis (see Analysis below). Until then this source is empty."
         }
     }
 }
 
-/// What an AI source covers (#133).
+/// What an AI source covers (#133, #152).
 pub fn ai_source_help(s: AiSource) -> &'static str {
     match s {
         AiSource::Subject => "The people in the photo, from the matte",
         AiSource::Background => "Everything but the people, from the matte",
-        AiSource::Face => {
-            "The whole face: skin, nose, brows, eyes, lips, mouth and ears. No neck, hair or clothes"
-        }
         AiSource::Skin => {
-            "Skin only, never eyes, brows or lips: face and neck for now; body skin comes with human parsing (#108)"
+            "Skin only, never eyes, brows or lips: face, nose, ears and neck for now; body skin comes with human parsing (#108)"
+        }
+        AiSource::Brows => "The eyebrows",
+        AiSource::Eyes => "The eyes: whites, irises and the lid line, not the skin around them",
+        AiSource::Lips => "The lips",
+        AiSource::Mouth => "Inside the mouth: teeth and tongue",
+        AiSource::Hair => {
+            "Hair within the crop around each face (twice the face box). Whole-person hair comes with human parsing (#108)"
         }
     }
+}
+
+/// The "+ source" buttons for `sources`; returns the one clicked.
+fn source_buttons(
+    ui: &mut egui::Ui,
+    mask: &MaskSpec,
+    ai: &dyn AiMasks,
+    sources: &[AiSource],
+) -> Option<AiSource> {
+    let mut clicked = None;
+    for &a in sources {
+        // One of each source per mask (#140): the row already there
+        // changes how it combines.
+        let present = mask.has_ai(a);
+        let r = ui.add_enabled(!present, egui::Button::new(format!("+ {}", a.label())));
+        let r = if present {
+            r.on_disabled_hover_text("Already in this mask")
+        } else if ai.has(a) {
+            r.on_hover_text(ai_source_help(a))
+        } else {
+            r.on_hover_text(ai_missing_reason(a))
+        };
+        if r.clicked() {
+            clicked = Some(a);
+        }
+    }
+    clicked
 }
 
 /// Layer list, layer actions and the selected layer's mask.
@@ -251,29 +282,28 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
         m.sources.remove(i);
         out.step("Mask sources");
     }
+    let mut add = None;
     ui.horizontal_wrapped(|ui| {
-        for a in AiSource::ALL {
-            // One of each source per mask (#140): the row already there
-            // changes how it combines.
-            let present = layer.mask.has_ai(a);
-            let r = ui.add_enabled(!present, egui::Button::new(format!("+ {}", a.label())));
-            let r = if present {
-                r.on_disabled_hover_text("Already in this mask")
-            } else if ai.has(a) {
-                r.on_hover_text(ai_source_help(a))
-            } else {
-                r.on_hover_text(ai_missing_reason(a))
-            };
-            if r.clicked() {
-                e.add_ai_source(id, a, Combine::Add);
-                out.step("Mask sources");
-            }
-        }
+        add = source_buttons(
+            ui,
+            &layer.mask,
+            ai,
+            &[AiSource::Subject, AiSource::Background, AiSource::Skin],
+        );
         if layer.mask.brush_index().is_none() && ui.button("+ Brush").clicked() {
             e.ensure_brush(id);
             out.step("Mask sources");
         }
     });
+    // Face parts (#152): regions of the same face parsing as Skin.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Face parts").weak());
+        add = add.or(source_buttons(ui, &layer.mask, ai, &AiSource::FACE_PARTS));
+    });
+    if let Some(a) = add {
+        e.add_ai_source(id, a, Combine::Add);
+        out.step("Mask sources");
+    }
     let mut invert = layer.mask.invert;
     if ui.checkbox(&mut invert, "Invert").changed()
         && let Some(m) = e.mask_mut(id)

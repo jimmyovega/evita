@@ -2,7 +2,8 @@
 //! a renderer that replays an edit list on the GPU (falling back to the CPU).
 //!
 //! Effects: `exposure`, `blur.box` (M1) and `skin.smooth` (M2: frequency
-//! separation with texture kept). A photo's edits are an [`EditStack`]: the
+//! separation with texture kept). A photo's healed and cloned spots (#151,
+//! [`heal`]) render first, on the CPU, before the ops. A photo's edits are an [`EditStack`]: the
 //! whole-image ops render first, then each visible layer in order (#91). Every
 //! op of a layer is limited by the layer's mask: `skin.smooth` uses it inside
 //! its blurs (so nothing outside the mask bleeds in), the others are blended
@@ -12,6 +13,8 @@
 //! image; [`RenderOptions::scale`] shrinks them for a preview proxy, so the
 //! proxy shows what the export will look like.
 #![forbid(unsafe_code)]
+
+pub mod heal;
 
 use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};
 use evita_gpu::{GpuContext, GpuError, GpuImage, GpuMask, Kernels, SkinParams, cpu, tile};
@@ -405,12 +408,14 @@ pub fn render_with(
     let edits = &*edits.for_render();
     let steps = steps(edits, opts.scale)?;
     let mut report = RenderReport::default();
-    if steps.is_empty() {
-        return Ok((img, report));
-    }
     let frame = opts
         .frame
         .unwrap_or_else(|| Frame::whole(img.width(), img.height()));
+    let mut img = img;
+    heal::apply(&mut img, &edits.spots, frame);
+    if steps.is_empty() {
+        return Ok((img, report));
+    }
     assert_eq!(
         (frame.w, frame.h),
         (img.width(), img.height()),
@@ -426,7 +431,6 @@ pub fn render_with(
             Err(e) => report.gpu_failure = Some(e.to_string()),
         }
     }
-    let mut img = img;
     for s in &steps {
         let m = s.layer.and_then(|l| rasters[l].as_deref());
         img = s.cpu(&img, m);
@@ -527,6 +531,7 @@ mod tests {
         EditStack {
             ops: ops.to_vec(),
             layers: Vec::new(),
+            spots: Vec::new(),
         }
     }
 
@@ -581,6 +586,7 @@ mod tests {
         let e = EditStack {
             ops: vec![],
             layers: vec![hidden],
+            spots: Vec::new(),
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -608,6 +614,7 @@ mod tests {
             let e = EditStack {
                 ops: vec![],
                 layers: vec![layer(1, half_mask(), &ops)],
+                spots: Vec::new(),
             };
             let msg = validate(&e).unwrap_err().to_string();
             assert!(msg.starts_with("layer \"L1\": op 1"), "{msg}");
@@ -636,6 +643,7 @@ mod tests {
                 half_mask(),
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
+            spots: Vec::new(),
         };
         let (out, _) = render(&e, img(), None).unwrap();
         let m = half_mask().rasterize(4, 3);
@@ -654,6 +662,7 @@ mod tests {
                 Mask::default(),
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
+            spots: Vec::new(),
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -691,10 +700,12 @@ mod tests {
         let both = EditStack {
             ops: vec![],
             layers: vec![a.clone(), b.clone()],
+            spots: Vec::new(),
         };
         let only = |l: &Layer| EditStack {
             ops: vec![],
             layers: vec![l.clone()],
+            spots: Vec::new(),
         };
         let base = pattern(w, h);
         let (out, _) = render(&both, base.clone(), None).unwrap();
@@ -742,6 +753,7 @@ mod tests {
                 dot(0.3, 0.4),
                 &[EditOp::new("skin.smooth").with("size", 6.0)],
             )],
+            spots: Vec::new(),
         };
         let (before, _) = render(&base_edits, pattern(w, h), None).unwrap();
         let mut added = base_edits.clone();
@@ -780,6 +792,40 @@ mod tests {
         assert!(full[1].halo() > quarter[1].halo());
     }
 
+    /// #151: spots render first, before the ops, in every render.
+    #[test]
+    fn spots_render_before_the_ops() {
+        use evita_core::{Spot, SpotMode};
+        let mut data = vec![0.5f32; 64 * 64 * 4];
+        for (i, v) in data.iter_mut().enumerate() {
+            if i % 4 == 3 {
+                *v = 1.0;
+            } else if (i / 4) % 64 < 8 {
+                *v = 0.1; // a dark band on the left: the clone source
+            }
+        }
+        let img = ImageF32::from_raw(64, 64, data).unwrap();
+        let spot = Spot {
+            at: [40.0 / 64.0, 32.0 / 64.0],
+            radius: 6.0 / 64.0,
+            offset: [-36.0 / 64.0, 0.0],
+            mode: SpotMode::Clone,
+        };
+        let mut edits = global(&[EditOp::new("exposure").with("ev", 1.0)]);
+        edits.spots = vec![spot];
+        let (out, _) = render(&edits, img.clone(), None).unwrap();
+        // Cloned from the band (0.1), then exposure doubles it.
+        assert!((out.get(40, 32)[0] - 0.2).abs() < 1e-5);
+        assert!((out.get(20, 32)[0] - 1.0).abs() < 1e-5, "elsewhere 0.5 x 2");
+        // With no ops the spots still render.
+        let only = EditStack {
+            spots: vec![spot],
+            ..Default::default()
+        };
+        let (out, _) = render(&only, img, None).unwrap();
+        assert!((out.get(40, 32)[0] - 0.1).abs() < 1e-5);
+    }
+
     #[test]
     fn rendering_a_crop_with_its_frame_matches_the_whole() {
         // Pixel-local effects with a mask: the crop must equal the same window.
@@ -798,6 +844,7 @@ mod tests {
         let e = EditStack {
             ops: vec![],
             layers: vec![layer(1, mask, &[EditOp::new("exposure").with("ev", -0.5)])],
+            spots: Vec::new(),
         };
         let (full, _) = render(&e, whole.clone(), None).unwrap();
         let (x0, y0, cw, ch) = (7u32, 5u32, 20u32, 18u32);

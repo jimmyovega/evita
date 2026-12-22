@@ -25,6 +25,7 @@
 
 use crate::edge::Edge;
 use crate::mask::{Frame, Mask, MaskError};
+use crate::spot::Spot;
 use crate::{EditOp, project::MAX_STRING};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -65,6 +66,8 @@ pub enum LayerError {
     BadEdge { id: u32 },
     #[error(transparent)]
     Mask(#[from] MaskError),
+    #[error(transparent)]
+    Spots(#[from] crate::spot::SpotError),
 }
 
 /// Identifies a layer within one photo's edits; stable across reorders.
@@ -665,11 +668,15 @@ pub struct EditStack {
     /// Local layers, applied in order after the global ops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
+    /// Healed and cloned spots (#151), rendered first, in order. They belong
+    /// to the photo: presets never hold them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<Spot>,
 }
 
 impl EditStack {
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.layers.is_empty()
+        self.ops.is_empty() && self.layers.is_empty() && self.spots.is_empty()
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {
@@ -698,7 +705,8 @@ impl EditStack {
 
     /// Check limits, ids and masks (done for every project and preset read).
     pub fn validate(&self) -> Result<(), LayerError> {
-        validate_layers(&self.layers)
+        validate_layers(&self.layers)?;
+        Ok(crate::spot::validate_spots(&self.spots)?)
     }
 }
 
@@ -760,6 +768,7 @@ impl EditStack {
                 .into_iter()
                 .chain(self.layers.iter().cloned())
                 .collect(),
+            spots: self.spots.clone(),
         })
     }
 }
@@ -1105,17 +1114,20 @@ mod tests {
         let plain = EditStack {
             ops: vec![exposure.clone()],
             layers: vec![user.clone()],
+            spots: Vec::new(),
         };
         assert!(matches!(plain.for_render(), Cow::Borrowed(_)));
         let everywhere = EditStack {
             ops: vec![exposure.clone(), skin.clone().with(EVERYWHERE, 1.0)],
             layers: Vec::new(),
+            spots: Vec::new(),
         };
         assert!(matches!(everywhere.for_render(), Cow::Borrowed(_)));
 
         let s = EditStack {
             ops: vec![exposure.clone(), skin.clone(), blur.clone()],
             layers: vec![user.clone()],
+            spots: Vec::new(),
         };
         let r = s.for_render();
         assert_eq!(r.ops, [exposure]);

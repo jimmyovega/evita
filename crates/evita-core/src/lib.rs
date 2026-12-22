@@ -10,6 +10,7 @@ pub mod image;
 pub mod layer;
 pub mod mask;
 pub mod project;
+pub mod spot;
 
 pub use edge::Edge;
 pub use edit::{EditGraph, EditOp, EffectId};
@@ -21,3 +22,4 @@ pub use layer::{
 };
 pub use mask::{Mask, Stroke};
 pub use project::{Autosave, Preset, Project, ProjectError, ProjectImage, Recovered};
+pub use spot::{Spot, SpotMode};

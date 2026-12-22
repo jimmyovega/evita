@@ -24,19 +24,26 @@ const OWN: &str = "big folder: your photos (aggregates only)";
 const FALLBACK: &str = "big folder: public fixtures (no private photos on this machine)";
 
 fn has_files(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .map(|mut it| it.any(|e| e.is_ok_and(|e| e.path().is_file())))
-        .unwrap_or(false)
+    !crate::photos::files(dir).is_empty()
 }
 
 /// Resolves `--photos`. The documented gate command names the private folder,
 /// which a machine may not have (it is git-ignored and never synced): then the
 /// public portraits from `cargo xtask fetch-fixtures` stand in, and the report
 /// header says so. Any other missing folder is an error (likely a typo).
+/// Photos in subfolders count: the editor opens one folder level, so they are
+/// gathered into a flat folder of links under `target/` first.
 fn photo_folder(root: &Path, arg: &str) -> Result<(PathBuf, &'static str)> {
     let given = Path::new(arg);
-    if has_files(given) {
-        return Ok((fs::canonicalize(given)?, OWN));
+    let found = crate::photos::files(given);
+    if !found.is_empty() {
+        let flat = found.iter().all(|p| p.parent() == Some(given));
+        if flat {
+            return Ok((fs::canonicalize(given)?, OWN));
+        }
+        let dir = root.join("target/gate-ui-photos");
+        crate::photos::flatten(&found, &dir).context("gathering the photos from subfolders")?;
+        return Ok((fs::canonicalize(&dir)?, OWN));
     }
     if given.ends_with(PRIVATE) {
         let cache = root.join(CACHE);
@@ -162,6 +169,25 @@ mod tests {
         let (dir, label) = photo_folder(&r, arg.to_str().unwrap()).unwrap();
         assert_eq!(dir, fs::canonicalize(&arg).unwrap());
         assert_eq!(label, OWN);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    /// Omarchy, 2026-12-21: private photos one folder down were ignored and
+    /// the public fixtures were measured instead.
+    #[test]
+    fn private_photos_in_subfolders_are_used() {
+        let r = root("nested");
+        fs::write(r.join(CACHE).join("a.jpg"), b"x").unwrap();
+        let arg = r.join(PRIVATE);
+        fs::create_dir_all(arg.join("shoot")).unwrap();
+        fs::write(arg.join("shoot/b.jpg"), b"x").unwrap();
+        let (dir, label) = photo_folder(&r, arg.to_str().unwrap()).unwrap();
+        assert_eq!(label, OWN);
+        assert_eq!(
+            dir,
+            fs::canonicalize(r.join("target/gate-ui-photos")).unwrap()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&r);
     }
 

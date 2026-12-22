@@ -23,6 +23,7 @@ mod gate_hyprland;
 mod gate_smoke;
 mod gate_ui;
 mod offline;
+mod photos;
 mod unsafe_policy;
 
 fn root() -> PathBuf {

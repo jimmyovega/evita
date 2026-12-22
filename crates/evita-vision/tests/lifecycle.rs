@@ -113,7 +113,14 @@ fn photo() -> ImageF32 {
     img
 }
 
+/// Process memory is per process, and the test harness runs tests on parallel
+/// threads: one test's loads showed up as the other's growth (Omarchy,
+/// 2026-12-21: "face on cpu: process grew 173 MB" while matte ran alongside;
+/// +0.0 MB run alone). One measurement at a time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn cycles<A: Analyzer>(what: &str, kind: BackendKind, analyzer: &A, model: &str) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let store = store();
     if store.load(model).is_err() {
         eprintln!("skipped: {model} not available");

@@ -195,20 +195,8 @@ fn build(root: &Path, webgpu: bool) -> Result<PathBuf> {
 fn inputs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for dir in ["tests/fixtures/cache", "tests/fixtures/private"] {
-        let Ok(rd) = fs::read_dir(root.join(dir)) else {
-            continue;
-        };
-        for e in rd {
-            let p = e?.path();
-            let hidden = p
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-            if p.is_file() && !hidden {
-                files.push(p);
-            }
-        }
+        files.extend(crate::photos::files(&root.join(dir)));
     }
-    files.sort();
     Ok(files)
 }
 

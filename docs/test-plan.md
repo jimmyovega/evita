@@ -43,13 +43,13 @@ Covers the seam between Evita and each model behind the `InferenceBackend` trait
 ### Model tolerances and where they are checked (#38–#40)
 Every threshold lives in `crates/evita-vision/tests/common/tolerance.rs`, so both machines and every backend use the same numbers.
 
-| Model | Metric | Orientation | Golden | GPU vs CPU | fp16 vs fp32 | fp16 verdict (Windows, 2026-12-18) |
-|---|---|---|---|---|---|---|
-| YuNet faces | box IoU / keypoint px | (8 orientations within 2 px) | IoU ≥ 0.99, ≤ 0.5 px | IoU ≥ 0.95, ≤ 2 px | IoU ≥ 0.95, ≤ 2 px | fp32 only: DirectML keypoints move 8.3 px (0.2 MB model) |
-| Face landmarks | NME | < 0.01 | < 0.005 | < 0.001 | < 0.005 | fp32 only: DirectML NME 0.012 (4 MB model) |
-| BiSeNet parsing | same-label pixels; skin IoU | skin IoU > 0.97 | label grid | mean > 0.995, worst > 0.98 | mean > 0.99, worst > 0.97 | **fp16 OK**: 0.9994 / 0.9981 on DirectML (50 → 25 MB) |
-| MODNet matte | alpha IoU / mean diff | > 0.97 / < 0.03 | > 0.98 / < 0.03 | > 0.99 / < 0.005 | > 0.99 / < 0.01 | **fp16 OK**: 0.9963 / 0.0016 on DirectML (24 → 12 MB) |
-| DWPose | error / person height | < 0.01 | < 0.005 | < 0.002 | < 0.005, same person count | fp32 only: on DirectML the person split changes on 1 of 29 photos |
+| Model | Metric | Orientation | Golden | GPU vs CPU | fp16 vs fp32 | fp16 verdict (Windows, 2026-12-18) | fp16 on Vega 10 WebGPU (2026-12-21) |
+|---|---|---|---|---|---|---|---|
+| YuNet faces | box IoU / keypoint px | (8 orientations within 2 px) | IoU ≥ 0.99, ≤ 0.5 px | IoU ≥ 0.95, ≤ 2 px | IoU ≥ 0.95, ≤ 2 px | fp32 only: DirectML keypoints move 8.3 px (0.2 MB model) | fp32 only: keypoints move 8.2 px, IoU 0.962 |
+| Face landmarks | NME | < 0.01 | < 0.005 | < 0.001 | < 0.005 | fp32 only: DirectML NME 0.012 (4 MB model) | fp32 only: NME 0.022 |
+| BiSeNet parsing | same-label pixels; skin IoU | skin IoU > 0.97 | label grid | mean > 0.995, worst > 0.98 | mean > 0.99, worst > 0.97 | **fp16 OK**: 0.9994 / 0.9981 on DirectML (50 → 25 MB) | **fp16 OK**: 0.9989 / 0.9961 |
+| MODNet matte | alpha IoU / mean diff | > 0.97 / < 0.03 | > 0.98 / < 0.03 | > 0.99 / < 0.005 | > 0.99 / < 0.01 | **fp16 OK**: 0.9963 / 0.0016 on DirectML (24 → 12 MB) | not measured: MODNet runs on the CPU under WebGPU (a wrong Conv in the EP, #157) |
+| DWPose | error / person height | < 0.01 | < 0.005 | < 0.002 | < 0.005, same person count | fp32 only: on DirectML the person split changes on 1 of 29 photos | fp32 only: same person counts, error 0.024 of height |
 
 How to run each check:
 - Contract, golden, orientation and edge inputs: `cargo test -p evita-vision` (skips without `cargo xtask fetch-models` / `fetch-fixtures`). The pipeline edge inputs are in `tests/scene_edges.rs`. Its 50 MP case is opt-in: `cargo test --release -p evita-vision --test scene_edges -- --ignored`.

@@ -343,6 +343,12 @@ fn fp16_matches_fp32() {
         return;
     };
     for kind in kinds() {
+        // fp32 is already wrong there (GPU_WRONG in runner.rs), so fp16 vs
+        // fp32 compares two wrong mattes (Vega 10, 2026-12-21: IoU 0.964).
+        if kind == BackendKind::WebGpu {
+            eprintln!("fp16 on webgpu: not measured; MODNet runs on the CPU there");
+            continue;
+        }
         let (Some(mut a), Some(mut b)) = (
             session(kind, MATTE_MODEL),
             session_in(&half.store, kind, MATTE_MODEL),

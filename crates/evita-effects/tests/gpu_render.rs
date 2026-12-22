@@ -84,6 +84,7 @@ fn edits() -> EditStack {
     EditStack {
         ops: vec![EditOp::new("exposure").with("ev", 0.3)],
         layers: vec![skin, bg],
+        spots: Vec::new(),
     }
 }
 

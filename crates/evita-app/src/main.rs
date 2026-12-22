@@ -16,6 +16,7 @@ mod photo;
 mod preview;
 mod privacy;
 mod proxy;
+mod spots;
 mod view;
 
 use evita_gpu::wgpu;

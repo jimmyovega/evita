@@ -7,7 +7,7 @@ use crate::{
     photo,
     photo::{Job, Loaded, Loader, OpenCache, Output, Photo, Status},
     preview::{MaskTint, Preview, Shared, TINT_OTHER, TINT_SELECTED},
-    privacy,
+    privacy, spots,
     view::View,
 };
 use egui::{
@@ -44,6 +44,8 @@ enum Tool {
     Hand,
     Brush,
     Eraser,
+    /// Spot heal / clone (#151).
+    Heal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +124,7 @@ pub struct EditorApp {
     tool: Tool,
     brush: Brush,
     painting: Option<Painting>,
+    heal: spots::HealTool,
     compare: Compare,
     split: f32,
     show_mask: bool,
@@ -221,6 +224,7 @@ impl EditorApp {
                 opacity: 1.0,
             },
             painting: None,
+            heal: spots::HealTool::default(),
             compare: Compare::Off,
             split: 0.5,
             show_mask: true,
@@ -589,6 +593,8 @@ impl EditorApp {
                         Some(Tool::Eraser)
                     } else if i.consume_key(Modifiers::NONE, Key::H) {
                         Some(Tool::Hand)
+                    } else if i.consume_key(Modifiers::NONE, Key::J) {
+                        Some(Tool::Heal)
                     } else {
                         None
                     },
@@ -798,6 +804,8 @@ impl EditorApp {
             ui.selectable_value(&mut self.tool, Tool::Brush, "Brush (B)");
             ui.selectable_value(&mut self.tool, Tool::Eraser, "Eraser (E)");
             ui.selectable_value(&mut self.tool, Tool::Hand, "Hand (H)");
+            ui.selectable_value(&mut self.tool, Tool::Heal, "Heal (J)")
+                .on_hover_text("Click a spot to heal it (brush size); Alt-click sets the Clone source; drag a spot to move it");
         });
         ui.add(
             egui::Slider::new(&mut self.brush.size, 2.0..=2000.0)
@@ -812,6 +820,13 @@ impl EditorApp {
             None => "Paints on: a new mask".to_owned(),
         };
         ui.label(egui::RichText::new(target).weak());
+
+        ui.add_space(8.0);
+        ui.heading("Spots");
+        if let Some(label) = spots::panel(ui, &mut self.photos[i].edits, &mut self.heal) {
+            commit = commit.or(Some(label));
+            changed = true;
+        }
 
         if let Some(label) = commit {
             self.photos[i].edits.commit(label);
@@ -1010,16 +1025,69 @@ impl EditorApp {
 
         // ---- painting ----
         let brushing = matches!(self.tool, Tool::Brush | Tool::Eraser) && !space;
+        let healing = self.tool == Tool::Heal && !space;
         let can_paint = brushing;
         let long = full.x.max(full.y);
-        let (pressed, down, released, pos) = ui.input(|i| {
+        let (pressed, down, released, pos, alt) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
                 i.pointer.interact_pos(),
+                i.modifiers.alt,
             )
         });
+        // ---- spots (#151) ----
+        let max = [full.x / long, full.y / long];
+        if healing
+            && pressed
+            && let Some(p) = pos.filter(|p| canvas.contains(*p) && resp.hovered())
+        {
+            let ip = self.view.screen_to_image(canvas, p);
+            let at = [
+                (ip.x / long).clamp(0.0, max[0]),
+                (ip.y / long).clamp(0.0, max[1]),
+            ];
+            let pi = cur.index;
+            if alt {
+                self.heal.clone_source = Some(at);
+                self.heal.mode = evita_core::SpotMode::Clone;
+                self.heal.note = None;
+            } else if let Some(i) = spots::hit(self.photos[pi].edits.spots(), at) {
+                self.heal.moving = Some(i);
+            } else if let Some(s) = spots::new_spot(
+                &mut self.heal,
+                &cur.preview,
+                self.photos[pi].edits.spots(),
+                at,
+                self.brush.size / 2.0 / long,
+            ) {
+                let label = match s.mode {
+                    evita_core::SpotMode::Heal => "Heal spot",
+                    evita_core::SpotMode::Clone => "Clone spot",
+                };
+                if self.photos[pi].edits.add_spot(s) {
+                    self.photos[pi].edits.commit(label);
+                    self.needs_render = true;
+                }
+            }
+            self.last_interaction = Instant::now();
+        }
+        if let Some(i) = self.heal.moving {
+            let pi = cur.index;
+            if down && let Some(p) = pos {
+                let ip = self.view.screen_to_image(canvas, p);
+                self.photos[pi]
+                    .edits
+                    .move_spot(i, [ip.x / long, ip.y / long], max);
+                self.needs_render = true;
+            }
+            if released || !down {
+                self.heal.moving = None;
+                self.photos[pi].edits.commit("Move spot");
+            }
+            self.last_interaction = Instant::now();
+        }
         if can_paint
             && pressed
             && self.painting.is_none()
@@ -1182,7 +1250,24 @@ impl EditorApp {
             }
             overlay::draw(&painter, &self.view, canvas, scene, &self.overlays);
         }
-        if brushing && let Some(hp) = hover.filter(|p| canvas.contains(*p)) {
+        if self.tool == Tool::Heal {
+            let at = hover
+                .filter(|p| canvas.contains(*p))
+                .map(|p| self.view.screen_to_image(canvas, p))
+                .map(|ip| [ip.x / long, ip.y / long]);
+            spots::draw(
+                &painter,
+                &self.view,
+                canvas,
+                long,
+                self.photos[cur.index].edits.spots(),
+                &self.heal,
+                at,
+            );
+        }
+        if (brushing || healing)
+            && let Some(hp) = hover.filter(|p| canvas.contains(*p))
+        {
             let r = self.brush.size / 2.0 * self.view.zoom;
             let col = Color32::WHITE;
             painter.circle_stroke(hp, r, UiStroke::new(1.5, Color32::BLACK));

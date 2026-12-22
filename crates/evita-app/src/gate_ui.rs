@@ -1386,3 +1386,152 @@ fn gate_ui_analysis_overlay() {
         ))
     });
 }
+
+/// Press and release at `p` (a click on the canvas).
+fn click(h: &mut H, p: Pos2) {
+    h.hover_at(p);
+    h.step();
+    h.drag_at(p);
+    h.step();
+    h.drop_at(p);
+    h.step();
+}
+
+/// Spot heal and clone (#151): heal three planted blemishes with the Heal
+/// tool, check they're gone from the preview and that the export matches it,
+/// clone one more, move one, undo and redo, and save and reload the spots.
+#[test]
+fn gate_ui_heal_spots() {
+    run("heal", |dir| {
+        use evita_core::SpotMode;
+        let (w, hgt) = (1600u32, 1067u32);
+        let mut img = synthetic(w, hgt, 7);
+        let (cx, cy) = (w as f32 * 0.5, hgt as f32 * 0.45);
+        let planted = [(cx - 70.0, cy), (cx + 60.0, cy + 30.0), (cx, cy - 80.0)];
+        for &(px, py) in &planted {
+            for y in (py - 8.0) as u32..(py + 8.0) as u32 {
+                for x in (px - 8.0) as u32..(px + 8.0) as u32 {
+                    if (x as f32 + 0.5 - px).hypot(y as f32 + 0.5 - py) < 6.0 {
+                        let mut p = img.get(x, y);
+                        for c in &mut p[..3] {
+                            *c *= 0.4;
+                        }
+                        img.set(x, y, p);
+                    }
+                }
+            }
+        }
+        let path = dir.join("spots.jpg");
+        write_jpeg(&path, &img, false);
+        let mut h = harness();
+        open(&mut h, vec![path])?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        h.key_press(Key::J);
+        h.state_mut().brush.size = 30.0;
+        h.step();
+        let screen = |h: &H, x: f32, y: f32| h.state().view.image_to_screen(canvas, pos2(x, y));
+        // How much darker each planted spot is than the skin 25 px away
+        // (5x5 means, so the grain averages out).
+        let contrast = |h: &H| -> Vec<i32> {
+            let (px, pw) = after_pixels(h);
+            let mean = |x: f32, y: f32| {
+                let mut sum = 0;
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let p = screen(h, x + dx as f32, y + dy as f32);
+                        sum += luma(pixel_at(h, &px, pw, p));
+                    }
+                }
+                sum / 25
+            };
+            planted
+                .iter()
+                .map(|&(x, y)| {
+                    let around: i32 = [(25.0, 0.0), (-25.0, 0.0), (0.0, 25.0), (0.0, -25.0)]
+                        .iter()
+                        .map(|(dx, dy)| mean(x + dx, y + dy))
+                        .sum::<i32>()
+                        / 4;
+                    around - mean(x, y)
+                })
+                .collect()
+        };
+        let before = contrast(&h);
+        check!(
+            before.iter().all(|d| *d > 60),
+            "planted spots don't show: {before:?}"
+        );
+        for &(x, y) in &planted {
+            let p = screen(&h, x, y);
+            click(&mut h, p);
+        }
+        wait(&mut h, "render the healed spots", 30.0, |a| ready(a, 0))?;
+        let n = h.state().photos[0].edits.spots().len();
+        check!(n == 3, "three clicks made {n} spots");
+        let after = contrast(&h);
+        check!(
+            after.iter().all(|d| d.abs() < 25),
+            "spots still show after healing: {after:?} (before {before:?})"
+        );
+        let (_, all) = preview_matches_export(&mut h, dir, &evita_vision::Scene::default())?;
+        check!(all < 0.5, "preview vs export {all:.2}/255");
+
+        // Clone from a set source, then move that spot.
+        {
+            let a = h.state_mut();
+            let long = w.max(hgt) as f32;
+            a.heal.mode = SpotMode::Clone;
+            a.heal.clone_source = Some([(cx + 120.0) / long, cy / long]);
+        }
+        let p = screen(&h, cx - 120.0, cy + 60.0);
+        click(&mut h, p);
+        let q = screen(&h, cx - 120.0, cy + 100.0);
+        drag(&mut h, p, q, 4, |_| Ok(()))?;
+        let spots = h.state().photos[0].edits.spots().to_vec();
+        check!(
+            spots.len() == 4 && spots[3].mode == SpotMode::Clone,
+            "clone spot missing: {spots:?}"
+        );
+        let long = w.max(hgt) as f32;
+        let moved = (spots[3].at[1] * long - (cy + 100.0)).abs();
+        check!(
+            moved < 2.0,
+            "the clone spot didn't move with the drag ({moved:.1} px off)"
+        );
+        let (done, _) = history(h.state());
+        let count = |l: &str| done.iter().filter(|d| *d == l).count();
+        check!(
+            count("Heal spot") == 3 && count("Clone spot") == 1 && count("Move spot") == 1,
+            "history {done:?}"
+        );
+
+        // Undo the move and the clone, redo the clone.
+        h.state_mut().undo();
+        h.state_mut().undo();
+        h.step();
+        let n = h.state().photos[0].edits.spots().len();
+        check!(n == 3, "undo left {n} spots");
+        h.state_mut().redo();
+        h.step();
+        let n = h.state().photos[0].edits.spots().len();
+        check!(n == 4, "redo left {n} spots");
+
+        // Saved and read back (#137 restores edits through the project
+        // format).
+        let stack = h.state().photos[0].edits.committed().clone();
+        let p = evita_core::Project {
+            images: vec![evita_core::ProjectImage::new("spots.jpg", stack.clone())],
+            ..Default::default()
+        };
+        let back =
+            evita_core::Project::from_json(p.to_json().as_bytes()).map_err(|e| e.to_string())?;
+        check!(
+            back.images[0].edits().spots == stack.spots,
+            "spots changed through the project file"
+        );
+        wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        Ok(format!(
+            "3 planted spots healed by click (contrast {before:?} -> {after:?} luma), preview vs export {all:.2}/255; clone + move, undo/redo and project round trip ok"
+        ))
+    });
+}

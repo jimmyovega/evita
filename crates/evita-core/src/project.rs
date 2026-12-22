@@ -28,12 +28,14 @@
 //!   Mouth with its combine mode and edge settings ([`crate::LEGACY_FACE`]);
 //!   it renders as before except that it now takes in the neck. A version
 //!   bump so that older builds say "update Evita" instead of a field error.
+//!   Also new in 4: a photo's healed and cloned spots (#151).
 //!
 //! Files are always written as the current version.
 
 use crate::edit::{EditOp, EffectId};
 use crate::layer::{EditStack, Layer, LayerId, MaskSpec};
 use crate::mask::Mask;
+use crate::spot::{Spot, validate_spots};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::{
@@ -112,6 +114,9 @@ pub struct ProjectImage {
     /// Local adjustment layers, after the whole-image ops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
+    /// Healed and cloned spots (#151).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<Spot>,
 }
 
 impl ProjectImage {
@@ -120,6 +125,7 @@ impl ProjectImage {
             source: source.into(),
             ops: edits.ops,
             layers: edits.layers,
+            spots: edits.spots,
         }
     }
 
@@ -128,6 +134,7 @@ impl ProjectImage {
         EditStack {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
+            spots: self.spots.clone(),
         }
     }
 }
@@ -178,6 +185,7 @@ impl Preset {
         EditStack {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
+            spots: Vec::new(),
         }
     }
 
@@ -243,6 +251,7 @@ impl Project {
         for img in &p.images {
             check_str("project", &img.source)?;
             check_edits("project", &img.ops, &img.layers)?;
+            validate_spots(&img.spots).map_err(|e| ProjectError::Layers(e.into(), "project"))?;
         }
         // One of each AI source per mask (#140), for files written before.
         for img in &mut p.images {
@@ -662,6 +671,7 @@ mod tests {
                 source: "shoot/a.jpg".into(),
                 ops: vec![EditOp::new("exposure").with("ev", 0.5)],
                 layers: Vec::new(),
+                spots: Vec::new(),
             }],
         }
     }
@@ -802,6 +812,30 @@ mod tests {
         let back = Project::from_json(cur.to_json().as_bytes()).unwrap();
         assert_eq!(back, cur);
         assert!(crate::layer::smooths_detected_skin(&back.images[0].ops[0]));
+    }
+
+    /// #151: spots round-trip with their photo; bad ones are refused; presets
+    /// never hold them.
+    #[test]
+    fn spots_round_trip_and_are_checked() {
+        use crate::spot::{Spot, SpotMode};
+        let mut p = sample();
+        p.images[0].spots = vec![Spot {
+            at: [0.3, 0.2],
+            radius: 0.01,
+            offset: [0.0, 0.04],
+            mode: SpotMode::Clone,
+        }];
+        let json = p.to_json();
+        assert!(json.contains("\"spots\""), "{json}");
+        assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
+        assert_eq!(p.images[0].edits().spots, p.images[0].spots);
+        let bad = json.replace("0.01", "0.9");
+        let e = Project::from_json(bad.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("spot 0") && e.contains("radius"), "{e}");
+        assert!(!sample().to_json().contains("spots"), "none: not written");
+        let pr = Preset::from_json(br#"{"version":4,"spots":[]}"#);
+        assert!(pr.is_err(), "presets have no spots");
     }
 
     /// #152: face-part sources round-trip; a version 3 file's Face source

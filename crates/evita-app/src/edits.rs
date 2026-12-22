@@ -6,7 +6,8 @@
 //! drag, one stroke or one layer action is one step in History.
 
 use evita_core::{
-    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Stroke,
+    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Spot, Stroke,
+    spot::MAX_SPOTS,
 };
 
 /// Effects the panels show, in render order within a target.
@@ -240,6 +241,45 @@ impl Edits {
     }
 
     /// Add an AI source (by reference) to a layer's mask.
+    /// The photo's healed and cloned spots (#151), live.
+    pub fn spots(&self) -> &[Spot] {
+        &self.live.spots
+    }
+
+    /// Add a spot (live; the caller commits). `false` at the limit.
+    pub fn add_spot(&mut self, s: Spot) -> bool {
+        if self.live.spots.len() >= MAX_SPOTS {
+            return false;
+        }
+        self.live.spots.push(s);
+        true
+    }
+
+    /// Remove spot `i` (live).
+    pub fn remove_spot(&mut self, i: usize) {
+        if i < self.live.spots.len() {
+            self.live.spots.remove(i);
+        }
+    }
+
+    /// Remove every spot (live).
+    pub fn clear_spots(&mut self) {
+        self.live.spots.clear();
+    }
+
+    /// Move spot `i`'s centre to `at` (long-edge units, clamped to the
+    /// photo), keeping its source offset (live).
+    pub fn move_spot(&mut self, i: usize, at: [f32; 2], max: [f32; 2]) {
+        if let Some(s) = self.live.spots.get_mut(i) {
+            s.at = [at[0].clamp(0.0, max[0]), at[1].clamp(0.0, max[1])];
+            // The source stays on the photo too.
+            s.offset = [
+                s.offset[0].clamp(-s.at[0], max[0] - s.at[0]),
+                s.offset[1].clamp(-s.at[1], max[1] - s.at[1]),
+            ];
+        }
+    }
+
     pub fn add_ai_source(&mut self, id: LayerId, source: AiSource, combine: Combine) {
         if let Some(m) = self.mask_mut(id)
             && m.sources.len() < evita_core::layer::MAX_MASK_SOURCES
@@ -353,6 +393,39 @@ mod tests {
             opacity: 1.0,
             points: vec![[0.5, 0.5]],
         }
+    }
+
+    /// #151: each spot action is one undo step.
+    #[test]
+    fn spots_are_undoable_steps() {
+        use evita_core::{Spot, SpotMode};
+        let s = |x| Spot {
+            at: [x, 0.3],
+            radius: 0.01,
+            offset: [0.05, 0.0],
+            mode: SpotMode::Heal,
+        };
+        let mut e = Edits::default();
+        assert!(e.add_spot(s(0.2)));
+        e.commit("Heal spot");
+        assert!(e.add_spot(s(0.4)));
+        e.commit("Heal spot");
+        e.move_spot(0, [0.9, 2.0], [1.0, 0.66]);
+        e.commit("Move spot");
+        assert_eq!(e.spots()[0].at, [0.9, 0.66], "clamped to the photo");
+        assert!(
+            e.spots()[0].at[0] + e.spots()[0].offset[0] <= 1.0,
+            "source too"
+        );
+        e.remove_spot(1);
+        e.commit("Delete spot");
+        assert_eq!(e.spots().len(), 1);
+        assert!(e.undo() && e.undo());
+        assert_eq!(e.spots().len(), 2);
+        assert_eq!(e.spots()[0].at, [0.2, 0.3]);
+        assert!(e.redo());
+        assert_eq!(e.spots()[0].at, [0.9, 0.66]);
+        assert_eq!(e.committed().spots, e.spots());
     }
 
     #[test]

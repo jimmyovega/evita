@@ -14,10 +14,10 @@
 use crate::proxy;
 use evita_core::{
     AiMasks, EditOp, EditStack, ImageF32, Layer, LayerId, MaskSource, MaskSpec, NoAiMasks,
-    SourceRaster, SourceRows, Stroke,
+    SourceRaster, SourceRows, Spot, Stroke,
     mask::{Frame, PixelRect, StrokeRaster, composite, composite_keep},
 };
-use evita_effects::{Gpu, Step, layer_rasters, steps};
+use evita_effects::{Gpu, Step, heal, layer_rasters, steps};
 use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, Overlay, wgpu};
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
@@ -263,6 +263,10 @@ pub struct Preview {
     pub full: [u32; 2],
     /// Proxy pixels per full-size pixel.
     pub scale: f32,
+    /// The proxy as decoded, and on the GPU with the spots in `healed`
+    /// rendered (#151): spots render first, so they change the source.
+    proxy: ImageF32,
+    healed: Vec<Spot>,
     src: GpuImage,
     pub before: DisplayTex,
     pub after: DisplayTex,
@@ -310,6 +314,8 @@ impl Preview {
             w,
             h,
             full,
+            proxy: proxy.clone(),
+            healed: Vec::new(),
             src,
             before,
             after,
@@ -341,8 +347,27 @@ impl Preview {
         &self.sh
     }
 
-    fn frame(&self) -> Frame {
+    pub fn frame(&self) -> Frame {
         Frame::whole(self.w, self.h)
+    }
+
+    /// The proxy as decoded, without spots (for choosing heal sources).
+    pub fn proxy(&self) -> &ImageF32 {
+        &self.proxy
+    }
+
+    /// Render `spots` into the source if they changed; every stage then
+    /// renders again.
+    fn sync_spots(&mut self, spots: &[Spot]) {
+        if self.healed == spots {
+            return;
+        }
+        let mut img = self.proxy.clone();
+        heal::apply(&mut img, spots, self.frame());
+        self.src = self.sh.kernels.upload(&self.sh.ctx, &img);
+        self.healed = spots.to_vec();
+        self.last_stages.clear();
+        self.checkpoint = None;
     }
 
     /// The AI mask sources this preview renders with.
@@ -426,6 +451,7 @@ impl Preview {
         let t = Instant::now();
         let edits = &*edits.for_render();
         let steps = steps(edits, self.scale).map_err(|e| e.to_string())?;
+        self.sync_spots(&edits.spots);
         let live_layer = self.live.as_ref().map(|l| l.layer);
         for l in &edits.layers {
             // A live stroke keeps writing into its cached GPU mask; don't
@@ -611,8 +637,10 @@ impl Preview {
         let t = Instant::now();
         let edits = &*edits.for_render();
         let steps = steps(edits, scale).map_err(|e| e.to_string())?;
-        let halo_full = (steps.iter().map(|s| s.halo()).sum::<u32>() as f32 / scale).ceil();
         let (fw, fh) = (full.width() as f32, full.height() as f32);
+        // Context for the ops' blurs, and for spots whose source lies outside.
+        let halo_full = (steps.iter().map(|s| s.halo()).sum::<u32>() as f32 / scale).ceil()
+            + (heal::reach(&edits.spots) * fw.max(fh)).ceil();
         let input = region.expand(halo_full).intersect(egui::Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(fw, fh),
@@ -645,6 +673,8 @@ impl Preview {
             w: cw,
             h: ch,
         };
+        let mut crop = crop;
+        heal::apply(&mut crop, &edits.spots, frame);
         let sh = Arc::clone(&self.sh);
         let (k, ctx) = (&sh.kernels, &sh.ctx);
         let src = k.upload(ctx, &crop);

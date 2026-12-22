@@ -145,7 +145,9 @@ impl Region {
 /// brows or lips. Body skin comes later from human parsing (#108).
 pub const SKIN: &[Region] = &[Region::FaceSkin, Region::Nose, Region::Ears, Region::Neck];
 
-/// The whole face (#133): no neck, hair, hat, clothes or accessories.
+/// The whole face (#133): no neck, hair, hat, clothes or accessories. The
+/// editor's Face source was this until #152 replaced it with face parts; kept
+/// to check that old projects still render the same.
 pub const FACE: &[Region] = &[
     Region::FaceSkin,
     Region::Nose,
@@ -705,44 +707,76 @@ mod tests {
         assert_eq!(lm.confident(0.5).count(), 0, "but its mesh isn't shown");
     }
 
-    /// #133: Face is the whole face and nothing else; Skin never takes eyes,
-    /// brows or lips.
+    /// #133, #152: Skin never takes eyes, brows or lips, and each face-part
+    /// source is exactly its region.
     #[test]
-    fn face_and_skin_cover_exactly_their_regions() {
-        assert_eq!(
-            FACE,
-            [
-                Region::FaceSkin,
-                Region::Nose,
-                Region::Brows,
-                Region::Eyes,
-                Region::Ears,
-                Region::Mouth,
-                Region::Lips
-            ]
-        );
-        for r in [Region::Neck, Region::Hair, Region::Clothes, Region::Hat] {
-            assert!(!FACE.contains(&r), "{r:?} is not face");
-        }
+    fn skin_and_face_parts_cover_exactly_their_regions() {
+        use crate::ai_masks::regions;
         for r in [Region::Eyes, Region::Brows, Region::Lips, Region::Mouth] {
             assert!(!SKIN.contains(&r), "{r:?} is not skin");
         }
-        // On a label map: left half neck (14), right half eye (4).
+        // Stripes across the crop: skin, brows, eyes, nose, mouth, lips, neck,
+        // hair, clothes; 512 / 9 crop pixels each.
+        const LABELS: [u8; 9] = [1, 2, 4, 10, 11, 12, 14, 17, 16];
         let f = face(500.0, 400.0, 200.0);
-        let p = parsed(1000, 800, &[(f, &|x, _| if x < 256 { 14 } else { 4 })]);
+        let p = parsed(1000, 800, &[(f, &|x, _| LABELS[x * 9 / 512])]);
         let masks = VisionMasks {
             parsing: Some(p),
             ..Default::default()
         };
         let frame = Frame::whole(1000, 800);
-        let whole = masks.raster(AiSource::Face, frame).unwrap();
-        let skin = masks.raster(AiSource::Skin, frame).unwrap();
-        let (neck, eye) = (400 * 1000 + 420, 400 * 1000 + 580);
-        assert!(
-            whole[neck] < 0.01 && whole[eye] > 0.99,
-            "face: eye, not neck"
+        // Image x at the middle of stripe i (the crop spans 300..700).
+        let at =
+            |m: &[f32], i: u32| m[400 * 1000 + (300.0 + (i as f32 + 0.5) * 400.0 / 9.0) as usize];
+        for a in AiSource::ALL.into_iter().filter(|a| a.is_face_part()) {
+            assert!(masks.has(a), "{a:?}");
+            let m = masks.raster(a, frame).unwrap();
+            for (i, &label) in LABELS.iter().enumerate() {
+                let inside = regions(a).iter().any(|r| r.classes().contains(&label));
+                let v = at(&m, i as u32);
+                assert!(
+                    if inside { v > 0.99 } else { v < 0.01 },
+                    "{a:?} at label {label}: {v}"
+                );
+            }
+        }
+    }
+
+    /// #152: a project's old Face source (now Skin + Brows + Eyes + Lips +
+    /// Mouth) renders as the old Face mask plus the neck, with no seam
+    /// where the parts meet.
+    #[test]
+    fn legacy_face_renders_as_the_old_face_mask_plus_the_neck() {
+        let f = face(500.0, 400.0, 200.0);
+        // Soft-edged blobs of every class, so parts meet everywhere.
+        let p = parsed(
+            1000,
+            800,
+            &[(f, &|x, y| ((x / 23 + y / 31 * 3) % 19) as u8)],
         );
-        assert!(skin[neck] > 0.99 && skin[eye] < 0.01, "skin: neck, not eye");
+        let masks = VisionMasks {
+            parsing: Some(p.clone()),
+            ..Default::default()
+        };
+        let frame = Frame::whole(1000, 800);
+        let spec: evita_core::MaskSpec =
+            serde_json::from_str(r#"{"sources":[{"source":{"ai":"face"}}]}"#).unwrap();
+        let got = spec.rasterize_region(frame, &masks);
+        let mut with_neck = FACE.to_vec();
+        with_neck.push(Region::Neck);
+        let want = region_mask(&p, None, 0.0, &with_neck, frame);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "worst {worst}");
+        // Apart from the neck it is the old mask.
+        let old = region_mask(&p, None, 0.0, FACE, frame);
+        let neck = region_mask(&p, None, 0.0, &[Region::Neck], frame);
+        for ((g, o), n) in got.iter().zip(&old).zip(&neck) {
+            assert!((g - o - n).abs() < 1e-4);
+        }
     }
 
     #[test]

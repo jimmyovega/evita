@@ -15,8 +15,8 @@ pub use edge::Edge;
 pub use edit::{EditGraph, EditOp, EffectId};
 pub use image::ImageF32;
 pub use layer::{
-    AiMasks, AiSource, BUILT_IN_LAYER_IDS, Combine, EVERYWHERE, EditStack, Layer, LayerId,
-    MaskItem, MaskSource, MaskSpec, NoAiMasks, SKIN_SMOOTH, SourceRaster, SourceRows,
+    AiMasks, AiSource, BUILT_IN_LAYER_IDS, Combine, EVERYWHERE, EditStack, LEGACY_FACE, Layer,
+    LayerId, MaskItem, MaskSource, MaskSpec, NoAiMasks, SKIN_SMOOTH, SourceRaster, SourceRows,
     smooths_detected_skin,
 };
 pub use mask::{Mask, Stroke};

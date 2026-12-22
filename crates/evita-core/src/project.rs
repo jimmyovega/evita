@@ -23,6 +23,11 @@
 //!   smoothing applies to detected skin unless its `everywhere` parameter is 1.
 //!   Older files are migrated on load: their whole-image skin smoothing
 //!   gets `everywhere` = 1, so it renders as it did.
+//! - **4** (M4, #152): face-part AI sources (brows, eyes, lips, mouth, hair)
+//!   replace Face. A `"face"` source loads as Skin + Brows + Eyes + Lips +
+//!   Mouth with its combine mode and edge settings ([`crate::LEGACY_FACE`]);
+//!   it renders as before except that it now takes in the neck. A version
+//!   bump so that older builds say "update Evita" instead of a field error.
 //!
 //! Files are always written as the current version.
 
@@ -38,9 +43,9 @@ use std::{
 use thiserror::Error;
 
 /// The project-file version this build writes and reads.
-pub const PROJECT_VERSION: u32 = 3;
+pub const PROJECT_VERSION: u32 = 4;
 /// The preset-file version this build writes and reads.
-pub const PRESET_VERSION: u32 = 3;
+pub const PRESET_VERSION: u32 = 4;
 /// The oldest project and preset version this build still reads (migrated).
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -710,7 +715,10 @@ mod tests {
         assert!(p.images[1].ops.is_empty() && p.images[1].layers.is_empty());
         // Saved as the current version, and reads back identically.
         let json = p.to_json();
-        assert!(json.contains("\"version\": 3"), "{json}");
+        assert!(
+            json.contains(&format!("\"version\": {PROJECT_VERSION}")),
+            "{json}"
+        );
         assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
     }
 
@@ -796,17 +804,46 @@ mod tests {
         assert!(crate::layer::smooths_detected_skin(&back.images[0].ops[0]));
     }
 
-    /// #133: the Face source round-trips.
+    /// #152: face-part sources round-trip; a version 3 file's Face source
+    /// loads as Skin + parts, and the file is then current.
     #[test]
-    fn face_source_round_trips() {
-        use crate::layer::{AiSource, Combine};
-        let mut l = Layer::new(LayerId(1), "Face");
-        l.mask.add_ai(AiSource::Face, Combine::Add);
+    fn face_parts_round_trip_and_old_face_sources_migrate() {
+        use crate::layer::{AiSource, Combine, LEGACY_FACE, MaskSource};
+        let mut l = Layer::new(LayerId(1), "Parts");
+        for a in AiSource::FACE_PARTS {
+            assert!(l.mask.add_ai(a, Combine::Add));
+        }
         let mut p = sample();
         p.images[0].layers.push(l);
         let json = p.to_json();
-        assert!(json.contains("\"face\""), "{json}");
+        assert!(
+            json.contains("\"mouth\"") && json.contains("\"hair\""),
+            "{json}"
+        );
         assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
+
+        let v3 = br#"{"version":3,"images":[{"source":"a.jpg",
+            "layers":[{"id":1,"mask":{"sources":[
+                {"source":{"ai":"skin"}},
+                {"combine":"add","source":{"ai":"face"}}]}}]}]}"#;
+        let p = Project::from_json(v3).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION);
+        let got: Vec<_> = p.images[0].layers[0]
+            .mask
+            .sources
+            .iter()
+            .map(|s| s.source.clone())
+            .collect();
+        // Skin was there already: one of each source (#140).
+        let want: Vec<_> = LEGACY_FACE.iter().map(|&a| MaskSource::Ai(a)).collect();
+        assert_eq!(got, want);
+        assert!(!p.to_json().contains("\"face\""));
+        // Presets migrate the same way.
+        let pr = Preset::from_json(
+            br#"{"version":3,"name":"f","layers":[{"id":1,"mask":{"sources":[{"source":{"ai":"face"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(pr.layers[0].mask.sources.len(), 5);
     }
 
     /// #131: edge settings round-trip, are left out of the file when unset,
@@ -901,9 +938,9 @@ mod tests {
     fn versions_are_checked_first() {
         // Newer file with fields this build doesn't know: the message is about
         // the version, not the field.
-        let newer = br#"{"version": 4, "images": [], "groups": {}}"#;
+        let newer = br#"{"version": 5, "images": [], "groups": {}}"#;
         let e = Project::from_json(newer).unwrap_err().to_string();
-        assert!(e.contains("version 4") && e.contains("Update Evita"), "{e}");
+        assert!(e.contains("version 5") && e.contains("Update Evita"), "{e}");
         for bad in [&br#"{"version": 0}"#[..], br#"{"images": []}"#] {
             let e = Project::from_json(bad).unwrap_err().to_string();
             assert!(e.contains("unsupported version"), "{e}");

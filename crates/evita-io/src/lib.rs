@@ -21,6 +21,7 @@ use thiserror::Error;
 
 pub mod encode;
 pub mod exif;
+mod look;
 mod raw;
 pub mod thumb;
 

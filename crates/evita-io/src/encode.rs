@@ -7,7 +7,7 @@
 //! appeared in the meantime, e.g. from another Evita process (#58).
 
 use crate::exif::{self, GpsStrip};
-use evita_core::{ImageF32, color::linear_to_srgb};
+use evita_core::{ImageF32, color::linear_to_srgb, replace::rename_over};
 use image::{
     ExtendedColorType, ImageEncoder,
     codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
@@ -189,7 +189,7 @@ pub fn encode_file(
         io_err(e)
     })?;
     let committed = if overwrite {
-        fs::rename(&tmp, path)
+        rename_over(&tmp, path)
     } else {
         commit_new(&tmp, path)
     };
@@ -232,7 +232,7 @@ pub(crate) fn commit_new(tmp: &Path, path: &Path) -> io::Result<()> {
                 .write(true)
                 .create_new(true)
                 .open(path)?;
-            fs::rename(tmp, path)
+            rename_over(tmp, path)
         }
     }
 }

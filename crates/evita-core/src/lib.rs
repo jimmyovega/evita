@@ -10,6 +10,7 @@ pub mod image;
 pub mod layer;
 pub mod mask;
 pub mod project;
+pub mod replace;
 pub mod spot;
 
 pub use edge::Edge;

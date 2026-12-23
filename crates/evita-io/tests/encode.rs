@@ -289,3 +289,78 @@ fn concurrent_writers_never_replace_each_other() {
     assert_eq!(parts, 0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Holding the destination open without delete sharing, as a virus scanner or
+/// indexer does for a moment, makes Windows refuse to replace it.
+#[cfg(windows)]
+mod held_open {
+    use super::*;
+    use std::{
+        fs, io,
+        os::windows::fs::OpenOptionsExt,
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
+
+    const FILE_SHARE_READ: u32 = 1;
+
+    fn hold(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    fn existing(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("evita-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.png");
+        fs::write(&path, b"old").unwrap();
+        (dir, path)
+    }
+
+    fn overwrite(path: &Path) -> Result<(), EncodeError> {
+        let opts = EncodeOptions::default();
+        encode_file(&gradient(8, 8, false), path, OutFormat::Png8, &opts, true).map(|_| ())
+    }
+
+    fn files(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn overwrite_waits_for_a_brief_hold() {
+        let (dir, path) = existing("brief-hold");
+        let held = hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let result = overwrite(&path);
+        release.join().unwrap();
+        result.unwrap();
+        evita_io::decode_file(&path, &DecodeLimits::default()).unwrap();
+        assert_eq!(files(&dir), 1, "no .part file left");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn overwrite_of_a_locked_file_fails_soon_and_cleanly() {
+        let (dir, path) = existing("locked");
+        let held = hold(&path);
+        let start = Instant::now();
+        let e = overwrite(&path).unwrap_err();
+        // The wait is about half a second; the rest is slack for a busy machine.
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let EncodeError::Io { source, .. } = e else {
+            panic!("{e}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied, "{source}");
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), b"old", "the old file is intact");
+        assert_eq!(files(&dir), 1, "no .part file left");
+        fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -35,6 +35,7 @@
 use crate::edit::{EditOp, EffectId};
 use crate::layer::{EditStack, Layer, LayerId, MaskSpec};
 use crate::mask::Mask;
+use crate::replace::rename_over;
 use crate::spot::{Spot, validate_spots};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -588,7 +589,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        rename_over(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -626,7 +627,7 @@ impl Autosave {
     /// readable, so a corrupt latest never replaces a good previous.
     pub fn save(&self, p: &Project) -> Result<(), ProjectError> {
         if Project::load(&self.latest).is_ok() {
-            fs::rename(&self.latest, &self.previous).map_err(|source| ProjectError::Io {
+            rename_over(&self.latest, &self.previous).map_err(|source| ProjectError::Io {
                 action: "rotating",
                 path: self.latest.clone(),
                 source,
@@ -1136,6 +1137,47 @@ mod tests {
         a.save(&third).unwrap();
         fs::write(&latest, b"garbage").unwrap();
         assert_eq!(a.load().unwrap().0, first);
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// A virus scanner or indexer holding a save open for a moment (without
+    /// delete sharing) must not fail the next save.
+    #[cfg(windows)]
+    #[test]
+    fn saves_wait_for_a_brief_hold() {
+        use std::{os::windows::fs::OpenOptionsExt, time::Duration};
+        const FILE_SHARE_READ: u32 = 1;
+        let d = temp("held");
+        let hold_briefly = |path: &Path| {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(f);
+            })
+        };
+
+        let path = d.join("p.json");
+        sample().save(&path).unwrap();
+        let held = hold_briefly(&path);
+        let saved = sample().save(&path);
+        held.join().unwrap();
+        saved.expect("project save");
+
+        // Autosave moves the latest over the previous, so either can be held.
+        let a = Autosave::new(&d, "trip");
+        a.save(&sample()).unwrap();
+        a.save(&sample()).unwrap();
+        for file in [&a.latest, &a.previous] {
+            let held = hold_briefly(file);
+            let saved = a.save(&sample());
+            held.join().unwrap();
+            saved.unwrap_or_else(|e| panic!("{}: {e:?}", file.display()));
+        }
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "no .part files left");
         fs::remove_dir_all(&d).ok();
     }
 }

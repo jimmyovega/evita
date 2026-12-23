@@ -19,7 +19,12 @@ use evita_core::{
 };
 use evita_effects::{Gpu, Step, heal, layer_rasters, steps};
 use evita_gpu::{GpuContext, GpuImage, GpuMask, Kernels, Overlay, wgpu};
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, mpsc},
+    time::Instant,
+};
 
 /// How strongly "Show mask" tints.
 /// "Show mask" tint strength of the selected mask (the one the brush paints
@@ -101,12 +106,16 @@ pub struct DisplayTex {
     _tex: wgpu::Texture,
     view: wgpu::TextureView,
     pub id: egui::TextureId,
-    pub size: [u32; 2],
 }
 
 impl DisplayTex {
     fn new(sh: &Shared, renderer: &mut egui_wgpu::Renderer, w: u32, h: u32) -> Self {
-        let tex = sh.ctx.device.create_texture(&wgpu::TextureDescriptor {
+        Self::register(sh, renderer, Self::create(sh, w, h))
+    }
+
+    /// The texture alone, before egui knows it (any thread).
+    fn create(sh: &Shared, w: u32, h: u32) -> wgpu::Texture {
+        sh.ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview"),
             size: wgpu::Extent3d {
                 width: w,
@@ -122,21 +131,24 @@ impl DisplayTex {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        })
+    }
+
+    /// Make a texture from [`create`](Self::create) drawable by egui.
+    fn register(sh: &Shared, renderer: &mut egui_wgpu::Renderer, tex: wgpu::Texture) -> Self {
         let view = tex.create_view(&Default::default());
         let id = renderer.register_native_texture(&sh.ctx.device, &view, wgpu::FilterMode::Linear);
         Self {
             _tex: tex,
             view,
             id,
-            size: [w, h],
         }
     }
 
     /// Read the texture back as tightly packed RGBA8 rows (missions only).
     #[cfg(test)]
     pub fn read(&self, sh: &Shared) -> Vec<u8> {
-        let [w, h] = self.size;
+        let (w, h) = (self._tex.width(), self._tex.height());
         let row = (w * 4).div_ceil(256) * 256;
         let dev = &sh.ctx.device;
         let buf = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -210,6 +222,96 @@ pub struct Detail {
     /// Edits it was rendered with; drawn only while they still match.
     pub edits: EditStack,
     pub tints: Vec<MaskTint>,
+    /// Rendered pixels per full-size pixel.
+    pub scale: f32,
+}
+
+/// Most pixels a detail tile covers, so it fits the memory budget.
+const DETAIL_PIXELS: f32 = 6.0e6;
+/// How far the tile reaches past the visible area on each side, as a share of
+/// the visible size, when the budget allows (#167).
+const DETAIL_MARGIN: f32 = 0.35;
+
+/// What the canvas needs from the detail tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailView {
+    /// Visible part of the image, full-size pixels.
+    pub visible: egui::Rect,
+    /// Rendered pixels per full-size pixel, at most 1.
+    pub scale: f32,
+    pub full: egui::Vec2,
+}
+
+impl DetailView {
+    /// `screen_scale`: screen pixels per full-size pixel. `None` when the
+    /// proxy (`proxy_scale`) is sharp enough.
+    pub fn new(
+        visible: egui::Rect,
+        full: egui::Vec2,
+        screen_scale: f32,
+        proxy_scale: f32,
+    ) -> Option<Self> {
+        if !visible.is_positive() {
+            return None;
+        }
+        let scale = screen_scale
+            .min(1.0)
+            .min((DETAIL_PIXELS / visible.area().max(1.0)).sqrt());
+        (scale > proxy_scale * 1.2).then_some(Self {
+            visible,
+            scale,
+            full,
+        })
+    }
+
+    /// The visible area grown by `share` of the full margin, inside the image.
+    fn grown(&self, share: f32) -> egui::Rect {
+        let rendered = self.visible.area() * self.scale * self.scale;
+        // Growing each side by m multiplies the area by (1 + 2m)^2.
+        let fits = ((DETAIL_PIXELS / rendered.max(1.0)).sqrt() - 1.0) / 2.0;
+        let m = fits.clamp(0.0, DETAIL_MARGIN) * share;
+        self.visible
+            .expand2(self.visible.size() * m)
+            .intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, self.full))
+    }
+
+    /// The area to render: the visible part and a margin to pan into.
+    pub fn region(&self) -> egui::Rect {
+        self.grown(1.0)
+    }
+
+    /// Whether a tile showing `rect` is about to run out: half the margin is
+    /// used up on some side.
+    pub fn runs_out(&self, rect: egui::Rect) -> bool {
+        !rect.expand(1.0).contains_rect(self.grown(0.5))
+    }
+
+    /// Whether a tile rendered at `tile_scale` is too coarse for this zoom.
+    pub fn too_coarse(&self, tile_scale: f32) -> bool {
+        self.scale > tile_scale * 1.05
+    }
+}
+
+/// A detail render on its own thread, so panning stays smooth (#167).
+struct DetailJob {
+    sh: Arc<Shared>,
+    ai: Arc<dyn AiMasks + Send + Sync>,
+    full: Arc<ImageF32>,
+    edits: EditStack,
+    tints: Vec<MaskTint>,
+    region: egui::Rect,
+    scale: f32,
+}
+
+/// What a [`DetailJob`] made; egui doesn't know the texture yet.
+struct DetailDone {
+    tex: wgpu::Texture,
+    image_rect: egui::Rect,
+    uv: egui::Rect,
+    edits: EditStack,
+    tints: Vec<MaskTint>,
+    scale: f32,
+    ms: f32,
 }
 
 /// What one render stage's pixels depend on: the whole-image ops, or a
@@ -277,6 +379,7 @@ pub struct Preview {
     /// AI mask sources for this photo (scene analysis, #106).
     ai: Arc<dyn AiMasks + Send + Sync>,
     pub detail: Option<Detail>,
+    detail_rx: Option<mpsc::Receiver<Result<DetailDone, String>>>,
     /// Stages the last render ran (of how many), for timing reports.
     pub last_stages_run: (usize, usize),
     pub last_ms: Option<f32>,
@@ -325,6 +428,7 @@ impl Preview {
             last_stages: Vec::new(),
             ai: Arc::new(NoAiMasks),
             detail: None,
+            detail_rx: None,
             last_stages_run: (0, 0),
             last_ms: None,
             last_detail_ms: None,
@@ -404,7 +508,11 @@ impl Preview {
                 self.checkpoint = None;
             }
         }
-        self.detail = None;
+        // Also forget a render still running with the old masks.
+        self.detail_rx = None;
+        if let Some(d) = self.detail.take() {
+            d.tex.retire(&self.sh);
+        }
     }
 
     /// Make sure `layer`'s cached mask matches its spec (re-rasterise if not).
@@ -623,19 +731,82 @@ impl Preview {
         }
     }
 
-    /// Render `region` (full-size pixels) of `full` with `ops` for 1:1 viewing,
-    /// at `scale` â‰¤ 1 rendered pixels per full pixel.
-    pub fn render_detail(
+    /// Start rendering `view` of `full` on another thread, unless a render
+    /// is already running. [`poll_detail`](Self::poll_detail) picks it up.
+    pub fn start_detail(
         &mut self,
-        renderer: &mut egui_wgpu::Renderer,
-        full: &ImageF32,
+        full: &Arc<ImageF32>,
         edits: &EditStack,
-        region: egui::Rect,
-        scale: f32,
+        view: &DetailView,
         tints: &[MaskTint],
-    ) -> Result<(), String> {
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        if self.detail_rx.is_some() {
+            return;
+        }
+        let job = DetailJob {
+            sh: Arc::clone(&self.sh),
+            ai: Arc::clone(&self.ai),
+            full: Arc::clone(full),
+            edits: edits.clone(),
+            tints: tints.to_vec(),
+            region: view.region(),
+            scale: view.scale,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.detail_rx = Some(rx);
+        std::thread::spawn(move || {
+            // The photo may have been closed meanwhile: nobody listens then.
+            let _ = tx.send(job.run());
+            wake();
+        });
+    }
+
+    /// Show a finished detail render, if there is one.
+    pub fn poll_detail(&mut self, renderer: &mut egui_wgpu::Renderer) -> Result<(), String> {
+        let Some(rx) = &self.detail_rx else {
+            return Ok(());
+        };
+        let done = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err("the renderer stopped".into()),
+            Ok(r) => r,
+        };
+        self.detail_rx = None;
+        let d = done?;
+        let tex = DisplayTex::register(&self.sh, renderer, d.tex);
+        // The canvas may have painted the old tile this frame: free it later.
+        if let Some(old) = self.detail.take() {
+            old.tex.retire(&self.sh);
+        }
+        self.detail = Some(Detail {
+            tex,
+            image_rect: d.image_rect,
+            uv: d.uv,
+            edits: d.edits,
+            tints: d.tints,
+            scale: d.scale,
+        });
+        self.last_detail_ms = Some(d.ms);
+        Ok(())
+    }
+}
+
+impl DetailJob {
+    /// Render `region` (full-size pixels) of `full` with the edits for 1:1 viewing,
+    /// at `scale` â‰¤ 1 rendered pixels per full pixel.
+    fn run(self) -> Result<DetailDone, String> {
+        let Self {
+            sh,
+            ai,
+            full,
+            edits: wanted,
+            tints,
+            region,
+            scale,
+        } = self;
         let t = Instant::now();
-        let edits = &*edits.for_render();
+        let edits = &*wanted.for_render();
         let steps = steps(edits, scale).map_err(|e| e.to_string())?;
         let (fw, fh) = (full.width() as f32, full.height() as f32);
         // Context for the ops' blurs, and for spots whose source lies outside.
@@ -675,10 +846,9 @@ impl Preview {
         };
         let mut crop = crop;
         heal::apply(&mut crop, &edits.spots, frame);
-        let sh = Arc::clone(&self.sh);
         let (k, ctx) = (&sh.kernels, &sh.ctx);
         let src = k.upload(ctx, &crop);
-        let mut rasters = layer_rasters(edits, &steps, frame, &*self.ai);
+        let mut rasters = layer_rasters(edits, &steps, frame, &*ai);
         // Tinted layers may have no steps yet (nothing adjusted).
         let tinted: Vec<(usize, f32)> = tints
             .iter()
@@ -686,7 +856,7 @@ impl Preview {
             .collect();
         for &(li, _) in &tinted {
             if rasters[li].is_none() {
-                rasters[li] = Some(edits.layers[li].mask.rasterize_region(frame, &*self.ai));
+                rasters[li] = Some(edits.layers[li].mask.rasterize_region(frame, &*ai));
             }
         }
         let masks: Vec<Option<GpuMask>> = rasters
@@ -705,15 +875,8 @@ impl Preview {
         }
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         let out = cur.as_ref().unwrap_or(&src);
-        let tex = match self.detail.take() {
-            Some(d) if d.tex.size == [cw, ch] => d.tex,
-            Some(d) => {
-                // The canvas already painted it this frame: free it later.
-                d.tex.retire(&sh);
-                DisplayTex::new(&sh, renderer, cw, ch)
-            }
-            None => DisplayTex::new(&sh, renderer, cw, ch),
-        };
+        let tex = DisplayTex::create(&sh, cw, ch);
+        let tex_view = tex.create_view(&Default::default());
         let ov: Vec<Overlay<'_>> = tinted
             .iter()
             .filter_map(|&(li, strength)| {
@@ -724,7 +887,7 @@ impl Preview {
                 })
             })
             .collect();
-        k.display_into(ctx, &mut enc, out, &tex.view, &ov);
+        k.display_into(ctx, &mut enc, out, &tex_view, &ov);
         ctx.queue.submit([enc.finish()]);
         let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
         let in_rect = egui::Rect::from_min_size(
@@ -736,15 +899,15 @@ impl Preview {
             ((core.min - in_rect.min) / in_rect.size()).to_pos2(),
             ((core.max - in_rect.min) / in_rect.size()).to_pos2(),
         );
-        self.detail = Some(Detail {
+        Ok(DetailDone {
             tex,
             image_rect: core,
             uv,
-            edits: edits.clone(),
-            tints: tints.to_vec(),
-        });
-        self.last_detail_ms = Some(t.elapsed().as_secs_f32() * 1000.0);
-        Ok(())
+            edits: wanted,
+            tints,
+            scale,
+            ms: t.elapsed().as_secs_f32() * 1000.0,
+        })
     }
 }
 
@@ -791,6 +954,52 @@ mod tests {
 
     /// Regression for the "Missing texture" flicker: a texture retired
     /// during a frame stays alive until the next frame takes it.
+    /// The detail tile reaches past the visible area, stays inside the photo
+    /// and the memory budget, and asks for more before it runs out (#167).
+    #[test]
+    fn detail_tile_has_a_margin_to_pan_into() {
+        use egui::{Rect, pos2, vec2};
+        let full = vec2(6000.0, 4000.0);
+        let vis = Rect::from_min_size(pos2(2000.0, 1500.0), vec2(1200.0, 800.0));
+        let v = DetailView::new(vis, full, 1.0, 0.34).unwrap();
+        let tile = v.region();
+        assert!((tile.width() - 1200.0 * 1.7).abs() < 1.0, "{tile:?}");
+        assert!(tile.area() <= DETAIL_PIXELS);
+        assert!(!v.runs_out(tile));
+        let moved = |dx: f32| DetailView {
+            visible: vis.translate(vec2(dx, 0.0)),
+            ..v
+        };
+        assert!(!moved(150.0).runs_out(tile), "still inside the margin");
+        assert!(moved(300.0).runs_out(tile), "asks before the edge shows");
+        assert!(tile.contains_rect(moved(300.0).visible));
+
+        // In a corner the margin stops at the photo's edge, and that's enough.
+        let corner = DetailView {
+            visible: Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0)),
+            ..v
+        };
+        assert!(!corner.runs_out(corner.region()));
+        // A huge screen: no margin over budget, and no endless re-rendering.
+        let all = Rect::from_min_size(egui::Pos2::ZERO, full);
+        let big = DetailView::new(all.shrink(500.0), full, 1.0, 0.34).unwrap();
+        assert!(big.region().area() * big.scale * big.scale <= DETAIL_PIXELS * 1.01);
+        assert!(!big.runs_out(big.region()));
+        // The proxy is enough when zoomed out.
+        assert!(DetailView::new(all, full, 0.3, 0.34).is_none());
+    }
+
+    /// Zooming in further replaces a tile rendered for a lower zoom, although
+    /// it still covers the visible area (#167).
+    #[test]
+    fn zooming_in_needs_a_finer_tile() {
+        use egui::{Rect, pos2, vec2};
+        let vis = Rect::from_min_size(pos2(2000.0, 1500.0), vec2(1200.0, 800.0));
+        let v = DetailView::new(vis, vec2(6000.0, 4000.0), 1.0, 0.34).unwrap();
+        assert!(v.too_coarse(0.5));
+        assert!(!v.too_coarse(1.0));
+    }
+
     #[test]
     fn retired_textures_outlive_the_frame_that_drew_them() {
         let bin = Retired::default();

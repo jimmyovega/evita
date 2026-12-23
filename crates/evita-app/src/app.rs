@@ -6,7 +6,7 @@ use crate::{
     overlay::Overlays,
     photo,
     photo::{Job, Loaded, Loader, OpenCache, Output, Photo, Status},
-    preview::{MaskTint, Preview, Shared, TINT_OTHER, TINT_SELECTED},
+    preview::{DetailView, MaskTint, Preview, Shared, TINT_OTHER, TINT_SELECTED},
     privacy, spots,
     view::View,
 };
@@ -140,7 +140,7 @@ pub struct EditorApp {
     /// Scroll the filmstrip to the selected photo on the next frame.
     reveal_selected: bool,
     last_interaction: Instant,
-    detail_wanted: Option<(Rect, f32)>,
+    detail_wanted: Option<DetailView>,
     export_rx: Option<export::Running>,
     /// The "export in progress" prompt shown when closing during an export,
     /// and what the user chose there (#141).
@@ -1365,16 +1365,12 @@ impl EditorApp {
 
         // ---- full-size detail when zoomed past the proxy ----
         let screen_scale = self.view.zoom * ppp;
-        self.detail_wanted = if screen_scale > cur.preview.scale * 1.2 {
-            let vis = self.view.visible(canvas, full);
-            let budget = 6.0e6f32;
-            let s = screen_scale
-                .min(1.0)
-                .min((budget / vis.area().max(1.0)).sqrt());
-            (vis.area() > 0.0 && s > cur.preview.scale * 1.2).then_some((vis, s))
-        } else {
-            None
-        };
+        self.detail_wanted = DetailView::new(
+            self.view.visible(canvas, full),
+            full,
+            screen_scale,
+            cur.preview.scale,
+        );
 
         // Status line in the canvas corner.
         let z = self.view.zoom * ppp * 100.0;
@@ -1391,7 +1387,7 @@ impl EditorApp {
         );
     }
 
-    fn render_if_needed(&mut self, frame: &eframe::Frame) {
+    fn render_if_needed(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
@@ -1433,29 +1429,30 @@ impl EditorApp {
                 )
             });
         }
-        // Detail: once things have been still for a moment.
+        // Detail tile. Edits and zoom wait until things have been still for a
+        // moment; panning towards the tile's edge doesn't (#167).
+        if let Err(e) = cur.preview.poll_detail(&mut rs.renderer.write()) {
+            self.error = Some(format!("Detail view failed: {e}"));
+        }
         let idle = self.last_interaction.elapsed() > Duration::from_millis(200);
-        if let Some((region, scale)) = self.detail_wanted
-            && idle
+        if let Some(view) = &self.detail_wanted
             && self.painting.is_none()
         {
-            let stale = cur.preview.detail.as_ref().is_none_or(|d| {
-                &d.edits != edits.stack()
-                    || d.tints != tints
-                    || !d.image_rect.expand(1.0).contains_rect(region)
-            });
-            if stale {
-                let mut r = rs.renderer.write();
-                let full = Arc::clone(&cur.loaded.full);
-                crate::logging::debug(|| {
-                    format!("detail render: region {region:?}, scale {scale}")
-                });
-                if let Err(e) =
-                    cur.preview
-                        .render_detail(&mut r, &full, edits.stack(), region, scale, &tints)
-                {
-                    self.error = Some(format!("Detail view failed: {e}"));
+            let start = match &cur.preview.detail {
+                Some(d) if &d.edits == edits.stack() && d.tints == tints => {
+                    view.runs_out(d.image_rect) || (idle && view.too_coarse(d.scale))
                 }
+                _ => idle,
+            };
+            if start {
+                let ctx = ctx.clone();
+                cur.preview.start_detail(
+                    &cur.loaded.full,
+                    edits.stack(),
+                    view,
+                    &tints,
+                    move || ctx.request_repaint(),
+                );
             }
         }
     }
@@ -1846,7 +1843,7 @@ impl eframe::App for EditorApp {
             }
         }
 
-        self.render_if_needed(frame);
+        self.render_if_needed(&ctx, frame);
         if self.detail_wanted.is_some() || self.painting.is_some() || self.export_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

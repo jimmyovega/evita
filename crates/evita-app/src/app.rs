@@ -46,6 +46,8 @@ enum Tool {
     Eraser,
     /// Spot heal / clone (#151).
     Heal,
+    /// Heals the blemishes inside a painted stroke (#151).
+    Blemish,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +127,9 @@ pub struct EditorApp {
     brush: Brush,
     painting: Option<Painting>,
     heal: spots::HealTool,
+    /// The blemish stroke being painted: its points (long-edge units) and
+    /// the last pointer position.
+    blemish_stroke: Option<(Vec<[f32; 2]>, Pos2)>,
     compare: Compare,
     split: f32,
     show_mask: bool,
@@ -225,6 +230,7 @@ impl EditorApp {
             },
             painting: None,
             heal: spots::HealTool::default(),
+            blemish_stroke: None,
             compare: Compare::Off,
             split: 0.5,
             show_mask: true,
@@ -595,6 +601,8 @@ impl EditorApp {
                         Some(Tool::Hand)
                     } else if i.consume_key(Modifiers::NONE, Key::J) {
                         Some(Tool::Heal)
+                    } else if i.consume_key(Modifiers::NONE, Key::K) {
+                        Some(Tool::Blemish)
                     } else {
                         None
                     },
@@ -823,10 +831,18 @@ impl EditorApp {
 
         ui.add_space(8.0);
         ui.heading("Spots");
-        if let Some(label) = spots::panel(ui, &mut self.photos[i].edits, &mut self.heal) {
-            commit = commit.or(Some(label));
+        ui.selectable_value(&mut self.tool, Tool::Blemish, "Blemish brush (K)")
+            .on_hover_text("Paint over skin: the blemishes inside the stroke are healed and the skin between them is left alone; eyes, brows, lips and nostrils never are");
+        let out = spots::panel(
+            ui,
+            &mut self.photos[i].edits,
+            &mut self.heal,
+            self.tool == Tool::Blemish,
+        );
+        if out.commit.is_some() {
             changed = true;
         }
+        commit = commit.or(out.commit);
 
         if let Some(label) = commit {
             self.photos[i].edits.commit(label);
@@ -1026,6 +1042,7 @@ impl EditorApp {
         // ---- painting ----
         let brushing = matches!(self.tool, Tool::Brush | Tool::Eraser) && !space;
         let healing = self.tool == Tool::Heal && !space;
+        let blemishing = self.tool == Tool::Blemish && !space;
         let can_paint = brushing;
         let long = full.x.max(full.y);
         let (pressed, down, released, pos, alt) = ui.input(|i| {
@@ -1085,6 +1102,52 @@ impl EditorApp {
             if released || !down {
                 self.heal.moving = None;
                 self.photos[pi].edits.commit("Move spot");
+            }
+            self.last_interaction = Instant::now();
+        }
+        // ---- blemish brush (#151) ----
+        if blemishing
+            && pressed
+            && self.blemish_stroke.is_none()
+            && let Some(p) = pos.filter(|p| canvas.contains(*p) && resp.hovered())
+        {
+            let ip = self.view.screen_to_image(canvas, p);
+            self.blemish_stroke = Some((vec![[ip.x / long, ip.y / long]], p));
+        }
+        if let Some((points, last)) = self.blemish_stroke.as_mut() {
+            let radius = (self.brush.size / 2.0 / long).clamp(1e-4, 1.0);
+            if down && let Some(p) = pos {
+                let step = (radius * long * self.view.zoom * 0.15).max(1.5);
+                if (p - *last).length() >= step {
+                    let ip = self.view.screen_to_image(canvas, p);
+                    points.push([ip.x / long, ip.y / long]);
+                    *last = p;
+                }
+            }
+            if released || !down {
+                let (points, _) = self.blemish_stroke.take().expect("painting");
+                let pi = cur.index;
+                let scene = self.photos[pi].analysis.scene().cloned();
+                let found = spots::blemish_spots(
+                    &cur.loaded.full,
+                    &cur.preview,
+                    scene.as_deref(),
+                    &points,
+                    radius,
+                    self.heal.blemish,
+                    self.photos[pi].edits.spots(),
+                );
+                let n = self.photos[pi].edits.add_spots(found);
+                self.heal.note = Some(match n {
+                    0 if scene.is_none() => "No blemishes found there. (The face analysis hasn't finished: until it does, eyes and lips aren't protected.)".into(),
+                    0 => "No blemishes found there: try a higher sensitivity.".into(),
+                    1 => "Healed 1 blemish.".into(),
+                    n => format!("Healed {n} blemishes."),
+                });
+                if n > 0 {
+                    self.photos[pi].edits.commit("Blemish brush");
+                    self.needs_render = true;
+                }
             }
             self.last_interaction = Instant::now();
         }
@@ -1250,7 +1313,23 @@ impl EditorApp {
             }
             overlay::draw(&painter, &self.view, canvas, scene, &self.overlays);
         }
-        if self.tool == Tool::Heal {
+        if let Some((points, _)) = &self.blemish_stroke {
+            let width = self.brush.size * self.view.zoom;
+            let line: Vec<Pos2> = points
+                .iter()
+                .map(|p| {
+                    self.view
+                        .image_to_screen(canvas, pos2(p[0] * long, p[1] * long))
+                })
+                .collect();
+            let col = Color32::from_rgba_unmultiplied(255, 200, 120, 70);
+            if let [one] = line[..] {
+                painter.circle_filled(one, width / 2.0, col);
+            } else {
+                painter.add(egui::Shape::line(line, UiStroke::new(width, col)));
+            }
+        }
+        if matches!(self.tool, Tool::Heal | Tool::Blemish) {
             let at = hover
                 .filter(|p| canvas.contains(*p))
                 .map(|p| self.view.screen_to_image(canvas, p))
@@ -1265,7 +1344,7 @@ impl EditorApp {
                 at,
             );
         }
-        if (brushing || healing)
+        if (brushing || healing || blemishing)
             && let Some(hp) = hover.filter(|p| canvas.contains(*p))
         {
             let r = self.brush.size / 2.0 * self.view.zoom;

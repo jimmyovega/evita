@@ -14,6 +14,7 @@
 //! proxy shows what the export will look like.
 #![forbid(unsafe_code)]
 
+pub mod blemish;
 pub mod heal;
 
 use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};

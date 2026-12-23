@@ -255,6 +255,14 @@ impl Edits {
         true
     }
 
+    /// Add spots, as many as there is room for; how many were added (live).
+    pub fn add_spots(&mut self, spots: impl IntoIterator<Item = Spot>) -> usize {
+        let room = MAX_SPOTS.saturating_sub(self.live.spots.len());
+        let before = self.live.spots.len();
+        self.live.spots.extend(spots.into_iter().take(room));
+        self.live.spots.len() - before
+    }
+
     /// Remove spot `i` (live).
     pub fn remove_spot(&mut self, i: usize) {
         if i < self.live.spots.len() {

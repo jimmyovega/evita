@@ -887,6 +887,94 @@ fn luma(p: [u8; 3]) -> i32 {
     i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])
 }
 
+/// Zoomed in, the photo stays sharp (#167): zooming in further renders a finer
+/// tile, and panning keeps the visible area inside the tile.
+#[test]
+fn gate_ui_pan_zoomed_in() {
+    run("pan-zoomed", |dir| {
+        let mut h = harness();
+        let hardware = std::env::var("EVITA_GATE_GPU").is_ok_and(|v| v == "hardware");
+        let (pw, ph) = if hardware { (6000, 4000) } else { (3000, 2000) };
+        if !hardware {
+            h.state_mut().proxy_px = 512;
+        }
+        open(&mut h, photos(dir, 1, pw, ph))?;
+        wait(&mut h, "render", 60.0, |a| ready(a, 0))?;
+        // New masks clear the tile, which would hide a stale one below.
+        wait(&mut h, "analysis", 300.0, |a| {
+            use crate::analysis::State;
+            matches!(
+                a.photos[0].analysis,
+                State::Done(..) | State::Unavailable(_)
+            )
+        })?;
+        let tile = |a: &EditorApp| {
+            let d = a.current.as_ref()?.preview.detail.as_ref()?;
+            Some((d.image_rect, d.scale))
+        };
+        let zoom = |h: &mut H, z: f32| {
+            let ppp = h.ctx.pixels_per_point();
+            h.state_mut().view.zoom = z / ppp;
+            h.state_mut().view.fit = false;
+            h.step();
+        };
+        zoom(&mut h, 0.6);
+        wait(&mut h, "tile at 60 %", 60.0, |a| {
+            tile(a).is_some_and(|t| (t.1 - 0.6).abs() < 0.01)
+        })?;
+        zoom(&mut h, 1.0);
+        wait(&mut h, "a finer tile at 100 %", 60.0, |a| {
+            tile(a).is_some_and(|t| t.1 > 0.99)
+        })?;
+        let tile_ms = |h: &H| {
+            let cur = h.state().current.as_ref();
+            cur.and_then(|c| c.preview.last_detail_ms).unwrap_or(0.0)
+        };
+        let first_ms = tile_ms(&h);
+
+        // Pan 1200 px each way at 1500 px/s, at 60 frames a second.
+        h.state_mut().tool = Tool::Hand;
+        let c = h.state().probe.canvas.ok_or("no canvas")?.center();
+        let full = vec2(pw as f32, ph as f32);
+        let (mut sharp, mut frames, mut worst) = (0, 0, 0f64);
+        for dir in [1.0f32, -1.0, -1.0, 1.0] {
+            let from = c - vec2(300.0 * dir, 0.0);
+            h.hover_at(from);
+            h.drag_at(from);
+            h.step();
+            for i in 1..=24 {
+                let t = Instant::now();
+                h.hover_at(from + vec2(25.0 * dir * i as f32, 0.0));
+                h.step();
+                worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+                let a = h.state();
+                let canvas = a.probe.canvas.ok_or("no canvas")?;
+                let seen = a.view.visible(canvas, full);
+                frames += 1;
+                sharp += usize::from(tile(a).is_some_and(|t| t.0.expand(1.0).contains_rect(seen)));
+                std::thread::sleep(Duration::from_millis(16).saturating_sub(t.elapsed()));
+            }
+            h.drop_at(from + vec2(600.0 * dir, 0.0));
+            h.step();
+        }
+        let share = f64::from(sharp as u32) / f64::from(frames as u32) * 100.0;
+        // A software GPU renders too slowly to keep up; only the end counts.
+        if hardware {
+            check!(share >= 95.0, "sharp in only {share:.0} % of the frames");
+        }
+        wait(&mut h, "sharp after panning", 60.0, |a| {
+            let (Some(t), Some(canvas)) = (tile(a), a.probe.canvas) else {
+                return false;
+            };
+            t.0.expand(1.0).contains_rect(a.view.visible(canvas, full))
+        })?;
+        Ok(format!(
+            "{pw}x{ph} at 100 %: fully sharp in {share:.0} % of {frames} panning frames, slowest frame {worst:.0} ms, tile {first_ms:.0} / {:.0} ms",
+            tile_ms(&h)
+        ))
+    });
+}
+
 /// Set the Exposure slider (for the selected target) through the UI.
 fn set_exposure(h: &mut H, ev: f64) {
     h.get(by().role(Role::Slider).label("Exposure"))

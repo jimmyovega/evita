@@ -62,6 +62,10 @@ fn synthetic_dng_is_detected_and_developed_to_linear_light() {
         "mid grey stays mid: {grey:?}"
     );
     assert_eq!(grey[3], 1.0);
+    assert!(
+        grey[1] > 0.6,
+        "the default look brightens midtones (#113): {grey:?}"
+    );
 
     let red = d.image.get(12, 4);
     assert!(red[0] > 2.0 * red[1], "red stays red: {red:?}");

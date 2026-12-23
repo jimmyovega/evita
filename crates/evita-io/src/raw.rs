@@ -251,6 +251,7 @@ pub(crate) fn preview(bytes: &[u8]) -> Result<Option<(DynamicImage, Orientation)
 }
 
 /// Decode and develop a RAW file to linear-light RGBA (sRGB primaries).
+/// The default look (tone curve, light sharpening; see `look`) is part of it.
 pub(crate) fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, DecodeError> {
     let (w, h) = dimensions(bytes)?;
     check_size(w, h, limits)?;
@@ -294,8 +295,9 @@ pub(crate) fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Decoded, Dec
         .unwrap_or(Orientation::NoTransforms);
     img.apply_orientation(orientation);
     let (w, h) = (img.width(), img.height());
-    let image =
+    let mut image =
         ImageF32::from_raw(w, h, img.into_rgba32f().into_raw()).map_err(|_| DecodeError::Empty)?;
+    crate::look::apply(&mut image);
 
     Ok(Decoded {
         image,

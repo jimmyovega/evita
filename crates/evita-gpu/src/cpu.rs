@@ -132,6 +132,86 @@ pub fn skin_smooth(img: &ImageF32, mask: Option<&[f32]>, p: crate::SkinParams) -
     out
 }
 
+/// See `lighten_lines` in kernels.wgsl.
+const LINE_FROM: f32 = 0.015;
+const LINE_FULL: f32 = 0.06;
+const POINTS_FROM: f32 = 0.3;
+const POINTS_FULL: f32 = 0.8;
+#[allow(clippy::approx_constant)] // The same rounded values as the shader.
+const DIRECTIONS: [[f32; 2]; 8] = [
+    [1.0, 0.0],
+    [0.92388, 0.38268],
+    [0.70711, 0.70711],
+    [0.38268, 0.92388],
+    [0.0, 1.0],
+    [-0.38268, 0.92388],
+    [-0.70711, 0.70711],
+    [-0.92388, 0.38268],
+];
+
+/// Lighten long, thin lines darker than the skin on both sides of them
+/// (wrinkles); see `lighten_lines` in kernels.wgsl. Nothing gets darker, and
+/// spots, pores, edges and wide shading stay as they are.
+pub fn lighten_lines(img: &ImageF32, p: crate::LineParams) -> ImageF32 {
+    let (w, h) = (img.width() as isize, img.height() as isize);
+    let fine = gaussian(img, p.sigma_fine);
+    let fine = fine.pixels().as_chunks::<4>().0;
+    let luma: Vec<f32> = fine
+        .iter()
+        .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+        .collect();
+    // Per direction: the offset to one side, and to the five points along.
+    let r = p.radius as f32;
+    let px = |v: f32| (v + 0.5).floor() as isize;
+    let offsets = DIRECTIONS.map(|[dx, dy]| {
+        let along = [-2.0f32, -1.0, 0.0, 1.0, 2.0]
+            .map(|k| (px(dx * (k * 0.6 * r)), px(dy * (k * 0.6 * r))));
+        ((px(-dy * r), px(dx * r)), along)
+    });
+    let mut out = img.clone();
+    let rows = (h as usize).div_ceil(workers(h as usize));
+    let stride = w as usize * 4;
+    std::thread::scope(|s| {
+        for (chunk_i, chunk) in out.pixels_mut().chunks_mut(rows * stride).enumerate() {
+            let (luma, offsets) = (&luma, &offsets);
+            s.spawn(move || {
+                let at = |x: isize, y: isize| (y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize;
+                for (i, px) in chunk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i as isize % w, (chunk_i * rows) as isize + i as isize / w);
+                    let mut lift = [0f32; 3];
+                    for ((sx, sy), along) in offsets {
+                        let mut line = 0.0;
+                        for (ax, ay) in along {
+                            let (qx, qy) = (x + ax, y + ay);
+                            let base = luma[at(qx + sx, qy + sy)].min(luma[at(qx - sx, qy - sy)]);
+                            let rel = (base - luma[at(qx, qy)]) / base.max(1e-4);
+                            line += ((rel - LINE_FROM) / (LINE_FULL - LINE_FROM)).clamp(0.0, 1.0);
+                        }
+                        let t = ((line / 5.0 - POINTS_FROM) / (POINTS_FULL - POINTS_FROM))
+                            .clamp(0.0, 1.0);
+                        if t == 0.0 {
+                            continue;
+                        }
+                        let g = t * t * (3.0 - 2.0 * t);
+                        let (here, a, b) = (
+                            fine[at(x, y)],
+                            fine[at(x + sx, y + sy)],
+                            fine[at(x - sx, y - sy)],
+                        );
+                        for c in 0..3 {
+                            lift[c] = lift[c].max(g * (a[c].min(b[c]) - here[c]).max(0.0));
+                        }
+                    }
+                    for c in 0..3 {
+                        px[c] += p.amount * lift[c];
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 /// `mix(orig, effect, mask)` per pixel, all four channels.
 pub fn mask_blend(orig: &ImageF32, effect: &ImageF32, mask: &[f32]) -> ImageF32 {
     assert_eq!(
@@ -357,5 +437,91 @@ mod tests {
             large < small * 4 + std::time::Duration::from_millis(250),
             "r=1 {small:?}, r=64 {large:?}"
         );
+    }
+
+    /// Skin with a dark line 6 px wide at x = 40, a wide shadow (x 80..130),
+    /// a bright line at x = 150 and a hard edge to dark at x = 180, plus fine
+    /// texture (a 1 px checker).
+    fn lined(w: u32, h: u32) -> ImageF32 {
+        let mut img = ImageF32::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let k = match x {
+                    37..=42 => 0.7,
+                    80..=129 => 0.8,
+                    148..=152 => 1.2,
+                    180.. => 0.3,
+                    _ => 1.0,
+                } + if (x + y) % 2 == 0 { 0.02 } else { -0.02 };
+                img.set(x, y, [0.6 * k, 0.42 * k, 0.34 * k, 1.0]);
+            }
+        }
+        img
+    }
+
+    fn lines(amount: f32) -> crate::LineParams {
+        crate::LineParams {
+            amount,
+            sigma_fine: 1.5,
+            radius: 9,
+        }
+    }
+
+    #[test]
+    fn lighten_lines_fills_dark_lines_only_and_keeps_texture() {
+        let img = lined(220, 40);
+        let out = lighten_lines(&img, lines(1.0));
+        let at = |i: &ImageF32, x: u32| (i.get(x, 20)[1] + i.get(x + 1, 20)[1]) / 2.0;
+        let (skin, before, after) = (at(&img, 20), at(&img, 39), at(&out, 39));
+        assert!(
+            skin - after < 0.25 * (skin - before),
+            "line {before} -> {after}, skin {skin}"
+        );
+        // The checker is still there on the line.
+        let step = |i: &ImageF32| (i.get(39, 20)[1] - i.get(40, 20)[1]).abs();
+        assert!(step(&out) > 0.9 * step(&img));
+        // Skin, the wide shadow's middle, the bright line and both sides of the
+        // hard edge stay (the edge within a hundredth of a step).
+        for x in [10, 20, 60, 100, 150, 170, 178, 179, 180, 181, 200] {
+            let d = (at(&out, x) - at(&img, x)).abs();
+            assert!(d < 0.002, "x {x} moved by {d}");
+        }
+        // Never darker, alpha untouched, nothing at amount 0.
+        for (a, b) in img.pixels().iter().zip(out.pixels()) {
+            assert!(b >= a);
+        }
+        assert_eq!(out.get(39, 20)[3], 1.0);
+        assert_eq!(lighten_lines(&img, lines(0.0)), img);
+    }
+
+    /// Spots and pores aren't lines: a round dark dot stays, a line of the same
+    /// width and darkness softens, at any angle.
+    #[test]
+    fn lighten_lines_leaves_dots_and_finds_any_angle() {
+        let draw = |dark: &dyn Fn(f32, f32) -> bool| {
+            let mut img = ImageF32::new(120, 120).unwrap();
+            for y in 0..120 {
+                for x in 0..120 {
+                    let k = if dark(x as f32 - 60.0, y as f32 - 60.0) {
+                        0.75
+                    } else {
+                        1.0
+                    };
+                    img.set(x, y, [0.6 * k, 0.42 * k, 0.34 * k, 1.0]);
+                }
+            }
+            img
+        };
+        let left = |img: &ImageF32| {
+            let out = lighten_lines(img, lines(1.0));
+            (0.42 - out.get(60, 60)[1]) / (0.42 - img.get(60, 60)[1])
+        };
+        let dot = left(&draw(&|x, y| x.hypot(y) < 3.0));
+        assert!(dot > 0.8, "a dot lost {:.2} of its darkness", 1.0 - dot);
+        for deg in (0..180).step_by(11) {
+            let (s, c) = (deg as f32).to_radians().sin_cos();
+            let line = left(&draw(&|x, y| (x * s - y * c).abs() < 2.0));
+            assert!(line < 0.4, "a line at {deg} degrees kept {line:.2}");
+        }
     }
 }

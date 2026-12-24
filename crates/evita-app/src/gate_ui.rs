@@ -2073,3 +2073,257 @@ fn gate_ui_blemishes() {
         Ok(report)
     });
 }
+
+/// The wrinkle brush (#11, part of #163): two dark lines are planted on a
+/// face. Painting one softens it and leaves the other, the skin and pixels
+/// outside the stroke alone; strength, erasing, undo, the export and the
+/// project file follow. On the public portrait, a stroke over the whole face
+/// leaves eyes, brows, lips and hair as they are.
+#[test]
+fn gate_ui_wrinkles() {
+    run("wrinkles", |dir| {
+        use crate::edits::{Target, WRINKLES};
+        let (w, hgt) = (1600u32, 1067u32);
+        let mut img = synthetic(w, hgt, 11);
+        let (cx, cy) = (w as f32 * 0.5, hgt as f32 * 0.45);
+        // Two lines 8 px wide, 140 px long.
+        let rows = [cy - 60.0, cy + 60.0];
+        for ry in rows {
+            for y in (ry - 6.0) as u32..=(ry + 6.0) as u32 {
+                let d = (y as f32 + 0.5 - ry).abs();
+                let k = 1.0 - 0.35 * (4.5 - d).clamp(0.0, 1.0);
+                for x in (cx - 70.0) as u32..(cx + 70.0) as u32 {
+                    let mut p = img.get(x, y);
+                    for c in &mut p[..3] {
+                        *c *= k;
+                    }
+                    img.set(x, y, p);
+                }
+            }
+        }
+        let path = dir.join("lines.jpg");
+        write_jpeg(&path, &img, false);
+        let mut h = harness();
+        open(&mut h, vec![path])?;
+        h.state_mut().show_mask = false;
+        h.state_mut().needs_render = true;
+        wait(&mut h, "render", 30.0, |a| ready(a, 0))?;
+        let canvas = h.state().probe.canvas.ok_or("no canvas")?;
+        let screen = |h: &H, x: f32, y: f32| h.state().view.image_to_screen(canvas, pos2(x, y));
+        // How much darker each line is than the skin 25 px above and below.
+        let contrast = |h: &H| -> [i32; 2] {
+            let (px, pw) = after_pixels(h);
+            let mean = |y: f32| {
+                let xs = (-50..=50).step_by(2);
+                let n = xs.clone().count() as i32;
+                xs.map(|dx| luma(pixel_at(h, &px, pw, screen(h, cx + dx as f32, y))))
+                    .sum::<i32>()
+                    / n
+            };
+            rows.map(|y| (mean(y - 25.0) + mean(y + 25.0)) / 2 - mean(y))
+        };
+        let (original, pw) = after_pixels(&h);
+        let before = contrast(&h);
+        check!(
+            before.iter().all(|d| *d > 40),
+            "lines don't show: {before:?}"
+        );
+
+        h.key_press(Key::W);
+        h.state_mut().brush.size = 40.0;
+        h.step();
+        let (a, b) = (
+            screen(&h, cx - 80.0, rows[0]),
+            screen(&h, cx + 80.0, rows[0]),
+        );
+        drag(&mut h, a, b, 20, |_| Ok(()))?;
+        wait(&mut h, "render the stroke", 30.0, |a| ready(a, 0))?;
+        let default = contrast(&h);
+        check!(
+            default[0] < before[0] * 6 / 10 && (default[1] - before[1]).abs() <= 1,
+            "the painted line should soften, the other stay: {before:?} -> {default:?}"
+        );
+        // Outside the stroke (radius 20 px, plus one proxy pixel) nothing moved.
+        let (now, _) = after_pixels(&h);
+        let scale = pw as f32 / w as f32;
+        let moved = original
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(now.as_chunks::<4>().0)
+            .enumerate()
+            .filter(|(i, (a, b))| {
+                let y = ((i / pw as usize) as f32 + 0.5) / scale;
+                (y - rows[0]).abs() > 22.0 + 1.0 / scale && a != b
+            })
+            .count();
+        check!(moved == 0, "{moved} pixels changed outside the stroke");
+
+        let layer = match h.state().photos[0].edits.selected() {
+            Target::Layer(l) => l,
+            t => return Err(format!("no wrinkle mask selected: {t:?}")),
+        };
+        // Strength through the panel's slider: to the right end, then exactly 0.
+        slider_rect(&h, "Line width");
+        let strength = slider_rect(&h, "Strength");
+        let at = |f: f32| pos2(strength.left() + strength.width() * f, strength.center().y);
+        drag(&mut h, at(0.5), at(1.0) + vec2(300.0, 0.0), 4, |_| Ok(()))?;
+        wait(&mut h, "render at full strength", 30.0, |a| ready(a, 0))?;
+        let v = h.state().photos[0]
+            .edits
+            .param(Target::Layer(layer), WRINKLES, "amount");
+        let full = contrast(&h);
+        check!(v == 1.0, "strength slider went to {v}");
+        check!(
+            full[0] < default[0] && full[0] * 4 < before[0] && full[0] > -10,
+            "full strength: {before:?} -> {full:?}"
+        );
+        let (_, all) = preview_matches_export(&mut h, dir, &evita_vision::Scene::default())?;
+        check!(all < 0.5, "preview vs export {all:.2}/255");
+        h.state_mut().show_mask = false;
+        h.state_mut().photos[0]
+            .edits
+            .set_param(Target::Layer(layer), WRINKLES, "amount", 0.0);
+        h.state_mut().needs_render = true;
+        wait(&mut h, "render at strength 0", 30.0, |a| ready(a, 0))?;
+        check!(after_pixels(&h).0 == original, "strength 0 changed pixels");
+        h.state_mut().photos[0]
+            .edits
+            .set_param(Target::Layer(layer), WRINKLES, "amount", 1.0);
+
+        // The eraser takes the paint off again; undo brings it back.
+        h.key_press(Key::E);
+        h.state_mut().brush.size = 80.0;
+        h.state_mut().brush.hardness = 1.0;
+        h.step();
+        let (a, b) = (
+            screen(&h, cx - 110.0, rows[0]),
+            screen(&h, cx + 110.0, rows[0]),
+        );
+        drag(&mut h, a, b, 20, |_| Ok(()))?;
+        wait(&mut h, "render the erased stroke", 30.0, |a| ready(a, 0))?;
+        let erased = contrast(&h);
+        check!(
+            (erased[0] - before[0]).abs() <= 1,
+            "erasing left {erased:?}, before painting {before:?}"
+        );
+        h.state_mut().undo();
+        h.step();
+        wait(&mut h, "render after undo", 30.0, |a| ready(a, 0))?;
+        check!(
+            contrast(&h) == full,
+            "undo gave {:?}, not {full:?}",
+            contrast(&h)
+        );
+        let (done, _) = history(h.state());
+        check!(done == ["Wrinkle brush", "Strength"], "history {done:?}");
+
+        let stack = h.state().photos[0].edits.committed().clone();
+        let p = evita_core::Project {
+            images: vec![evita_core::ProjectImage::new("lines.jpg", stack.clone())],
+            ..Default::default()
+        };
+        let back =
+            evita_core::Project::from_json(p.to_json().as_bytes()).map_err(|e| e.to_string())?;
+        check!(
+            back.images[0].edits() == stack,
+            "the project file changed it"
+        );
+        let mut report = format!(
+            "planted line {} -> {} luma at the default strength, {} at full; the other line {} -> {}; 0 px changed outside the stroke or at strength 0; preview vs export {all:.2}/255; erase, undo, project ok",
+            before[0], default[0], full[0], before[1], full[1]
+        );
+
+        // The public portrait: one dab over the whole face.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/cache/face-portrait-unsplash.jpg");
+        if !fixture.is_file() {
+            return Ok(report + "; no public portrait (cargo xtask fetch-fixtures)");
+        }
+        let mut h = harness();
+        open(&mut h, vec![fixture])?;
+        let Some(scene) = analysed(&mut h, 0, 300.0)? else {
+            return Ok(report + "; portrait not checked: no analysis");
+        };
+        let masks = scene.masks();
+        let dims = h.state().photos[0].dims.ok_or("no size")?;
+        let long = dims[0].max(dims[1]) as f32;
+        let (centre, radius) = whole_face(&masks, dims).ok_or("no face on the portrait")?;
+        h.state_mut().show_mask = false;
+        h.state_mut().needs_render = true;
+        wait(&mut h, "render", 60.0, |a| ready(a, 0))?;
+        let (clean, pw) = after_pixels(&h);
+        {
+            let a = h.state_mut();
+            let e = &mut a.photos[0].edits;
+            let id = e.wrinkle_layer(radius * long / 5.0);
+            e.set_param(Target::Layer(id), WRINKLES, "amount", 1.0);
+            e.add_stroke(
+                id,
+                evita_core::Stroke {
+                    erase: false,
+                    radius,
+                    hardness: 1.0,
+                    opacity: 1.0,
+                    points: vec![centre],
+                },
+            );
+            e.commit("Wrinkle brush");
+            a.needs_render = true;
+        }
+        wait(&mut h, "render the painted face", 60.0, |a| ready(a, 0))?;
+        let (painted, _) = after_pixels(&h);
+        let ph = painted.len() as u32 / 4 / pw;
+        let frame = evita_core::mask::Frame::whole(pw, ph);
+        let parts: Vec<Vec<f32>> = evita_core::AiSource::FACE_PARTS
+            .iter()
+            .filter_map(|a| evita_core::AiMasks::raster(&masks, *a, frame))
+            .collect();
+        check!(parts.len() == 5, "only {} face parts", parts.len());
+        let (mut on_parts, mut part_px, mut skin_changed, mut darker) = (0, 0, 0, 0);
+        for (i, (a, b)) in clean
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(painted.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let d = (0..3).map(|c| i32::from(b[c]) - i32::from(a[c]));
+            let part = parts.iter().map(|p| p[i]).sum::<f32>() > 0.9999;
+            part_px += usize::from(part);
+            on_parts += usize::from(part && d.clone().any(|d| d.abs() > 1));
+            skin_changed += usize::from(!part && d.clone().any(|d| d > 2));
+            darker += usize::from(d.clone().any(|d| d < -1));
+        }
+        check!(
+            part_px > 100,
+            "only {part_px} pixels of eyes, brows, lips, hair"
+        );
+        check!(
+            on_parts == 0,
+            "{on_parts} pixels of eyes, brows, lips or hair changed"
+        );
+        check!(darker == 0, "{darker} pixels got darker");
+        check!(skin_changed > 50, "nothing softened on the portrait");
+        // What a move of the Strength slider costs (the mask is cached).
+        let mut ms = Vec::new();
+        for i in 0..8 {
+            let a = h.state_mut();
+            let t = a.photos[0].edits.selected();
+            let v = 0.3 + 0.1 * i as f32;
+            a.photos[0].edits.set_param(t, WRINKLES, "amount", v);
+            a.needs_render = true;
+            h.step();
+            wait(&mut h, "render a slider move", 30.0, |a| ready(a, 0))?;
+            let last = h.state().current.as_ref().and_then(|c| c.preview.last_ms);
+            ms.push(f64::from(last.ok_or("no preview time")?));
+        }
+        let (_, all) = preview_matches_export(&mut h, dir, &scene)?;
+        check!(all < 1.0, "portrait: preview vs export {all:.2}/255");
+        report += &format!(
+            "; public portrait, whole face painted: {skin_changed} skin px lighter, 0 of {part_px} px on eyes, brows, lips and hair, 0 darker, a slider move renders in median {:.0} ms, preview vs export {all:.2}/255",
+            median(&mut ms)
+        );
+        Ok(report)
+    });
+}

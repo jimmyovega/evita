@@ -7,7 +7,7 @@
 //! the brush paint on that layer (painting with "Whole image" selected adds a
 //! layer). Every action is one undo step.
 
-use crate::edits::{EXPOSURE, Edits, SKIN, Target};
+use crate::edits::{EXPOSURE, Edits, LINE_WIDTH, SKIN, Target, WRINKLES};
 use evita_core::edge::{self, Edge};
 use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource, MaskSpec};
 
@@ -323,6 +323,9 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
         None => "Adjustments: Whole image".to_owned(),
     };
     ui.label(egui::RichText::new(title).strong());
+    if e.selected_layer().is_some_and(Edits::is_wrinkle_layer) {
+        out.merge(wrinkle_settings(ui, e, t));
+    }
 
     ui.heading("Light");
     let mut ev = e.param(t, EXPOSURE, "ev");
@@ -372,6 +375,50 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
     if t == Target::Global {
         out.merge(skin_target(ui, e, ai));
     }
+    out
+}
+
+/// The settings of a wrinkle layer (#11), first among its adjustments: they
+/// are what the wrinkle brush is for.
+fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome {
+    let mut out = Outcome::default();
+    ui.heading("Wrinkles");
+    let mut on = e.enabled(t, WRINKLES);
+    if ui.checkbox(&mut on, "Soften wrinkles").changed() {
+        e.set_enabled(t, WRINKLES, on);
+        out.step("Wrinkles on/off");
+    }
+    for (name, label, tip) in [
+        (
+            "amount",
+            "Strength",
+            "How much of each line's darkness to take away; 0 changes nothing",
+        ),
+        (
+            "width",
+            "Line width",
+            "The widest line to soften. Lower it if wider shading changes too; raise it if a deep line barely softens",
+        ),
+    ] {
+        let mut v = e.param(t, WRINKLES, name);
+        let s = if name == "width" {
+            egui::Slider::new(&mut v, LINE_WIDTH)
+                .logarithmic(true)
+                .step_by(1.0)
+                .suffix(" px")
+        } else {
+            egui::Slider::new(&mut v, 0.0..=1.0).step_by(0.01)
+        };
+        let r = ui.add(s.text(label)).on_hover_text(tip);
+        if r.changed() {
+            e.set_param(t, WRINKLES, name, v);
+            out.changed = true;
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            out.commit = Some(label);
+        }
+    }
+    ui.add_space(8.0);
     out
 }
 
@@ -496,7 +543,17 @@ pub fn side(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks, show_mask: &mut 
     out.merge(adjustments(ui, e, ai));
     if e.selected_layer().is_some() {
         ui.add_space(8.0);
-        out.merge(mask_sources(ui, e, ai));
+        if e.selected_layer().is_some_and(Edits::is_wrinkle_layer) {
+            // Its mask is the strokes minus the face parts, rarely changed:
+            // folded, so the brush tools below stay in reach.
+            let r =
+                egui::CollapsingHeader::new("Mask details").show(ui, |ui| mask_sources(ui, e, ai));
+            if let Some(o) = r.body_returned {
+                out.merge(o);
+            }
+        } else {
+            out.merge(mask_sources(ui, e, ai));
+        }
     }
     out
 }

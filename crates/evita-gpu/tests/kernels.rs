@@ -375,3 +375,27 @@ fn mask_blend_matches_cpu() {
     );
     assert!(d <= 1e-6, "{d}");
 }
+
+/// #11: line lightening on the GPU matches the CPU, including windows bigger
+/// than the image and a blur radius that rounds to 0.
+#[test]
+fn resident_lighten_lines_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let img = pattern(70, 48);
+    for (sigma_fine, radius) in [(1.5, 6), (0.2, 1), (3.0, 90)] {
+        let lp = evita_gpu::LineParams {
+            amount: 0.8,
+            sigma_fine,
+            radius,
+        };
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        let src = k.upload(ctx, &img);
+        let out = k.lighten_lines_into(ctx, &mut enc, &src, lp);
+        let got = k.download(ctx, enc, &out).unwrap();
+        let want = cpu::lighten_lines(&img, lp);
+        assert!(max_diff(&want, &img) > 0.01, "the effect did something");
+        let d = max_diff(&got, &want);
+        assert!(d <= 2e-4, "radius {radius}: {d}");
+    }
+}

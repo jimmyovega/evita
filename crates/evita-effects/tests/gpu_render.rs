@@ -68,6 +68,9 @@ fn edits() -> EditStack {
             .with("size", 10.0)
             .with("texture", 0.7),
         EditOp::new("blur.box").with("radius", 2.0),
+        EditOp::new("skin.wrinkles")
+            .with("amount", 0.9)
+            .with("width", 9.0),
     ];
     let mut bg = Layer::new(LayerId(2), "Background");
     bg.mask = MaskSpec::from_brush(stroke(vec![[0.1, 0.5], [0.9, 0.5]], 0.2));
@@ -115,5 +118,5 @@ fn gpu_render_reports_gpu_ops() {
     let Some(g) = gpu() else { return };
     let (ctx, kernels) = &*g;
     let (_, rep) = render(&edits(), face_like(80, 50), Some(Gpu { ctx, kernels })).unwrap();
-    assert_eq!((rep.gpu_ops, rep.cpu_ops, rep.gpu_failure), (5, 0, None));
+    assert_eq!((rep.gpu_ops, rep.cpu_ops, rep.gpu_failure), (6, 0, None));
 }

@@ -1,8 +1,9 @@
 //! Retouching effects: a registry of effect ids with their parameter schema, and
 //! a renderer that replays an edit list on the GPU (falling back to the CPU).
 //!
-//! Effects: `exposure`, `blur.box` (M1) and `skin.smooth` (M2: frequency
-//! separation with texture kept). A photo's healed and cloned spots (#151,
+//! Effects: `exposure`, `blur.box` (M1), `skin.smooth` (M2: frequency
+//! separation with texture kept) and `skin.wrinkles` (#11: lightens dark lines,
+//! painted with the wrinkle brush). A photo's healed and cloned spots (#151,
 //! [`heal`]) render first, on the CPU, before the ops. A photo's edits are an [`EditStack`]: the
 //! whole-image ops render first, then each visible layer in order (#91). Every
 //! op of a layer is limited by the layer's mask: `skin.smooth` uses it inside
@@ -18,7 +19,9 @@ pub mod blemish;
 pub mod heal;
 
 use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};
-use evita_gpu::{GpuContext, GpuError, GpuImage, GpuMask, Kernels, SkinParams, cpu, tile};
+use evita_gpu::{
+    GpuContext, GpuError, GpuImage, GpuMask, Kernels, LineParams, SkinParams, cpu, tile,
+};
 use thiserror::Error;
 
 /// One numeric parameter of an effect.
@@ -40,6 +43,9 @@ pub struct EffectSpec {
     pub summary: &'static str,
     pub params: &'static [ParamSpec],
 }
+
+/// The wrinkle brush's effect (#11).
+pub const WRINKLES: &str = "skin.wrinkles";
 
 /// Every effect this build can render.
 pub const EFFECTS: &[EffectSpec] = &[
@@ -64,6 +70,26 @@ pub const EFFECTS: &[EffectSpec] = &[
             default: 0.0,
             integer: true,
         }],
+    },
+    EffectSpec {
+        id: WRINKLES,
+        summary: "Wrinkles: lightens lines up to `width` px wide that are darker than the skin beside them, keeps fine texture",
+        params: &[
+            ParamSpec {
+                name: "amount",
+                min: 0.0,
+                max: 1.0,
+                default: 0.6,
+                integer: false,
+            },
+            ParamSpec {
+                name: "width",
+                min: 2.0,
+                max: 100.0,
+                default: 16.0,
+                integer: false,
+            },
+        ],
     },
     EffectSpec {
         id: "skin.smooth",
@@ -253,6 +279,7 @@ pub enum Kind {
     Exposure { ev: f32 },
     BoxBlur { radius: u32 },
     Skin(SkinParams),
+    Lines(LineParams),
 }
 
 /// One validated, scaled op, ready to render.
@@ -271,6 +298,7 @@ impl Step {
             Kind::Exposure { .. } => 0,
             Kind::BoxBlur { radius } => radius,
             Kind::Skin(sp) => sp.halo(),
+            Kind::Lines(lp) => lp.halo(),
         }
     }
 
@@ -280,6 +308,7 @@ impl Step {
             Kind::Exposure { ev } => cpu::exposure(img, ev),
             Kind::BoxBlur { radius } => cpu::box_blur(img, radius),
             Kind::Skin(sp) => cpu::skin_smooth(img, mask, sp),
+            Kind::Lines(lp) => cpu::lighten_lines(img, lp),
         }
     }
 
@@ -305,6 +334,7 @@ impl Step {
             Kind::Exposure { ev } => k.exposure_into(ctx, enc, src, ev),
             Kind::BoxBlur { radius } => k.box_blur_into(ctx, enc, src, radius),
             Kind::Skin(sp) => return k.skin_smooth_into(ctx, enc, src, mask, sp),
+            Kind::Lines(lp) => k.lighten_lines_into(ctx, enc, src, lp),
         };
         match mask {
             Some(m) => k.blend_into(ctx, enc, src, &fx, m),
@@ -326,6 +356,19 @@ fn skin_params(values: &[f32], scale: f32) -> SkinParams {
     }
 }
 
+/// `skin.wrinkles` at full size: detail finer than about a seventh of the
+/// line width (at least 1.5 px: pores and grain) is kept, and a line is
+/// compared with the skin just past its far edge, which the fine blur widens.
+fn line_params(values: &[f32], scale: f32) -> LineParams {
+    let width = values[1];
+    let sigma_fine = (width / 7.0).max(1.5);
+    LineParams {
+        amount: values[0],
+        sigma_fine: sigma_fine * scale,
+        radius: ((width + sigma_fine) * scale).ceil() as u32,
+    }
+}
+
 fn op_step(i: usize, op: &EditOp, scale: f32, layer: Option<usize>) -> Result<Step, EffectError> {
     let r = resolve(i, op)?;
     let v = &r.values;
@@ -335,6 +378,7 @@ fn op_step(i: usize, op: &EditOp, scale: f32, layer: Option<usize>) -> Result<St
             radius: (v[0] * scale).round() as u32,
         },
         "skin.smooth" => Kind::Skin(skin_params(v, scale)),
+        WRINKLES => Kind::Lines(line_params(v, scale)),
         other => unreachable!("effect {other} is in EFFECTS but has no step"),
     };
     Ok(Step { kind, layer })
@@ -344,13 +388,15 @@ fn op_step(i: usize, op: &EditOp, scale: f32, layer: Option<usize>) -> Result<St
 /// ops, then the ops of each visible layer in order. Pass the stack through
 /// `EditStack::for_render` first (as every renderer does), or whole-image
 /// skin smoothing is not limited to skin. Hidden layers are skipped
-/// (and not validated, like disabled ops).
+/// (and not validated, like disabled ops). Wrinkle ops at amount 0 make no
+/// step, so they leave every pixel exactly as it is.
 pub fn steps(edits: &EditStack, scale: f32) -> Result<Vec<Step>, EffectError> {
     assert!(scale > 0.0 && scale.is_finite(), "scale must be positive");
     let mut out = Vec::new();
     for (i, op) in edits.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
         out.push(op_step(i, op, scale, None)?);
     }
+    let idle = |s: &Step| matches!(s.kind, Kind::Lines(lp) if lp.amount == 0.0);
     for (li, l) in edits.layers.iter().enumerate().filter(|(_, l)| l.visible) {
         for (i, op) in l.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
             out.push(
@@ -361,6 +407,7 @@ pub fn steps(edits: &EditStack, scale: f32) -> Result<Vec<Step>, EffectError> {
             );
         }
     }
+    out.retain(|s| !idle(s));
     Ok(out)
 }
 
@@ -952,6 +999,116 @@ mod tests {
         ] {
             let msg = validate(&global(&[op])).unwrap_err().to_string();
             assert!(msg.contains(want), "{msg}");
+        }
+    }
+
+    /// #11: the wrinkle op changes only pixels under its mask, changes nothing
+    /// at amount 0, and never touches what the mask's AI sources take out.
+    #[test]
+    fn wrinkles_stay_inside_the_painted_area() {
+        use evita_core::{AiSource, Combine, MaskItem, MaskSource};
+        struct RightSideHair;
+        impl AiMasks for RightSideHair {
+            fn has(&self, s: AiSource) -> bool {
+                s == AiSource::Hair
+            }
+            fn raster(&self, s: AiSource, f: Frame) -> Option<Vec<f32>> {
+                self.has(s).then(|| {
+                    (0..f.len())
+                        .map(|i| f32::from(u8::from(f.x0 + (i as u32 % f.w) >= 60)))
+                        .collect()
+                })
+            }
+        }
+        // Skin with a dark line along the whole width.
+        let (w, h) = (100u32, 60u32);
+        let mut src = ImageF32::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let k = if (29..=31).contains(&y) { 0.7 } else { 1.0 };
+                src.set(x, y, [0.6 * k, 0.45 * k, 0.35 * k, 1.0]);
+            }
+        }
+        let paint = Mask {
+            strokes: vec![Stroke {
+                erase: false,
+                radius: 0.08,
+                hardness: 0.7,
+                opacity: 1.0,
+                points: vec![[0.3, 0.3], [0.8, 0.3]],
+            }],
+        };
+        let edits = |amount: f32| {
+            let op = EditOp::new(WRINKLES)
+                .with("amount", amount)
+                .with("width", 6.0);
+            let mut l = layer(1, paint.clone(), &[op]);
+            l.mask.sources.push(MaskItem::new(
+                Combine::Subtract,
+                MaskSource::Ai(AiSource::Hair),
+            ));
+            EditStack {
+                layers: vec![l],
+                ..Default::default()
+            }
+        };
+        let go = |amount| {
+            let o = RenderOptions::default();
+            render_with(&edits(amount), src.clone(), None, o, &RightSideHair).unwrap()
+        };
+        let (out, _) = go(1.0);
+        let painted = paint.rasterize(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                if painted[(y * w + x) as usize] == 0.0 || x >= 60 {
+                    assert_eq!(out.get(x, y), src.get(x, y), "({x},{y}) is protected");
+                }
+            }
+        }
+        let (skin, line) = (src.get(45, 20)[0], src.get(45, 30)[0]);
+        let healed = out.get(45, 30)[0];
+        assert!(skin - healed < 0.3 * (skin - line), "{line} -> {healed}");
+        let (none, rep) = go(0.0);
+        assert_eq!(none, src, "strength 0 is exact");
+        assert_eq!(rep.cpu_ops, 0);
+    }
+
+    /// `cargo test --release -p evita-effects wrinkle_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn wrinkle_cost() {
+        let ctx = GpuContext::new().unwrap();
+        let k = Kernels::new(&ctx);
+        let g = Gpu {
+            ctx: &ctx,
+            kernels: &k,
+        };
+        for (w, h, scale) in [(2048u32, 1365u32, 0.34f32), (6000, 4000, 1.0)] {
+            let img = pattern(w, h);
+            for width in [16.0, 60.0, 100.0] {
+                let op = EditOp::new(WRINKLES).with("width", width);
+                let e = EditStack {
+                    layers: vec![layer(1, dot(0.5, 0.3), &[op])],
+                    ..Default::default()
+                };
+                let o = RenderOptions { scale, frame: None };
+                let ms = |g: Option<Gpu<'_>>| {
+                    let mut best = f64::MAX;
+                    for _ in 0..3 {
+                        let i = img.clone();
+                        let t = std::time::Instant::now();
+                        let r = render_with(&e, i, g, o, &NoAiMasks).unwrap().1;
+                        assert_eq!(r.gpu_failure, None);
+                        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    best
+                };
+                println!(
+                    "wrinkles {w}x{h}, {width} px lines: GPU {:.0} ms, CPU {:.0} ms (upload and readback included)",
+                    ms(Some(g)),
+                    ms(None)
+                );
+            }
         }
     }
 }

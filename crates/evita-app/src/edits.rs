@@ -6,14 +6,18 @@
 //! drag, one stroke or one layer action is one step in History.
 
 use evita_core::{
-    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskSpec, Spot, Stroke,
-    spot::MAX_SPOTS,
+    AiSource, Combine, EditGraph, EditOp, EditStack, Layer, LayerId, MaskItem, MaskSource,
+    MaskSpec, Spot, Stroke, spot::MAX_SPOTS,
 };
 
 /// Effects the panels show, in render order within a target.
 pub const EXPOSURE: &str = "exposure";
 pub const SKIN: &str = "skin.smooth";
-const ORDER: [&str; 2] = [EXPOSURE, SKIN];
+pub use evita_effects::WRINKLES;
+const ORDER: [&str; 3] = [EXPOSURE, WRINKLES, SKIN];
+
+/// The smallest and largest line width the wrinkle brush sets, in px.
+pub const LINE_WIDTH: std::ops::RangeInclusive<f32> = 2.0..=100.0;
 
 /// What the adjustments panel and the brush act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,6 +308,58 @@ impl Edits {
             Target::Layer(id) if self.live.layer(id).is_some() => id,
             _ => self.add_layer(),
         }
+    }
+
+    /// Whether a layer belongs to the wrinkle brush (#11).
+    pub fn is_wrinkle_layer(l: &Layer) -> bool {
+        l.ops.iter().any(|o| o.effect.0 == WRINKLES)
+    }
+
+    /// The layer the wrinkle brush paints into (#11), selected: the selected
+    /// one if it is a wrinkle layer, else the top one there is, else a new one
+    /// for a brush `brush_px` wide (live; the caller commits with the stroke).
+    pub fn wrinkle_layer(&mut self, brush_px: f32) -> LayerId {
+        let id = self
+            .selected_layer()
+            .filter(|l| Self::is_wrinkle_layer(l))
+            .or_else(|| {
+                let mut top_first = self.live.layers.iter().rev();
+                top_first.find(|l| Self::is_wrinkle_layer(l))
+            })
+            .map(|l| l.id);
+        match id {
+            Some(id) => {
+                self.selected = Target::Layer(id);
+                id
+            }
+            None => self.add_wrinkle_layer(brush_px),
+        }
+    }
+
+    /// Add a wrinkle layer (live) and select it. Its line width starts at a
+    /// quarter of the brush, and eyes, brows, lips, mouth and hair are taken
+    /// out of whatever is painted (empty until the face analysis is done).
+    pub fn add_wrinkle_layer(&mut self, brush_px: f32) -> LayerId {
+        let n = self
+            .live
+            .layers
+            .iter()
+            .filter(|l| Self::is_wrinkle_layer(l));
+        let name = match n.count() {
+            0 => "Wrinkles".to_owned(),
+            n => format!("Wrinkles {}", n + 1),
+        };
+        let id = self.add_layer();
+        let l = self.live.layer_mut(id).expect("just added");
+        l.name = name;
+        // After the brush, so they are taken out of the strokes.
+        l.mask.sources.extend(
+            AiSource::FACE_PARTS.map(|a| MaskItem::new(Combine::Subtract, MaskSource::Ai(a))),
+        );
+        let width = (brush_px / 4.0).round();
+        let width = width.clamp(*LINE_WIDTH.start(), *LINE_WIDTH.end());
+        self.set_param(Target::Layer(id), WRINKLES, "width", width);
+        id
     }
 
     /// Make sure the layer has a brush source for strokes (live).
@@ -620,5 +676,42 @@ mod tests {
         assert!(e.stack().is_empty());
         e.redo();
         assert_eq!(e.param(Global, EXPOSURE, "ev"), 1.0);
+    }
+
+    /// #11: the wrinkle brush finds its layer again, never paints on another
+    /// kind, and a stroke with the layer it adds is one undo step.
+    #[test]
+    fn the_wrinkle_brush_paints_on_its_own_layer() {
+        let mut e = Edits::default();
+        let mask = e.add_layer();
+        e.commit("Add mask");
+        let id = e.wrinkle_layer(120.0);
+        assert_ne!(id, mask, "not on the selected ordinary mask");
+        e.add_stroke(id, stroke());
+        e.commit("Wrinkle brush");
+        assert_eq!(e.history(), ["Add mask", "Wrinkle brush"]);
+        assert_eq!(e.selected(), Target::Layer(id));
+        assert_eq!(e.param(Target::Layer(id), WRINKLES, "width"), 30.0);
+        assert!(e.enabled(Target::Layer(id), WRINKLES));
+        // The strokes come first, then the parts are taken out of them.
+        let m = &e.layer(id).unwrap().mask;
+        assert_eq!(m.brush_index(), Some(0));
+        assert_eq!(m.brush().unwrap().strokes.len(), 1);
+        for a in AiSource::FACE_PARTS {
+            let s = m.sources.iter().find(|s| s.source == MaskSource::Ai(a));
+            assert_eq!(s.unwrap().combine, Combine::Subtract, "{a:?}");
+        }
+        // Back to it from another selection; the selected one wins over it.
+        e.select(Target::Layer(mask));
+        assert_eq!(e.wrinkle_layer(500.0), id);
+        let second = e.add_wrinkle_layer(4000.0);
+        assert_eq!(e.param(Target::Layer(second), WRINKLES, "width"), 100.0);
+        assert_eq!(e.layer(second).unwrap().name, "Wrinkles 2");
+        e.select(Target::Layer(id));
+        assert_eq!(e.wrinkle_layer(120.0), id);
+        evita_effects::validate(e.stack()).unwrap();
+        e.revert();
+        assert!(e.undo());
+        assert!(e.layer(id).is_none(), "undo takes the layer back too");
     }
 }

@@ -116,6 +116,7 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 | export-gps | GPS stripped by default and kept when ticked; the edit is in the export; no leftover files; System report has no paths | Mission 5 |
 | big-folder | thumbnails, click-to-ready times, the filmstrip follows the arrow keys | #87, #88 timings |
 | layers | add two masks (button and brush), paint, a different exposure on each; each changes only its own area; delete restores the area exactly; undo/redo of the delete; 10 masks: preview time when the last or the first mask changes, and how many stages re-render | #91 timings |
+| wrinkles | two planted dark lines: painting one with the wrinkle brush softens it and changes nothing outside the stroke; strength 0 is exact; erase, undo, export and project file; on the public portrait, a stroke over the whole face leaves eyes, brows, lips and hair as they are; slider time | #11 (fails without the face-part protection) |
 
 Each mission was checked against its bug: putting #80, #81, #82 or #87 back makes it fail.
 

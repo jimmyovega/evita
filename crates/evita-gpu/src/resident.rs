@@ -81,6 +81,27 @@ impl SkinParams {
     }
 }
 
+/// Line lightening (wrinkles) in pixels of the buffer it runs on (already
+/// scaled for a preview proxy).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineParams {
+    /// 0..1: how much of a line's darkness to take away.
+    pub amount: f32,
+    /// Gaussian sigma of the detail that is left alone (pores, grain).
+    pub sigma_fine: f32,
+    /// How far to each side the skin a line is compared with lies: lines up to
+    /// about this wide are lightened.
+    pub radius: u32,
+}
+
+impl LineParams {
+    /// Pixels of context a tile needs around its core: the fine blur, then
+    /// the points a line is compared with (up to 1.2 radii along, 1 across).
+    pub fn halo(&self) -> u32 {
+        3 * box_radius(self.sigma_fine) + 2 * self.radius + 2
+    }
+}
+
 /// Box radius whose three passes approximate a Gaussian of `sigma`
 /// (variance of n boxes of width 2r+1 is n((2r+1)² − 1)/12).
 pub fn box_radius(sigma: f32) -> u32 {
@@ -374,6 +395,39 @@ impl Kernels {
                 (3, Res::Buf(mask_buf)),
                 (4, Res::Buf(&gf.buf)),
                 (5, Res::Buf(&gc.buf)),
+            ],
+        );
+        dst
+    }
+
+    /// Lighten lines darker than the skin on both sides of them. Matches
+    /// [`crate::cpu::lighten_lines`].
+    pub fn lighten_lines_into(
+        &self,
+        ctx: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        src: &GpuImage,
+        lp: LineParams,
+    ) -> GpuImage {
+        let (w, h) = (src.width, src.height);
+        let tmp = self.new_image(ctx, w, h);
+        let fine = self.new_image(ctx, w, h);
+        self.box_passes(ctx, enc, src, &tmp, &fine, box_radius(lp.sigma_fine), 3);
+        drop(tmp);
+        let dst = self.new_image(ctx, w, h);
+        self.dispatch(
+            ctx,
+            enc,
+            &self.lighten_lines,
+            Params {
+                radius: lp.radius,
+                value: lp.amount,
+                ..Params::whole(w, h)
+            },
+            &[
+                (0, Res::Buf(&src.buf)),
+                (1, Res::Buf(&dst.buf)),
+                (4, Res::Buf(&fine.buf)),
             ],
         );
         dst

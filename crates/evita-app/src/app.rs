@@ -48,6 +48,8 @@ enum Tool {
     Heal,
     /// Heals the blemishes inside a painted stroke (#151).
     Blemish,
+    /// Softens the lines painted over (#11): paints a wrinkle layer's mask.
+    Wrinkle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,7 +567,16 @@ impl EditorApp {
         let e = &mut self.photos[cur.index].edits;
         if keep {
             cur.preview.end_stroke();
-            let label = if p.stroke.erase { "Erase" } else { "Brush" };
+            let label = if p.stroke.erase {
+                "Erase"
+            } else if e
+                .layer(p.layer)
+                .is_some_and(crate::edits::Edits::is_wrinkle_layer)
+            {
+                "Wrinkle brush"
+            } else {
+                "Brush"
+            };
             e.add_stroke(p.layer, p.stroke);
             e.commit(label);
         } else {
@@ -603,6 +614,8 @@ impl EditorApp {
                         Some(Tool::Heal)
                     } else if i.consume_key(Modifiers::NONE, Key::K) {
                         Some(Tool::Blemish)
+                    } else if i.consume_key(Modifiers::NONE, Key::W) {
+                        Some(Tool::Wrinkle)
                     } else {
                         None
                     },
@@ -738,7 +751,7 @@ impl EditorApp {
                 if ui.button("System report…").clicked() {
                     self.report = Some(privacy::system_report(&self.report_info()));
                 }
-                ui.label("Shortcuts: B brush · E eraser · H hand · [ ] size · \\ split · M mask · F fit · 1 100% · Left/Right arrows photos · Esc cancel stroke. Hold Space or use the middle button to pan.");
+                ui.label("Shortcuts: B brush · W wrinkle brush · E eraser · H hand · [ ] size · \\ split · M mask · F fit · 1 100% · Left/Right arrows photos · Esc cancel stroke. Hold Space or use the middle button to pan.");
             });
         });
     }
@@ -824,15 +837,34 @@ impl EditorApp {
         ui.add(egui::Slider::new(&mut self.brush.hardness, 0.0..=1.0).text("Hardness"));
         ui.add(egui::Slider::new(&mut self.brush.opacity, 0.05..=1.0).text("Opacity"));
         let target = match self.photos[i].edits.selected_layer() {
+            _ if self.tool == Tool::Wrinkle => "Paints on: a wrinkle mask".to_owned(),
             Some(l) => format!("Paints on: {}", l.name),
             None => "Paints on: a new mask".to_owned(),
         };
         ui.label(egui::RichText::new(target).weak());
 
         ui.add_space(8.0);
-        ui.heading("Spots");
-        ui.selectable_value(&mut self.tool, Tool::Blemish, "Blemish brush (K)")
-            .on_hover_text("Paint over skin: the blemishes inside the stroke are healed and the skin between them is left alone; eyes, brows, lips and nostrils never are");
+        ui.heading("Skin brushes");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tool, Tool::Blemish, "Blemish brush (K)")
+                .on_hover_text("Paint over skin: the blemishes inside the stroke are healed and the skin between them is left alone; eyes, brows, lips and nostrils never are");
+            ui.selectable_value(&mut self.tool, Tool::Wrinkle, "Wrinkle brush (W)")
+                .on_hover_text("Paint over lines: the ones darker than the skin beside them get lighter, pores stay; eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
+        });
+        if self.tool == Tool::Wrinkle {
+            let note =
+                "Paint over the lines to soften. Strength and line width are in Adjustments above.";
+            ui.label(egui::RichText::new(note).weak());
+            if ui
+                .button("New wrinkle mask")
+                .on_hover_text("Paint other lines with their own strength and line width")
+                .clicked()
+            {
+                self.photos[i].edits.add_wrinkle_layer(self.brush.size);
+                changed = true;
+                commit = Some("Add wrinkle mask");
+            }
+        }
         let out = spots::panel(
             ui,
             &mut self.photos[i].edits,
@@ -1040,7 +1072,7 @@ impl EditorApp {
         }
 
         // ---- painting ----
-        let brushing = matches!(self.tool, Tool::Brush | Tool::Eraser) && !space;
+        let brushing = matches!(self.tool, Tool::Brush | Tool::Eraser | Tool::Wrinkle) && !space;
         let healing = self.tool == Tool::Heal && !space;
         let blemishing = self.tool == Tool::Blemish && !space;
         let can_paint = brushing;
@@ -1168,7 +1200,11 @@ impl EditorApp {
             // (recorded with the stroke as one undo step).
             let pi = cur.index;
             let edits = &mut self.photos[pi].edits;
-            let layer_id = edits.brush_layer();
+            let layer_id = if self.tool == Tool::Wrinkle {
+                edits.wrinkle_layer(self.brush.size)
+            } else {
+                edits.brush_layer()
+            };
             edits.ensure_brush(layer_id);
             // Painting on a mask that is off turns it back on, in the same
             // undo step as the stroke (#138): otherwise the stroke is invisible.

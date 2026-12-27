@@ -68,6 +68,8 @@ pub enum LayerError {
     Mask(#[from] MaskError),
     #[error(transparent)]
     Spots(#[from] crate::spot::SpotError),
+    #[error("layer {id}: a preset can't hold healed or cloned spots")]
+    SpotsInPreset { id: u32 },
 }
 
 /// Identifies a layer within one photo's edits; stable across reorders.
@@ -633,6 +635,11 @@ pub struct Layer {
     pub mask: MaskSpec,
     #[serde(default)]
     pub ops: Vec<EditOp>,
+    /// Healed and cloned spots (#151), which make this a blemish layer. The
+    /// spots of every visible layer render first, before any op, and the mask
+    /// doesn't limit them. They belong to the photo: presets never hold them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spots: Option<Vec<Spot>>,
 }
 
 fn default_color() -> [u8; 3] {
@@ -649,6 +656,7 @@ impl Layer {
             color: PALETTE[(id.0 as usize).saturating_sub(1) % PALETTE.len()],
             mask: MaskSpec::from_brush(Mask::default()),
             ops: Vec::new(),
+            spots: None,
         }
     }
 
@@ -668,15 +676,11 @@ pub struct EditStack {
     /// Local layers, applied in order after the global ops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
-    /// Healed and cloned spots (#151), rendered first, in order. They belong
-    /// to the photo: presets never hold them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spots: Vec<Spot>,
 }
 
 impl EditStack {
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.layers.is_empty() && self.spots.is_empty()
+        self.ops.is_empty() && self.layers.is_empty()
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {
@@ -705,8 +709,14 @@ impl EditStack {
 
     /// Check limits, ids and masks (done for every project and preset read).
     pub fn validate(&self) -> Result<(), LayerError> {
-        validate_layers(&self.layers)?;
-        Ok(crate::spot::validate_spots(&self.spots)?)
+        validate_layers(&self.layers)
+    }
+
+    /// The healed and cloned spots to render (before everything else): those
+    /// of the visible layers, in layer order.
+    pub fn visible_spots(&self) -> Vec<Spot> {
+        let on = self.layers.iter().filter(|l| l.visible);
+        on.flat_map(|l| l.spots.iter().flatten()).copied().collect()
     }
 }
 
@@ -759,6 +769,7 @@ impl EditStack {
                 color: PALETTE[0],
                 mask,
                 ops: vec![op.clone()],
+                spots: None,
             });
             next -= 1;
         }
@@ -768,7 +779,6 @@ impl EditStack {
                 .into_iter()
                 .chain(self.layers.iter().cloned())
                 .collect(),
-            spots: self.spots.clone(),
         })
     }
 }
@@ -803,7 +813,12 @@ pub fn validate_layers(layers: &[Layer]) -> Result<(), LayerError> {
     if points > MAX_PHOTO_POINTS {
         return Err(LayerError::TooManyPoints(points));
     }
-    Ok(())
+    let spots: Vec<Spot> = layers
+        .iter()
+        .flat_map(|l| l.spots.iter().flatten())
+        .copied()
+        .collect();
+    Ok(crate::spot::validate_spots(&spots)?)
 }
 
 #[cfg(test)]
@@ -1114,20 +1129,17 @@ mod tests {
         let plain = EditStack {
             ops: vec![exposure.clone()],
             layers: vec![user.clone()],
-            spots: Vec::new(),
         };
         assert!(matches!(plain.for_render(), Cow::Borrowed(_)));
         let everywhere = EditStack {
             ops: vec![exposure.clone(), skin.clone().with(EVERYWHERE, 1.0)],
             layers: Vec::new(),
-            spots: Vec::new(),
         };
         assert!(matches!(everywhere.for_render(), Cow::Borrowed(_)));
 
         let s = EditStack {
             ops: vec![exposure.clone(), skin.clone(), blur.clone()],
             layers: vec![user.clone()],
-            spots: Vec::new(),
         };
         let r = s.for_render();
         assert_eq!(r.ops, [exposure]);

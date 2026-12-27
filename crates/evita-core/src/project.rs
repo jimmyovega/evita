@@ -29,6 +29,8 @@
 //!   it renders as before except that it now takes in the neck. A version
 //!   bump so that older builds say "update Evita" instead of a field error.
 //!   Also new in 4: a photo's healed and cloned spots (#151).
+//! - **5** (M4, #151): spots belong to a blemish layer ([`Layer::spots`]). A
+//!   version 4 photo's spots move into a layer of their own on load.
 //!
 //! Files are always written as the current version.
 
@@ -46,9 +48,9 @@ use std::{
 use thiserror::Error;
 
 /// The project-file version this build writes and reads.
-pub const PROJECT_VERSION: u32 = 4;
+pub const PROJECT_VERSION: u32 = 5;
 /// The preset-file version this build writes and reads.
-pub const PRESET_VERSION: u32 = 4;
+pub const PRESET_VERSION: u32 = 5;
 /// The oldest project and preset version this build still reads (migrated).
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -115,9 +117,9 @@ pub struct ProjectImage {
     /// Local adjustment layers, after the whole-image ops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
-    /// Healed and cloned spots (#151).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub spots: Vec<Spot>,
+    /// A version 4 file's spots, moved into a layer when read. Never written.
+    #[serde(default, skip_serializing)]
+    spots: Vec<Spot>,
 }
 
 impl ProjectImage {
@@ -126,7 +128,7 @@ impl ProjectImage {
             source: source.into(),
             ops: edits.ops,
             layers: edits.layers,
-            spots: edits.spots,
+            spots: Vec::new(),
         }
     }
 
@@ -135,8 +137,26 @@ impl ProjectImage {
         EditStack {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
-            spots: self.spots.clone(),
         }
+    }
+
+    /// Version 4 kept spots beside the layers: move them into a blemish layer
+    /// under the others.
+    fn spots_to_layer(&mut self) {
+        let spots = std::mem::take(&mut self.spots);
+        if spots.is_empty() {
+            return;
+        }
+        if self.layers.len() >= crate::layer::MAX_LAYERS {
+            // No room for one more: the lowest visible layer holds them.
+            let i = self.layers.iter().position(|l| l.visible).unwrap_or(0);
+            self.layers[i].spots = Some(spots);
+            return;
+        }
+        let id = self.edits().next_id();
+        let mut l = Layer::new(id, "Blemishes");
+        l.spots = Some(spots);
+        self.layers.insert(0, l);
     }
 }
 
@@ -186,7 +206,6 @@ impl Preset {
         EditStack {
             ops: self.ops.clone(),
             layers: self.layers.clone(),
-            spots: Vec::new(),
         }
     }
 
@@ -207,6 +226,10 @@ impl Preset {
         };
         check_str("preset", &p.name)?;
         check_edits("preset", &p.ops, &p.layers)?;
+        if let Some(l) = p.layers.iter().find(|l| l.spots.is_some()) {
+            let e = crate::layer::LayerError::SpotsInPreset { id: l.id.0 };
+            return Err(ProjectError::Layers(e, "preset"));
+        }
         if version < 3 {
             smooth_everywhere(&mut p.ops);
         }
@@ -257,6 +280,7 @@ impl Project {
         // One of each AI source per mask (#140), for files written before.
         for img in &mut p.images {
             crate::layer::dedup_mask_sources(&mut img.layers);
+            img.spots_to_layer();
             if version < 3 {
                 smooth_everywhere(&mut img.ops);
             }
@@ -815,28 +839,61 @@ mod tests {
         assert!(crate::layer::smooths_detected_skin(&back.images[0].ops[0]));
     }
 
-    /// #151: spots round-trip with their photo; bad ones are refused; presets
-    /// never hold them.
-    #[test]
-    fn spots_round_trip_and_are_checked() {
-        use crate::spot::{Spot, SpotMode};
-        let mut p = sample();
-        p.images[0].spots = vec![Spot {
+    fn a_spot() -> Spot {
+        Spot {
             at: [0.3, 0.2],
             radius: 0.01,
             offset: [0.0, 0.04],
-            mode: SpotMode::Clone,
-        }];
+            mode: crate::spot::SpotMode::Clone,
+        }
+    }
+
+    /// #151: spots round-trip with their layer; bad ones are refused; presets
+    /// never hold them.
+    #[test]
+    fn spots_round_trip_and_are_checked() {
+        let mut p = sample();
+        let mut l = Layer::new(LayerId(77), "Blemishes");
+        l.spots = Some(vec![a_spot()]);
+        p.images[0].layers.push(l.clone());
         let json = p.to_json();
         assert!(json.contains("\"spots\""), "{json}");
         assert_eq!(Project::from_json(json.as_bytes()).unwrap(), p);
-        assert_eq!(p.images[0].edits().spots, p.images[0].spots);
+        assert_eq!(p.images[0].edits().visible_spots(), [a_spot()]);
         let bad = json.replace("0.01", "0.9");
         let e = Project::from_json(bad.as_bytes()).unwrap_err().to_string();
         assert!(e.contains("spot 0") && e.contains("radius"), "{e}");
         assert!(!sample().to_json().contains("spots"), "none: not written");
+        // An empty blemish layer stays one.
+        p.images[0].layers.last_mut().unwrap().spots = Some(Vec::new());
+        assert_eq!(Project::from_json(p.to_json().as_bytes()).unwrap(), p);
         let pr = Preset::from_json(br#"{"version":4,"spots":[]}"#);
         assert!(pr.is_err(), "presets have no spots");
+        let mut pr = Preset::new("x", vec![]);
+        pr.layers = vec![l];
+        let e = Preset::from_json(pr.to_json().as_bytes()).unwrap_err();
+        assert!(e.to_string().contains("layer 77"), "{e}");
+    }
+
+    /// #151: a version 4 file's spots get a layer of their own, under the
+    /// others; hiding that layer hides them.
+    #[test]
+    fn version_4_spots_move_into_a_blemish_layer() {
+        let v4 = br#"{"version":4,"images":[{"source":"a.jpg","ops":[],
+            "layers":[{"id":3,"name":"Mask 3"}],
+            "spots":[{"at":[0.3,0.2],"radius":0.01,"offset":[0.0,0.04],"mode":"clone"}]}]}"#;
+        let p = Project::from_json(v4).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION);
+        let mut e = p.images[0].edits();
+        assert_eq!(e.layers.len(), 2);
+        assert_eq!(e.layers[0].name, "Blemishes");
+        assert_eq!(e.layers[0].spots.as_deref(), Some(&[a_spot()][..]));
+        assert_eq!(e.layers[1].id, LayerId(3));
+        assert_eq!(e.visible_spots(), [a_spot()]);
+        e.layers[0].visible = false;
+        assert!(e.visible_spots().is_empty());
+        // Saved and read again: the same, not moved twice.
+        assert_eq!(Project::from_json(p.to_json().as_bytes()).unwrap(), p);
     }
 
     /// #152: face-part sources round-trip; a version 3 file's Face source
@@ -973,9 +1030,12 @@ mod tests {
     fn versions_are_checked_first() {
         // Newer file with fields this build doesn't know: the message is about
         // the version, not the field.
-        let newer = br#"{"version": 5, "images": [], "groups": {}}"#;
+        let newer = br#"{"version": 99, "images": [], "groups": {}}"#;
         let e = Project::from_json(newer).unwrap_err().to_string();
-        assert!(e.contains("version 5") && e.contains("Update Evita"), "{e}");
+        assert!(
+            e.contains("version 99") && e.contains("Update Evita"),
+            "{e}"
+        );
         for bad in [&br#"{"version": 0}"#[..], br#"{"images": []}"#] {
             let e = Project::from_json(bad).unwrap_err().to_string();
             assert!(e.contains("unsupported version"), "{e}");

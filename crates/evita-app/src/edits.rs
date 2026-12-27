@@ -178,6 +178,10 @@ impl Edits {
     /// Copy a layer (mask and adjustments) right after it and select the copy.
     pub fn duplicate_layer(&mut self, id: LayerId) -> Option<LayerId> {
         let i = self.live.layer_index(id)?;
+        let spots = self.live.layers[i].spots.as_ref().map_or(0, Vec::len);
+        if self.spot_count() + spots > MAX_SPOTS {
+            return None;
+        }
         let new = self.live.next_id();
         let mut copy = self.live.layers[i].clone();
         copy.id = new;
@@ -244,45 +248,92 @@ impl Edits {
         self.live.layer_mut(id).map(|l| &mut l.mask)
     }
 
-    /// Add an AI source (by reference) to a layer's mask.
-    /// The photo's healed and cloned spots (#151), live.
-    pub fn spots(&self) -> &[Spot] {
-        &self.live.spots
+    // ---- blemish layers (#151) ------------------------------------------
+
+    /// Whether a layer holds healed and cloned spots.
+    pub fn is_blemish_layer(l: &Layer) -> bool {
+        l.spots.is_some()
     }
 
-    /// Add a spot (live; the caller commits). `false` at the limit.
+    /// The layer the next spot goes to, if there is one: the selected one if
+    /// it is a blemish layer, else the top one.
+    pub fn find_blemish_layer(&self) -> Option<LayerId> {
+        self.selected_layer()
+            .filter(|l| Self::is_blemish_layer(l))
+            .or_else(|| {
+                let mut top_first = self.live.layers.iter().rev();
+                top_first.find(|l| Self::is_blemish_layer(l))
+            })
+            .map(|l| l.id)
+    }
+
+    /// Add an empty blemish layer (live) and select it.
+    pub fn add_blemish_layer(&mut self) -> LayerId {
+        let layers = self.live.layers.iter();
+        let name = match layers.filter(|l| Self::is_blemish_layer(l)).count() {
+            0 => "Blemishes".to_owned(),
+            n => format!("Blemishes {}", n + 1),
+        };
+        let id = self.add_layer();
+        let l = self.live.layer_mut(id).expect("just added");
+        l.name = name;
+        l.mask = MaskSpec::default();
+        l.spots = Some(Vec::new());
+        id
+    }
+
+    /// The spots of the layer the blemish tool works on.
+    pub fn spots(&self) -> &[Spot] {
+        self.find_blemish_layer()
+            .and_then(|id| self.live.layer(id)?.spots.as_deref())
+            .unwrap_or(&[])
+    }
+
+    fn spots_mut(&mut self) -> Option<&mut Vec<Spot>> {
+        let id = self.find_blemish_layer()?;
+        self.live.layer_mut(id)?.spots.as_mut()
+    }
+
+    fn spot_count(&self) -> usize {
+        let spots = self.live.layers.iter().filter_map(|l| l.spots.as_ref());
+        spots.map(Vec::len).sum()
+    }
+
+    /// Add a spot to its layer, which is made if there is none, switched on
+    /// and selected (live; the caller commits). `false` at the limit.
     pub fn add_spot(&mut self, s: Spot) -> bool {
-        if self.live.spots.len() >= MAX_SPOTS {
+        if self.spot_count() >= MAX_SPOTS {
             return false;
         }
-        self.live.spots.push(s);
+        let id = match self.find_blemish_layer() {
+            Some(id) => id,
+            None => self.add_blemish_layer(),
+        };
+        self.selected = Target::Layer(id);
+        // A spot on a layer that is off would be invisible.
+        self.set_visible(id, true);
+        self.spots_mut().expect("just made sure").push(s);
         true
     }
 
-    /// Add spots, as many as there is room for; how many were added (live).
-    pub fn add_spots(&mut self, spots: impl IntoIterator<Item = Spot>) -> usize {
-        let room = MAX_SPOTS.saturating_sub(self.live.spots.len());
-        let before = self.live.spots.len();
-        self.live.spots.extend(spots.into_iter().take(room));
-        self.live.spots.len() - before
-    }
-
-    /// Remove spot `i` (live).
+    /// Remove spot `i` of the layer the tool works on (live).
     pub fn remove_spot(&mut self, i: usize) {
-        if i < self.live.spots.len() {
-            self.live.spots.remove(i);
+        if let Some(s) = self.spots_mut().filter(|s| i < s.len()) {
+            s.remove(i);
         }
     }
 
-    /// Remove every spot (live).
+    /// Remove every spot of that layer (live).
     pub fn clear_spots(&mut self) {
-        self.live.spots.clear();
+        if let Some(s) = self.spots_mut() {
+            s.clear();
+        }
     }
 
     /// Move spot `i`'s centre to `at` (long-edge units, clamped to the
     /// photo), keeping its source offset (live).
     pub fn move_spot(&mut self, i: usize, at: [f32; 2], max: [f32; 2]) {
-        if let Some(s) = self.live.spots.get_mut(i) {
+        if let Some(s) = self.spots_mut().and_then(|s| s.get_mut(i)) {
             s.at = [at[0].clamp(0.0, max[0]), at[1].clamp(0.0, max[1])];
             // The source stays on the photo too.
             s.offset = [
@@ -292,6 +343,7 @@ impl Edits {
         }
     }
 
+    /// Add an AI source (by reference) to a layer's mask.
     pub fn add_ai_source(&mut self, id: LayerId, source: AiSource, combine: Combine) {
         if let Some(m) = self.mask_mut(id)
             && m.sources.len() < evita_core::layer::MAX_MASK_SOURCES
@@ -302,10 +354,18 @@ impl Edits {
     }
 
     /// The layer the brush paints into: the selected one, or a new layer if
-    /// the whole image is selected (live; the caller commits with the stroke).
+    /// the whole image or a blemish layer, which has no mask, is selected
+    /// (live; the caller commits with the stroke).
     pub fn brush_layer(&mut self) -> LayerId {
         match self.selected {
-            Target::Layer(id) if self.live.layer(id).is_some() => id,
+            Target::Layer(id)
+                if self
+                    .live
+                    .layer(id)
+                    .is_some_and(|l| !Self::is_blemish_layer(l)) =>
+            {
+                id
+            }
             _ => self.add_layer(),
         }
     }
@@ -493,7 +553,7 @@ mod tests {
         assert_eq!(e.spots()[0].at, [0.2, 0.3]);
         assert!(e.redo());
         assert_eq!(e.spots()[0].at, [0.9, 0.66]);
-        assert_eq!(e.committed().spots, e.spots());
+        assert_eq!(e.committed().visible_spots(), e.spots());
     }
 
     #[test]
@@ -680,6 +740,48 @@ mod tests {
         assert!(e.stack().is_empty());
         e.redo();
         assert_eq!(e.param(Global, EXPOSURE, "ev"), 1.0);
+    }
+
+    /// #151: spots go to a layer of their own, made with the first one in the
+    /// same undo step; another blemish layer keeps its own; the mask brush
+    /// never paints on one.
+    #[test]
+    fn spots_live_on_their_own_layers() {
+        let s = |x: f32| Spot {
+            at: [x, 0.3],
+            radius: 0.01,
+            offset: [0.03, 0.0],
+            mode: evita_core::SpotMode::Heal,
+        };
+        let mut e = Edits::default();
+        let mask = e.add_layer();
+        e.commit("Add mask");
+        assert!(e.add_spot(s(0.2)));
+        e.commit("Heal spot");
+        assert_eq!(e.history(), ["Add mask", "Heal spot"]);
+        let first = e.find_blemish_layer().unwrap();
+        assert_ne!(first, mask);
+        assert_eq!(e.selected(), Target::Layer(first));
+        assert_eq!(e.layer(first).unwrap().name, "Blemishes");
+        // From another selection, back to the same layer; switched on again.
+        e.select(Target::Layer(mask));
+        e.set_visible(first, false);
+        assert!(e.stack().visible_spots().is_empty());
+        assert!(e.add_spot(s(0.4)));
+        assert_eq!(e.find_blemish_layer(), Some(first));
+        assert_eq!(e.stack().visible_spots().len(), 2);
+        let second = e.add_blemish_layer();
+        assert_eq!(e.layer(second).unwrap().name, "Blemishes 2");
+        assert!(e.spots().is_empty());
+        assert!(e.add_spot(s(0.6)));
+        assert_eq!((e.spots().len(), e.stack().visible_spots().len()), (1, 3));
+        // Neither brush paints on it.
+        assert!(![first, second].contains(&e.brush_layer()));
+        e.select(Target::Layer(second));
+        assert!(![first, second].contains(&e.wrinkle_layer(60.0)));
+        e.delete_layer(second);
+        assert_eq!(e.stack().visible_spots().len(), 2);
+        evita_effects::validate(e.stack()).unwrap();
     }
 
     /// #11: the wrinkle brush finds its layer again, never paints on another

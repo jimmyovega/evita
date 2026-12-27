@@ -559,7 +559,7 @@ impl Preview {
         let t = Instant::now();
         let edits = &*edits.for_render();
         let steps = steps(edits, self.scale).map_err(|e| e.to_string())?;
-        self.sync_spots(&edits.spots);
+        self.sync_spots(&edits.visible_spots());
         let live_layer = self.live.as_ref().map(|l| l.layer);
         for l in &edits.layers {
             // A live stroke keeps writing into its cached GPU mask; don't
@@ -810,8 +810,9 @@ impl DetailJob {
         let steps = steps(edits, scale).map_err(|e| e.to_string())?;
         let (fw, fh) = (full.width() as f32, full.height() as f32);
         // Context for the ops' blurs, and for spots whose source lies outside.
+        let spots = edits.visible_spots();
         let halo_full = (steps.iter().map(|s| s.halo()).sum::<u32>() as f32 / scale).ceil()
-            + (heal::reach(&edits.spots) * fw.max(fh)).ceil();
+            + (heal::reach(&spots) * fw.max(fh)).ceil();
         let input = region.expand(halo_full).intersect(egui::Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(fw, fh),
@@ -845,7 +846,7 @@ impl DetailJob {
             h: ch,
         };
         let mut crop = crop;
-        heal::apply(&mut crop, &edits.spots, frame);
+        heal::apply(&mut crop, &spots, frame);
         let (k, ctx) = (&sh.kernels, &sh.ctx);
         let src = k.upload(ctx, &crop);
         let mut rasters = layer_rasters(edits, &steps, frame, &*ai);

@@ -18,7 +18,7 @@ pub mod cpu;
 pub mod resident;
 pub mod tile;
 
-pub use resident::{GpuImage, GpuMask, LineParams, Overlay, SkinParams, box_radius};
+pub use resident::{GpuImage, GpuMask, LineParams, LinePass, Overlay, SkinParams, box_radius};
 
 use evita_core::ImageF32;
 use std::sync::mpsc;

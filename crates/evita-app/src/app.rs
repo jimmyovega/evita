@@ -851,10 +851,27 @@ impl EditorApp {
             ui.selectable_value(&mut self.tool, Tool::Wrinkle, "Wrinkle brush (W)")
                 .on_hover_text("Paint over lines: the ones darker than the skin beside them get lighter, pores stay; eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
         });
+        // The brush's own settings, right under its button (also while its mask
+        // is selected, e.g. with the eraser).
+        let e = &mut self.photos[i].edits;
+        let wrinkles = e.find_wrinkle_layer().filter(|id| {
+            self.tool == Tool::Wrinkle || e.selected() == crate::edits::Target::Layer(*id)
+        });
+        if let Some(id) = wrinkles {
+            let name = e.layer(id).map(|l| l.name.clone()).unwrap_or_default();
+            ui.label(egui::RichText::new(name).strong());
+            let out = masks::wrinkle_settings(ui, e, crate::edits::Target::Layer(id));
+            changed |= out.changed;
+            commit = commit.or(out.commit);
+            if let Some(l) = out.commit_on_release {
+                self.pending_commit = Some(l);
+            }
+        }
         if self.tool == Tool::Wrinkle {
-            let note =
-                "Paint over the lines to soften. Strength and line width are in Adjustments above.";
-            ui.label(egui::RichText::new(note).weak());
+            if wrinkles.is_none() {
+                let note = "Paint over the lines to soften. Strength and line width show here after the first stroke.";
+                ui.label(egui::RichText::new(note).weak());
+            }
             if ui
                 .button("New wrinkle mask")
                 .on_hover_text("Paint other lines with their own strength and line width")

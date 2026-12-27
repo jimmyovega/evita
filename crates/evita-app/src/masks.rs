@@ -323,9 +323,6 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
         None => "Adjustments: Whole image".to_owned(),
     };
     ui.label(egui::RichText::new(title).strong());
-    if e.selected_layer().is_some_and(Edits::is_wrinkle_layer) {
-        out.merge(wrinkle_settings(ui, e, t));
-    }
 
     ui.heading("Light");
     let mut ev = e.param(t, EXPOSURE, "ev");
@@ -378,11 +375,10 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
     out
 }
 
-/// The settings of a wrinkle layer (#11), first among its adjustments: they
-/// are what the wrinkle brush is for.
-fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome {
+/// The settings of a wrinkle layer (#11), shown under the wrinkle brush's
+/// button.
+pub fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome {
     let mut out = Outcome::default();
-    ui.heading("Wrinkles");
     let mut on = e.enabled(t, WRINKLES);
     if ui.checkbox(&mut on, "Soften wrinkles").changed() {
         e.set_enabled(t, WRINKLES, on);
@@ -418,7 +414,6 @@ fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome {
             out.commit = Some(label);
         }
     }
-    ui.add_space(8.0);
     out
 }
 

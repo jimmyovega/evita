@@ -135,8 +135,10 @@ pub fn skin_smooth(img: &ImageF32, mask: Option<&[f32]>, p: crate::SkinParams) -
 /// See `lighten_lines` in kernels.wgsl.
 const LINE_FROM: f32 = 0.015;
 const LINE_FULL: f32 = 0.06;
-const POINTS_FROM: f32 = 0.3;
-const POINTS_FULL: f32 = 0.8;
+const POINTS_FROM: f32 = 0.5;
+const POINTS_FULL: f32 = 0.9;
+const DEEP_FROM: f32 = 0.6;
+const DEEP_FULL: f32 = 0.85;
 #[allow(clippy::approx_constant)] // The same rounded values as the shader.
 const DIRECTIONS: [[f32; 2]; 8] = [
     [1.0, 0.0],
@@ -149,17 +151,36 @@ const DIRECTIONS: [[f32; 2]; 8] = [
     [-0.92388, 0.38268],
 ];
 
+fn smoothstep(from: f32, to: f32, v: f32) -> f32 {
+    let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Lighten long, thin lines darker than the skin on both sides of them
-/// (wrinkles); see `lighten_lines` in kernels.wgsl. Nothing gets darker, and
-/// spots, pores, edges and wide shading stay as they are.
+/// (wrinkles); see `lighten_lines` in kernels.wgsl. One pass per line width,
+/// narrow to wide. Nothing gets darker, and spots, pores, edges and wide
+/// shading stay as they are.
 pub fn lighten_lines(img: &ImageF32, p: crate::LineParams) -> ImageF32 {
+    let passes = p.passes();
+    // How dark a line is, is judged on the photo, not on what the narrower
+    // passes made of it.
+    let photo = gaussian(img, passes[0].sigma_fine);
+    let mut out = img.clone();
+    for pass in passes {
+        out = lighten_width(&out, &photo, p.amount, pass);
+    }
+    out
+}
+
+fn lighten_width(img: &ImageF32, photo: &ImageF32, amount: f32, p: crate::LinePass) -> ImageF32 {
+    let photo = photo.pixels().as_chunks::<4>().0;
     let (w, h) = (img.width() as isize, img.height() as isize);
     let fine = gaussian(img, p.sigma_fine);
+    let soft = box_blur(&box_blur(&fine, p.soft), p.soft);
     let fine = fine.pixels().as_chunks::<4>().0;
-    let luma: Vec<f32> = fine
-        .iter()
-        .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
-        .collect();
+    let soft = soft.pixels().as_chunks::<4>().0;
+    let luma = |c: &[f32]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let tone: Vec<f32> = soft.iter().map(|c| luma(c)).collect();
     // Per direction: the offset to one side, and to the five points along.
     let r = p.radius as f32;
     let px = |v: f32| (v + 0.5).floor() as isize;
@@ -173,37 +194,56 @@ pub fn lighten_lines(img: &ImageF32, p: crate::LineParams) -> ImageF32 {
     let stride = w as usize * 4;
     std::thread::scope(|s| {
         for (chunk_i, chunk) in out.pixels_mut().chunks_mut(rows * stride).enumerate() {
-            let (luma, offsets) = (&luma, &offsets);
+            let (tone, offsets) = (&tone, &offsets);
             s.spawn(move || {
                 let at = |x: isize, y: isize| (y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize;
                 for (i, px) in chunk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let (x, y) = (i as isize % w, (chunk_i * rows) as isize + i as isize / w);
-                    let mut lift = [0f32; 3];
+                    let here = tone[at(x, y)];
+                    // The skin beside the line, over the directions it could
+                    // run in, weighted by how clearly it does.
+                    let (mut side, mut weight, mut found) = ([0f32; 4], 0.0, 0.0f32);
                     for ((sx, sy), along) in offsets {
                         let mut line = 0.0;
-                        for (ax, ay) in along {
+                        for (n, (ax, ay)) in along.iter().enumerate() {
+                            // Too few of the points left to reach POINTS_FROM.
+                            if line + (5 - n) as f32 <= 5.0 * POINTS_FROM {
+                                break;
+                            }
                             let (qx, qy) = (x + ax, y + ay);
-                            let base = luma[at(qx + sx, qy + sy)].min(luma[at(qx - sx, qy - sy)]);
-                            let rel = (base - luma[at(qx, qy)]) / base.max(1e-4);
+                            let base = tone[at(qx + sx, qy + sy)].min(tone[at(qx - sx, qy - sy)]);
+                            let rel = (base - tone[at(qx, qy)]) / base.max(1e-4);
                             line += ((rel - LINE_FROM) / (LINE_FULL - LINE_FROM)).clamp(0.0, 1.0);
                         }
-                        let t = ((line / 5.0 - POINTS_FROM) / (POINTS_FULL - POINTS_FROM))
-                            .clamp(0.0, 1.0);
-                        if t == 0.0 {
+                        let g = smoothstep(POINTS_FROM, POINTS_FULL, line / 5.0);
+                        if g == 0.0 {
                             continue;
                         }
-                        let g = t * t * (3.0 - 2.0 * t);
-                        let (here, a, b) = (
-                            fine[at(x, y)],
-                            fine[at(x + sx, y + sy)],
-                            fine[at(x - sx, y - sy)],
-                        );
+                        let (a, b) = (at(x + sx, y + sy), at(x - sx, y - sy));
+                        let base = tone[a].min(tone[b]);
+                        let k = g * (base - here).max(0.0) / base.max(1e-4);
                         for c in 0..3 {
-                            lift[c] = lift[c].max(g * (a[c].min(b[c]) - here[c]).max(0.0));
+                            side[c] += k * (soft[a][c] + soft[b][c]);
                         }
+                        side[3] += k * base;
+                        weight += k;
+                        found = found.max(g);
                     }
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let base = side[3] / weight;
+                    let f = &fine[at(x, y)];
+                    let lf = luma(f);
+                    if lf >= base {
+                        continue;
+                    }
+                    let deep = (base - luma(&photo[at(x, y)])) / base.max(1e-4);
+                    let t = amount * found * (1.0 - smoothstep(DEEP_FROM, DEEP_FULL, deep));
+                    // Towards the colour of the skin beside the line.
+                    let scale = base / luma(&side).max(1e-6);
                     for c in 0..3 {
-                        px[c] += p.amount * lift[c];
+                        px[c] += t * (side[c] * scale - f[c]).max(0.0);
                     }
                 }
             });
@@ -462,8 +502,8 @@ mod tests {
     fn lines(amount: f32) -> crate::LineParams {
         crate::LineParams {
             amount,
-            sigma_fine: 1.5,
-            radius: 9,
+            width: 8.0,
+            keep: 1.5,
         }
     }
 
@@ -492,6 +532,79 @@ mod tests {
         }
         assert_eq!(out.get(39, 20)[3], 1.0);
         assert_eq!(lighten_lines(&img, lines(0.0)), img);
+    }
+
+    /// A grey line on brown skin fades to the skin's colour, not to a lighter
+    /// grey.
+    #[test]
+    fn lighten_lines_gives_a_line_the_colour_of_the_skin() {
+        let mut img = ImageF32::new(120, 120).unwrap();
+        for y in 0..120 {
+            for x in 0..120 {
+                let line = (56..64).contains(&x);
+                img.set(
+                    x,
+                    y,
+                    if line {
+                        [0.2, 0.2, 0.2, 1.0]
+                    } else {
+                        [0.6, 0.42, 0.34, 1.0]
+                    },
+                );
+            }
+        }
+        for width in [8.0, 30.0, 100.0] {
+            let p = crate::LineParams {
+                width,
+                ..lines(1.0)
+            };
+            let c = lighten_lines(&img, p).get(60, 60);
+            assert!(
+                (c[0] / c[1] - 0.6 / 0.42).abs() < 0.08,
+                "width {width}: {c:?}"
+            );
+            assert!(
+                (c[2] / c[1] - 0.34 / 0.42).abs() < 0.08,
+                "width {width}: {c:?}"
+            );
+        }
+    }
+
+    /// A line width far wider than the lines leaves no pattern: along curved
+    /// lines close together the result is as even as the lines were.
+    #[test]
+    fn lighten_lines_leaves_no_pattern_at_a_wide_setting() {
+        let mut img = ImageF32::new(400, 400).unwrap();
+        let ring = |x: u32, y: u32| (x as f32 - 200.0).hypot(y as f32 - 200.0);
+        for y in 0..400 {
+            for x in 0..400 {
+                let d = [90.0f32, 130.0]
+                    .iter()
+                    .map(|r| (ring(x, y) - r).abs())
+                    .fold(f32::MAX, f32::min);
+                let k = 1.0 - 0.3 * (4.5 - d).clamp(0.0, 1.0);
+                img.set(x, y, [0.6 * k, 0.42 * k, 0.34 * k, 1.0]);
+            }
+        }
+        let p = crate::LineParams {
+            width: 90.0,
+            ..lines(1.0)
+        };
+        let out = lighten_lines(&img, p);
+        let (mut lo, mut hi) = (f32::MAX, 0f32);
+        for y in 0..400 {
+            for x in 0..400 {
+                if (ring(x, y) - 90.0).abs() < 1.0 {
+                    let v = out.get(x, y)[1];
+                    (lo, hi) = (lo.min(v), hi.max(v));
+                }
+            }
+        }
+        assert!(
+            hi - lo < 0.05 * 0.42,
+            "from {lo:.3} to {hi:.3} along one line"
+        );
+        assert!(lo > 0.85 * 0.42, "the line barely softened: {lo:.3}");
     }
 
     /// Spots and pores aren't lines: a round dark dot stays, a line of the same

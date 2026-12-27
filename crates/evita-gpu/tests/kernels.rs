@@ -383,11 +383,11 @@ fn resident_lighten_lines_matches_cpu() {
     let Some(g) = gpu() else { return };
     let (ctx, k) = &*g;
     let img = pattern(70, 48);
-    for (sigma_fine, radius) in [(1.5, 6), (0.2, 1), (3.0, 90)] {
+    for (width, keep) in [(6.0, 1.5), (1.0, 0.2), (30.0, 1.5), (90.0, 3.0)] {
         let lp = evita_gpu::LineParams {
             amount: 0.8,
-            sigma_fine,
-            radius,
+            width,
+            keep,
         };
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         let src = k.upload(ctx, &img);
@@ -396,6 +396,6 @@ fn resident_lighten_lines_matches_cpu() {
         let want = cpu::lighten_lines(&img, lp);
         assert!(max_diff(&want, &img) > 0.01, "the effect did something");
         let d = max_diff(&got, &want);
-        assert!(d <= 2e-4, "radius {radius}: {d}");
+        assert!(d <= 2e-4, "width {width}: {d}");
     }
 }

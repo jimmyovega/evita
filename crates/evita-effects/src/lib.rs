@@ -314,6 +314,9 @@ impl Step {
 
     /// Render on the CPU. `mask` is this step's raster for `img` (if masked).
     pub fn cpu(&self, img: &ImageF32, mask: Option<&[f32]>) -> ImageF32 {
+        if let (Kind::Lines(lp), Some(m)) = (self.kind, mask) {
+            return lines_where_painted(img, m, lp, self.halo());
+        }
         let fx = self.cpu_effect(img, mask);
         match (self.kind, mask) {
             (Kind::Skin(_), _) | (_, None) => fx,
@@ -343,6 +346,62 @@ impl Step {
     }
 }
 
+/// The part of a `w` px wide raster that isn't 0.
+fn painted(mask: &[f32], w: u32) -> Option<tile::Rect> {
+    let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
+    for (y, row) in mask.chunks_exact(w as usize).enumerate() {
+        let Some(a) = row.iter().position(|v| *v != 0.0) else {
+            continue;
+        };
+        let b = row.iter().rposition(|v| *v != 0.0).expect("found one");
+        (x0, x1) = (x0.min(a as u32), x1.max(b as u32 + 1));
+        (y0, y1) = (y0.min(y as u32), y as u32 + 1);
+    }
+    (x0 < x1).then(|| tile::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// `r` with `halo` px of context on every side, inside a `w × h` image.
+fn grow(r: tile::Rect, halo: u32, w: u32, h: u32) -> tile::Rect {
+    let (x, y) = (r.x.saturating_sub(halo), r.y.saturating_sub(halo));
+    tile::Rect {
+        x,
+        y,
+        w: (r.x + r.w).saturating_add(halo).min(w) - x,
+        h: (r.y + r.h).saturating_add(halo).min(h) - y,
+    }
+}
+
+/// Line lightening on the CPU, worked out only around what is painted.
+fn lines_where_painted(img: &ImageF32, mask: &[f32], lp: LineParams, halo: u32) -> ImageF32 {
+    let (w, h) = (img.width(), img.height());
+    let mut out = img.clone();
+    let Some(area) = painted(mask, w) else {
+        return out;
+    };
+    let r = grow(area, halo, w, h);
+    let rows = |data: &[f32], ch: usize| -> Vec<f32> {
+        (r.y..r.y + r.h)
+            .flat_map(|y| {
+                let s = (y as usize * w as usize + r.x as usize) * ch;
+                data[s..s + r.w as usize * ch].iter().copied()
+            })
+            .collect()
+    };
+    let part = ImageF32::from_raw(r.w, r.h, rows(img.pixels(), 4)).expect("a part of an image");
+    let fx = cpu::mask_blend(&part, &cpu::lighten_lines(&part, lp), &rows(mask, 1));
+    let n = r.w as usize * 4;
+    for (y, row) in fx.pixels().chunks_exact(n).enumerate() {
+        let d = ((r.y as usize + y) * w as usize + r.x as usize) * 4;
+        out.pixels_mut()[d..d + n].copy_from_slice(row);
+    }
+    out
+}
+
 /// Sigmas for `skin.smooth` at full size: the coarse blur matches the feature
 /// size; the fine band keeps detail below about an eighth of it (at least
 /// 1.5 px: pores and grain).
@@ -356,16 +415,12 @@ fn skin_params(values: &[f32], scale: f32) -> SkinParams {
     }
 }
 
-/// `skin.wrinkles` at full size: detail finer than about a seventh of the
-/// line width (at least 1.5 px: pores and grain) is kept, and a line is
-/// compared with the skin just past its far edge, which the fine blur widens.
+/// `skin.wrinkles` at `scale`. Detail below 1.5 px (pores, grain) is kept.
 fn line_params(values: &[f32], scale: f32) -> LineParams {
-    let width = values[1];
-    let sigma_fine = (width / 7.0).max(1.5);
     LineParams {
         amount: values[0],
-        sigma_fine: sigma_fine * scale,
-        radius: ((width + sigma_fine) * scale).ceil() as u32,
+        width: values[1] * scale,
+        keep: 1.5 * scale,
     }
 }
 
@@ -512,8 +567,28 @@ fn render_gpu(
     let (w, h) = (img.width(), img.height());
     let halo: u32 = steps.iter().map(Step::halo).sum();
     let tile_size = tile_size.unwrap_or_else(|| g.ctx.max_tile(halo));
-    let mut out = ImageF32::new(w, h).expect("non-zero size: same as input");
-    for t in tile::tiles(w, h, tile_size, halo) {
+    let mut out = img.clone();
+    // When every step is limited by a mask, only the painted part changes.
+    let mut area = Some(tile::Rect { x: 0, y: 0, w, h });
+    if steps.iter().all(|s| s.layer.is_some()) {
+        let parts = rasters.iter().flatten().filter_map(|m| painted(m, w));
+        area = parts.reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            tile::Rect {
+                x,
+                y,
+                w: (a.x + a.w).max(b.x + b.w) - x,
+                h: (a.y + a.h).max(b.y + b.h) - y,
+            }
+        });
+    }
+    let Some(area) = area else {
+        return Ok(out);
+    };
+    for mut t in tile::tiles(area.w, area.h, tile_size, 0) {
+        t.core.x += area.x;
+        t.core.y += area.y;
+        t.input = grow(t.core, halo, w, h);
         let r = t.input;
         let crop = |data: &[f32], ch: usize| {
             let mut v = Vec::with_capacity(r.area() as usize * ch);

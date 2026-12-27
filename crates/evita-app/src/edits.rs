@@ -315,19 +315,23 @@ impl Edits {
         l.ops.iter().any(|o| o.effect.0 == WRINKLES)
     }
 
-    /// The layer the wrinkle brush paints into (#11), selected: the selected
-    /// one if it is a wrinkle layer, else the top one there is, else a new one
-    /// for a brush `brush_px` wide (live; the caller commits with the stroke).
-    pub fn wrinkle_layer(&mut self, brush_px: f32) -> LayerId {
-        let id = self
-            .selected_layer()
+    /// The layer the next wrinkle stroke goes to, if there is one: the
+    /// selected one if it is a wrinkle layer, else the top one.
+    pub fn find_wrinkle_layer(&self) -> Option<LayerId> {
+        self.selected_layer()
             .filter(|l| Self::is_wrinkle_layer(l))
             .or_else(|| {
                 let mut top_first = self.live.layers.iter().rev();
                 top_first.find(|l| Self::is_wrinkle_layer(l))
             })
-            .map(|l| l.id);
-        match id {
+            .map(|l| l.id)
+    }
+
+    /// The layer the wrinkle brush paints into (#11), selected: the selected
+    /// one if it is a wrinkle layer, else the top one there is, else a new one
+    /// for a brush `brush_px` wide (live; the caller commits with the stroke).
+    pub fn wrinkle_layer(&mut self, brush_px: f32) -> LayerId {
+        match self.find_wrinkle_layer() {
             Some(id) => {
                 self.selected = Target::Layer(id);
                 id

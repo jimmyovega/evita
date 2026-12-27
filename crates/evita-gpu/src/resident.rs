@@ -87,18 +87,61 @@ impl SkinParams {
 pub struct LineParams {
     /// 0..1: how much of a line's darkness to take away.
     pub amount: f32,
-    /// Gaussian sigma of the detail that is left alone (pores, grain).
+    /// The widest line to lighten.
+    pub width: f32,
+    /// Detail finer than this sigma is always kept (pores, grain).
+    pub keep: f32,
+}
+
+/// One pass of [`LineParams`], for lines about `radius` wide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinePass {
+    /// Detail finer than this sigma is left alone.
     pub sigma_fine: f32,
-    /// How far to each side the skin a line is compared with lies: lines up to
-    /// about this wide are lightened.
+    /// Two more box blurs of this radius give the image lines are looked for
+    /// in: wide enough that the points compared overlap, so nothing between
+    /// them is missed or repeated.
+    pub soft: u32,
+    /// How far to each side the skin a line is compared with lies.
     pub radius: u32,
 }
 
 impl LineParams {
-    /// Pixels of context a tile needs around its core: the fine blur, then
-    /// the points a line is compared with (up to 1.2 radii along, 1 across).
+    /// Narrow first, up to `width`, so a wide setting softens the thin lines
+    /// too. None narrower than `keep` leaves alone anyway.
+    pub fn passes(&self) -> Vec<LinePass> {
+        let mut widths = vec![self.width];
+        while widths.len() < 4 && widths[widths.len() - 1] / 2.0 > 4.0 * self.keep {
+            widths.push(widths[widths.len() - 1] / 2.0);
+        }
+        widths
+            .iter()
+            .rev()
+            .map(|w| {
+                let sigma_fine = (w / 7.0).max(self.keep);
+                // The variance still missing for a sigma of 0.3 widths; two boxes
+                // of radius r have 2 r (r + 1) / 3.
+                let more = ((w * 0.3).powi(2) - sigma_fine.powi(2)).max(0.0);
+                LinePass {
+                    sigma_fine,
+                    soft: (((6.0 * more + 1.0).sqrt() - 1.0) / 2.0).round() as u32,
+                    radius: (w * 1.1).ceil().max(1.0) as u32,
+                }
+            })
+            .collect()
+    }
+
+    /// Pixels of context a tile needs around its core.
     pub fn halo(&self) -> u32 {
-        3 * box_radius(self.sigma_fine) + 2 * self.radius + 2
+        // The points compared lie 1.2 radii along and 1 across, which is at
+        // most 1.57 radii in x or in y, at any angle.
+        self.passes()
+            .iter()
+            .map(|p| {
+                let reach = (1.6 * p.radius as f32).ceil() as u32 + 2;
+                3 * box_radius(p.sigma_fine) + 2 * p.soft + reach
+            })
+            .sum()
     }
 }
 
@@ -410,27 +453,44 @@ impl Kernels {
         lp: LineParams,
     ) -> GpuImage {
         let (w, h) = (src.width, src.height);
-        let tmp = self.new_image(ctx, w, h);
-        let fine = self.new_image(ctx, w, h);
-        self.box_passes(ctx, enc, src, &tmp, &fine, box_radius(lp.sigma_fine), 3);
-        drop(tmp);
-        let dst = self.new_image(ctx, w, h);
-        self.dispatch(
-            ctx,
-            enc,
-            &self.lighten_lines,
-            Params {
-                radius: lp.radius,
-                value: lp.amount,
-                ..Params::whole(w, h)
-            },
-            &[
-                (0, Res::Buf(&src.buf)),
-                (1, Res::Buf(&dst.buf)),
-                (4, Res::Buf(&fine.buf)),
-            ],
-        );
-        dst
+        let blur = |enc: &mut wgpu::CommandEncoder, src: &GpuImage, sigma: f32| {
+            let tmp = self.new_image(ctx, w, h);
+            let out = self.new_image(ctx, w, h);
+            self.box_passes(ctx, enc, src, &tmp, &out, box_radius(sigma), 3);
+            out
+        };
+        let passes = lp.passes();
+        // The first pass's own fine image is the photo's.
+        let photo = blur(enc, src, passes[0].sigma_fine);
+        let mut done: Option<GpuImage> = None;
+        for pass in passes {
+            let from = done.as_ref().unwrap_or(src);
+            let fine = done.as_ref().map(|d| blur(enc, d, pass.sigma_fine));
+            let fine = fine.as_ref().unwrap_or(&photo);
+            let tmp = self.new_image(ctx, w, h);
+            let soft = self.new_image(ctx, w, h);
+            self.box_passes(ctx, enc, fine, &tmp, &soft, pass.soft, 2);
+            let dst = self.new_image(ctx, w, h);
+            self.dispatch(
+                ctx,
+                enc,
+                &self.lighten_lines,
+                Params {
+                    radius: pass.radius,
+                    value: lp.amount,
+                    ..Params::whole(w, h)
+                },
+                &[
+                    (0, Res::Buf(&from.buf)),
+                    (1, Res::Buf(&dst.buf)),
+                    (4, Res::Buf(&fine.buf)),
+                    (5, Res::Buf(&soft.buf)),
+                    (7, Res::Buf(&photo.buf)),
+                ],
+            );
+            done = Some(dst);
+        }
+        done.expect("at least one pass")
     }
 
     /// `mix(orig, effect, mask)`: limits an effect to a mask. Matches

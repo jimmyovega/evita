@@ -122,19 +122,26 @@ fn skin_combine(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // ---- line lightening (wrinkles) -------------------------------------------
-// `gf` is the image with its finest detail blurred away. For each of eight
-// directions, a pixel is on a dark line along it when the skin `radius` px to
-// both sides is lighter, here and at two points either way along the line. A
-// spot or a pore is dark at one of the five points only, an edge or a slope on
-// one side only, so neither counts. The darkness (compared with the darker
-// side) is added back. Each point counts from LINE_FROM of the skin tone on, in
-// full from LINE_FULL on, however dark it is, and most of them must count.
+// One pass, for lines up to about `radius` px wide. `gf` is the image with its
+// finest detail blurred away, `gc` the same blurred enough that the points
+// compared below overlap, `photo` the image before the first pass. For each of
+// eight directions, a pixel is on a dark line along it when the skin `radius`
+// px to both sides is lighter, here and at two points either way along the
+// line. A spot or a pore is dark at one of the five points only, an edge or a
+// slope on one side only, so neither counts. Each point counts from LINE_FROM
+// of the skin tone on, in full from LINE_FULL on, and most of them must count.
+// The line then fades towards the colour of the skin beside it. What is much
+// darker than that in the photo (hair, lashes, nostrils) is no line: it fades
+// out between DEEP_FROM and DEEP_FULL.
 // value = amount.
 // The constants and the rounding match cpu.rs.
+@group(0) @binding(7) var<storage, read> photo: array<vec4<f32>>;
 const LINE_FROM: f32 = 0.015;
 const LINE_FULL: f32 = 0.06;
-const POINTS_FROM: f32 = 0.3;
-const POINTS_FULL: f32 = 0.8;
+const POINTS_FROM: f32 = 0.5;
+const POINTS_FULL: f32 = 0.9;
+const DEEP_FROM: f32 = 0.6;
+const DEEP_FULL: f32 = 0.85;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const DIRECTIONS: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
     vec2<f32>(1.0, 0.0),
@@ -147,9 +154,9 @@ const DIRECTIONS: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
     vec2<f32>(-0.92388, 0.38268),
 );
 
-fn fine_at(q: vec2<i32>) -> vec3<f32> {
+fn soft_at(q: vec2<i32>) -> vec3<f32> {
     let c = clamp(q, vec2<i32>(0), vec2<i32>(i32(p.in_w) - 1, i32(p.in_h) - 1));
-    return gf[u32(c.y) * p.in_w + u32(c.x)].rgb;
+    return gc[u32(c.y) * p.in_w + u32(c.x)].rgb;
 }
 
 @compute @workgroup_size(8, 8)
@@ -160,29 +167,54 @@ fn lighten_lines(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * p.in_w + id.x;
     let at = vec2<i32>(id.xy);
     let r = f32(p.radius);
+    let s = src[i];
+    let here = dot(gc[i].rgb, LUMA);
     var directions = DIRECTIONS;
-    var lift = vec3<f32>(0.0);
+    // The skin beside the line, over the directions it could run in, weighted
+    // by how clearly it does.
+    var skin = vec3<f32>(0.0);
+    var tone = 0.0;
+    var weight = 0.0;
+    var found = 0.0;
     for (var d = 0u; d < 8u; d++) {
         let dir = directions[d];
         let side = vec2<i32>(floor(vec2<f32>(-dir.y, dir.x) * r + 0.5));
-        var dark = vec3<f32>(0.0);
         var line = 0.0;
         for (var k = -2; k <= 2; k++) {
-            let q = at + vec2<i32>(floor(dir * (f32(k) * 0.6 * r) + 0.5));
-            let here = fine_at(q);
-            let a = fine_at(q + side);
-            let b = fine_at(q - side);
-            let base = min(dot(a, LUMA), dot(b, LUMA));
-            let rel = (base - dot(here, LUMA)) / max(base, 1e-4);
-            line += clamp((rel - LINE_FROM) / (LINE_FULL - LINE_FROM), 0.0, 1.0);
-            if (k == 0) {
-                dark = max(min(a, b) - here, vec3<f32>(0.0));
+            // Too few of the points left to reach POINTS_FROM.
+            if (line + f32(3 - k) <= 5.0 * POINTS_FROM) {
+                break;
             }
+            let q = at + vec2<i32>(floor(dir * (f32(k) * 0.6 * r) + 0.5));
+            let base = min(dot(soft_at(q + side), LUMA), dot(soft_at(q - side), LUMA));
+            let rel = (base - dot(soft_at(q), LUMA)) / max(base, 1e-4);
+            line += clamp((rel - LINE_FROM) / (LINE_FULL - LINE_FROM), 0.0, 1.0);
         }
-        lift = max(lift, smoothstep(POINTS_FROM, POINTS_FULL, line / 5.0) * dark);
+        let g = smoothstep(POINTS_FROM, POINTS_FULL, line / 5.0);
+        if (g == 0.0) {
+            continue;
+        }
+        let a = soft_at(at + side);
+        let b = soft_at(at - side);
+        let base = min(dot(a, LUMA), dot(b, LUMA));
+        let k = g * max(base - here, 0.0) / max(base, 1e-4);
+        skin += k * (a + b);
+        tone += k * base;
+        weight += k;
+        found = max(found, g);
     }
-    let s = src[i];
-    dst[i] = vec4<f32>(s.rgb + p.value * lift, s.a);
+    var lift = vec3<f32>(0.0);
+    if (weight > 0.0) {
+        let base = tone / weight;
+        let f = gf[i].rgb;
+        if (dot(f, LUMA) < base) {
+            let deep = (base - dot(photo[i].rgb, LUMA)) / max(base, 1e-4);
+            let t = p.value * found * (1.0 - smoothstep(DEEP_FROM, DEEP_FULL, deep));
+            let target_rgb = skin * (base / max(dot(skin, LUMA), 1e-6));
+            lift = t * max(target_rgb - f, vec3<f32>(0.0));
+        }
+    }
+    dst[i] = vec4<f32>(s.rgb + lift, s.a);
 }
 
 // ---- display -------------------------------------------------------------

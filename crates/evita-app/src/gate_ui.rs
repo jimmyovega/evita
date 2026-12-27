@@ -2164,8 +2164,15 @@ fn gate_ui_wrinkles() {
             t => return Err(format!("no wrinkle mask selected: {t:?}")),
         };
         // Strength through the panel's slider: to the right end, then exactly 0.
-        slider_rect(&h, "Line width");
         let strength = slider_rect(&h, "Strength");
+        let width = slider_rect(&h, "Line width");
+        let button = h.get(by().label("Wrinkle brush (W)")).rect();
+        check!(
+            strength.top() > button.bottom()
+                && width.top() > strength.top()
+                && width.bottom() < button.bottom() + 150.0,
+            "the settings aren't right below the brush: button {button:?}, {strength:?}, {width:?}"
+        );
         let at = |f: f32| pos2(strength.left() + strength.width() * f, strength.center().y);
         drag(&mut h, at(0.5), at(1.0) + vec2(300.0, 0.0), 4, |_| Ok(()))?;
         wait(&mut h, "render at full strength", 30.0, |a| ready(a, 0))?;

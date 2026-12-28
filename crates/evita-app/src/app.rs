@@ -849,7 +849,7 @@ impl EditorApp {
             ui.selectable_value(&mut self.tool, Tool::Blemish, "Blemish brush (K)")
                 .on_hover_text("Paint over skin: the blemishes inside the stroke are healed and the skin between them is left alone; eyes, brows, lips and nostrils never are");
             ui.selectable_value(&mut self.tool, Tool::Wrinkle, "Wrinkle brush (W)")
-                .on_hover_text("Paint over lines: the ones darker than the skin beside them get lighter, pores stay; eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
+                .on_hover_text("Paint over a line or fold, a little wider than its shadow: it fades into the skin around your stroke, pores stay. Eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
         });
         // The brush's own settings, right under its button (also while its mask
         // is selected, e.g. with the eraser).

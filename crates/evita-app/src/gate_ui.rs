@@ -2287,7 +2287,9 @@ fn gate_ui_wrinkles() {
             .filter_map(|a| evita_core::AiMasks::raster(&masks, *a, frame))
             .collect();
         check!(parts.len() == 5, "only {} face parts", parts.len());
-        let (mut on_parts, mut part_px, mut skin_changed, mut darker) = (0, 0, 0, 0);
+        let (mut on_parts, mut part_px, mut skin_changed) = (0, 0, 0);
+        // The painted skin's mean colour, before and after.
+        let mut tone = [[0f64; 3]; 2];
         for (i, (a, b)) in clean
             .as_chunks::<4>()
             .0
@@ -2299,8 +2301,13 @@ fn gate_ui_wrinkles() {
             let part = parts.iter().map(|p| p[i]).sum::<f32>() > 0.9999;
             part_px += usize::from(part);
             on_parts += usize::from(part && d.clone().any(|d| d.abs() > 1));
-            skin_changed += usize::from(!part && d.clone().any(|d| d > 2));
-            darker += usize::from(d.clone().any(|d| d < -1));
+            if !part && d.clone().any(|d| d.abs() > 2) {
+                skin_changed += 1;
+                for c in 0..3 {
+                    tone[0][c] += f64::from(a[c]);
+                    tone[1][c] += f64::from(b[c]);
+                }
+            }
         }
         check!(
             part_px > 100,
@@ -2310,8 +2317,15 @@ fn gate_ui_wrinkles() {
             on_parts == 0,
             "{on_parts} pixels of eyes, brows, lips or hair changed"
         );
-        check!(darker == 0, "{darker} pixels got darker");
         check!(skin_changed > 50, "nothing softened on the portrait");
+        // The skin keeps its own colour: no grey, no paler face.
+        let shift: Vec<f64> = (0..3)
+            .map(|c| (tone[1][c] - tone[0][c]) / skin_changed as f64)
+            .collect();
+        check!(
+            shift.iter().all(|d| d.abs() < 6.0),
+            "the skin's mean colour moved by {shift:.1?}"
+        );
         // What a move of the Strength slider costs (the mask is cached).
         let mut ms = Vec::new();
         for i in 0..8 {
@@ -2328,7 +2342,7 @@ fn gate_ui_wrinkles() {
         let (_, all) = preview_matches_export(&mut h, dir, &scene)?;
         check!(all < 1.0, "portrait: preview vs export {all:.2}/255");
         report += &format!(
-            "; public portrait, whole face painted: {skin_changed} skin px lighter, 0 of {part_px} px on eyes, brows, lips and hair, 0 darker, a slider move renders in median {:.0} ms, preview vs export {all:.2}/255",
+            "; public portrait, whole face painted: {skin_changed} skin px evened out, their mean colour moved by {shift:.1?}/255, 0 of {part_px} px on eyes, brows, lips and hair, a slider move renders in median {:.0} ms, preview vs export {all:.2}/255",
             median(&mut ms)
         );
         Ok(report)

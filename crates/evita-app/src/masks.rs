@@ -388,12 +388,12 @@ pub fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome 
         (
             "amount",
             "Strength",
-            "How much of each line's darkness to take away; 0 changes nothing",
+            "How far to fade what you painted into the skin around it; 0 changes nothing",
         ),
         (
             "width",
             "Line width",
-            "The widest line to soften. Lower it if wider shading changes too; raise it if a deep line barely softens",
+            "The widest line or fold to take away. Raise it for a smile fold, lower it for fine lines",
         ),
     ] {
         let mut v = e.param(t, WRINKLES, name);

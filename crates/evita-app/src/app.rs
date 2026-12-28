@@ -845,7 +845,7 @@ impl EditorApp {
             ui.selectable_value(&mut self.tool, Tool::Blemish, "Blemish spot (K)")
                 .on_hover_text("Click a blemish to heal that spot, as big as the brush. Drag a spot to move it; Alt-click sets the Clone source");
             ui.selectable_value(&mut self.tool, Tool::Wrinkle, "Wrinkle brush (W)")
-                .on_hover_text("Paint over lines: the ones darker than the skin beside them get lighter, pores stay; eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
+                .on_hover_text("Paint over a line or fold, a little wider than its shadow: it fades into the skin around your stroke, pores stay. Eyes, brows, lips and hair never change. The Eraser (E) takes paint off");
         });
         let e = &mut self.photos[i].edits;
         // Each tool's settings show under the buttons: the tool's in hand, or

@@ -2,13 +2,13 @@
 //! a renderer that replays an edit list on the GPU (falling back to the CPU).
 //!
 //! Effects: `exposure`, `blur.box` (M1), `skin.smooth` (M2: frequency
-//! separation with texture kept) and `skin.wrinkles` (#11: lightens dark lines,
-//! painted with the wrinkle brush). A photo's healed and cloned spots (#151,
+//! separation with texture kept) and `skin.wrinkles` (#11: fades painted lines and
+//! folds into the skin around the stroke). A photo's healed and cloned spots (#151,
 //! [`heal`]) render first, on the CPU, before the ops. A photo's edits are an [`EditStack`]: the
 //! whole-image ops render first, then each visible layer in order (#91). Every
 //! op of a layer is limited by the layer's mask: `skin.smooth` uses it inside
-//! its blurs (so nothing outside the mask bleeds in), the others are blended
-//! with it. Portrait effects that need scene analysis arrive in M4.
+//! its blurs (so nothing outside the mask bleeds in), `skin.wrinkles` to tell the
+//! skin around a stroke from what is painted; the others are blended with it. Portrait effects that need scene analysis arrive in M4.
 //!
 //! Pixel-sized parameters (`radius`, `size`) are in pixels of the full-size
 //! image; [`RenderOptions::scale`] shrinks them for a preview proxy, so the
@@ -72,7 +72,7 @@ pub const EFFECTS: &[EffectSpec] = &[
     },
     EffectSpec {
         id: WRINKLES,
-        summary: "Wrinkles: lightens lines up to `width` px wide that are darker than the skin beside them, keeps fine texture",
+        summary: "Wrinkles: fades lines and folds up to `width` px wide into the skin around the mask, keeps fine texture",
         params: &[
             ParamSpec {
                 name: "amount",
@@ -307,7 +307,7 @@ impl Step {
             Kind::Exposure { ev } => cpu::exposure(img, ev),
             Kind::BoxBlur { radius } => cpu::box_blur(img, radius),
             Kind::Skin(sp) => cpu::skin_smooth(img, mask, sp),
-            Kind::Lines(lp) => cpu::lighten_lines(img, lp),
+            Kind::Lines(lp) => cpu::soften_lines(img, mask, lp),
         }
     }
 
@@ -318,7 +318,7 @@ impl Step {
         }
         let fx = self.cpu_effect(img, mask);
         match (self.kind, mask) {
-            (Kind::Skin(_), _) | (_, None) => fx,
+            (Kind::Skin(_) | Kind::Lines(_), _) | (_, None) => fx,
             (_, Some(m)) => cpu::mask_blend(img, &fx, m),
         }
     }
@@ -336,7 +336,7 @@ impl Step {
             Kind::Exposure { ev } => k.exposure_into(ctx, enc, src, ev),
             Kind::BoxBlur { radius } => k.box_blur_into(ctx, enc, src, radius),
             Kind::Skin(sp) => return k.skin_smooth_into(ctx, enc, src, mask, sp),
-            Kind::Lines(lp) => k.lighten_lines_into(ctx, enc, src, lp),
+            Kind::Lines(lp) => return k.soften_lines_into(ctx, enc, src, mask, lp),
         };
         match mask {
             Some(m) => k.blend_into(ctx, enc, src, &fx, m),
@@ -345,14 +345,14 @@ impl Step {
     }
 }
 
-/// The part of a `w` px wide raster that isn't 0.
+/// The part of a `w` px wide raster that is above 0.
 fn painted(mask: &[f32], w: u32) -> Option<tile::Rect> {
     let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
     for (y, row) in mask.chunks_exact(w as usize).enumerate() {
-        let Some(a) = row.iter().position(|v| *v != 0.0) else {
+        let Some(a) = row.iter().position(|v| *v > 0.0) else {
             continue;
         };
-        let b = row.iter().rposition(|v| *v != 0.0).expect("found one");
+        let b = row.iter().rposition(|v| *v > 0.0).expect("found one");
         (x0, x1) = (x0.min(a as u32), x1.max(b as u32 + 1));
         (y0, y1) = (y0.min(y as u32), y as u32 + 1);
     }
@@ -364,9 +364,12 @@ fn painted(mask: &[f32], w: u32) -> Option<tile::Rect> {
     })
 }
 
-/// `r` with `halo` px of context on every side, inside a `w × h` image.
+/// `r` with at least `halo` px of context on every side, inside a `w × h`
+/// image. It starts at a multiple of [`LineParams::MAX_SHRINK`], so wrinkle
+/// softening works on the same cells in every tile.
 fn grow(r: tile::Rect, halo: u32, w: u32, h: u32) -> tile::Rect {
-    let (x, y) = (r.x.saturating_sub(halo), r.y.saturating_sub(halo));
+    let start = |v: u32| v.saturating_sub(halo) / LineParams::MAX_SHRINK * LineParams::MAX_SHRINK;
+    let (x, y) = (start(r.x), start(r.y));
     tile::Rect {
         x,
         y,
@@ -375,7 +378,7 @@ fn grow(r: tile::Rect, halo: u32, w: u32, h: u32) -> tile::Rect {
     }
 }
 
-/// Line lightening on the CPU, worked out only around what is painted.
+/// Wrinkle softening on the CPU, worked out only around what is painted.
 fn lines_where_painted(img: &ImageF32, mask: &[f32], lp: LineParams, halo: u32) -> ImageF32 {
     let (w, h) = (img.width(), img.height());
     let mut out = img.clone();
@@ -392,7 +395,7 @@ fn lines_where_painted(img: &ImageF32, mask: &[f32], lp: LineParams, halo: u32) 
             .collect()
     };
     let part = ImageF32::from_raw(r.w, r.h, rows(img.pixels(), 4)).expect("a part of an image");
-    let fx = cpu::mask_blend(&part, &cpu::lighten_lines(&part, lp), &rows(mask, 1));
+    let fx = cpu::soften_lines(&part, Some(&rows(mask, 1)), lp);
     let n = r.w as usize * 4;
     for (y, row) in fx.pixels().chunks_exact(n).enumerate() {
         let d = ((r.y as usize + y) * w as usize + r.x as usize) * 4;

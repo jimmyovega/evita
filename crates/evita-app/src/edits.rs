@@ -400,8 +400,8 @@ impl Edits {
         }
     }
 
-    /// Add a wrinkle layer (live) and select it. Its line width starts at a
-    /// quarter of the brush, and eyes, brows, lips, mouth and hair are taken
+    /// Add a wrinkle layer (live) and select it. Its line width starts at
+    /// the brush's, and eyes, brows, lips, mouth and hair are taken
     /// out of whatever is painted (empty until the face analysis is done).
     pub fn add_wrinkle_layer(&mut self, brush_px: f32) -> LayerId {
         let n = self
@@ -420,8 +420,9 @@ impl Edits {
         l.mask.sources.extend(
             AiSource::FACE_PARTS.map(|a| MaskItem::new(Combine::Subtract, MaskSource::Ai(a))),
         );
-        let width = (brush_px / 4.0).round();
-        let width = width.clamp(*LINE_WIDTH.start(), *LINE_WIDTH.end());
+        let width = brush_px
+            .round()
+            .clamp(*LINE_WIDTH.start(), *LINE_WIDTH.end());
         self.set_param(Target::Layer(id), WRINKLES, "width", width);
         id
     }
@@ -791,7 +792,7 @@ mod tests {
         let mut e = Edits::default();
         let mask = e.add_layer();
         e.commit("Add mask");
-        let id = e.wrinkle_layer(120.0);
+        let id = e.wrinkle_layer(30.0);
         assert_ne!(id, mask, "not on the selected ordinary mask");
         e.add_stroke(id, stroke());
         e.commit("Wrinkle brush");

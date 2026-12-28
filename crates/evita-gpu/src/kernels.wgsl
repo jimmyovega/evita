@@ -121,100 +121,162 @@ fn skin_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     dst[i] = vec4<f32>(max(s.rgb - p.value * w * band, vec3<f32>(0.0)), s.a);
 }
 
-// ---- line lightening (wrinkles) -------------------------------------------
-// One pass, for lines up to about `radius` px wide. `gf` is the image with its
-// finest detail blurred away, `gc` the same blurred enough that the points
-// compared below overlap, `photo` the image before the first pass. For each of
-// eight directions, a pixel is on a dark line along it when the skin `radius`
-// px to both sides is lighter, here and at two points either way along the
-// line. A spot or a pore is dark at one of the five points only, an edge or a
-// slope on one side only, so neither counts. Each point counts from LINE_FROM
-// of the skin tone on, in full from LINE_FULL on, and most of them must count.
-// The line then fades towards the colour of the skin beside it. What is much
-// darker than that in the photo (hair, lashes, nostrils) is no line: it fades
-// out between DEEP_FROM and DEEP_FULL.
-// value = amount.
-// The constants and the rounding match cpu.rs.
-@group(0) @binding(7) var<storage, read> photo: array<vec4<f32>>;
-const LINE_FROM: f32 = 0.015;
-const LINE_FULL: f32 = 0.06;
-const POINTS_FROM: f32 = 0.5;
-const POINTS_FULL: f32 = 0.9;
-const DEEP_FROM: f32 = 0.6;
-const DEEP_FULL: f32 = 0.85;
+// ---- wrinkles (frequency separation, filled from the skin around) ---------
+// The image is split into shading and texture. Inside the stroke the shading
+// is replaced by what the skin around the stroke suggests, and the texture is
+// put back on it. `mid` is the image blurred to the shading, `near` the average
+// of the painted skin (rgb x weight, weight).
+// The constants match cpu.rs.
+@group(0) @binding(7) var<storage, read> fill: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> near: array<vec4<f32>>;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
-const DIRECTIONS: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
-    vec2<f32>(1.0, 0.0),
-    vec2<f32>(0.92388, 0.38268),
-    vec2<f32>(0.70711, 0.70711),
-    vec2<f32>(0.38268, 0.92388),
-    vec2<f32>(0.0, 1.0),
-    vec2<f32>(-0.38268, 0.92388),
-    vec2<f32>(-0.70711, 0.70711),
-    vec2<f32>(-0.92388, 0.38268),
-);
 
-fn soft_at(q: vec2<i32>) -> vec3<f32> {
-    let c = clamp(q, vec2<i32>(0), vec2<i32>(i32(p.in_w) - 1, i32(p.in_h) - 1));
-    return gc[u32(c.y) * p.in_w + u32(c.x)].rgb;
+fn tone(c: vec3<f32>) -> f32 {
+    return max(dot(c, LUMA), 1e-4);
 }
 
+fn stops(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return abs(log2(tone(a) / tone(b)));
+}
+
+fn hue(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let d = abs(a / max(a.r + a.g + a.b, 1e-4) - b / max(b.r + b.g + b.b, 1e-4));
+    return max(d.r, max(d.g, d.b));
+}
+
+// The fill and `near` are smooth, so they are worked out `radius` times smaller
+// (LineParams::shrink): this averages each cell of the image.
 @compute @workgroup_size(8, 8)
-fn lighten_lines(@builtin(global_invocation_id) id: vec3<u32>) {
+fn fill_reduce(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let from_px = id.xy * p.radius;
+    let to_px = min(from_px + p.radius, vec2<u32>(p.in_w, p.in_h));
+    var sum = vec4<f32>(0.0);
+    for (var y = from_px.y; y < to_px.y; y++) {
+        for (var x = from_px.x; x < to_px.x; x++) {
+            sum += src[y * p.in_w + x];
+        }
+    }
+    let n = to_px - from_px;
+    dst[id.y * p.core_w + id.x] = sum / f32(n.x * n.y);
+}
+
+// Where full-size pixel `at` lies between the cells: the indices of the four
+// around it (left, right in the row above, then the row below), and how far
+// along it is.
+struct Cells {
+    i: vec4<u32>,
+    t: vec2<f32>,
+}
+
+fn cells(at: vec2<u32>) -> Cells {
+    let k = f32(p.radius);
+    let size = (vec2<u32>(p.in_w, p.in_h) + p.radius - 1u) / p.radius;
+    let q = clamp((vec2<f32>(at) + 0.5) / k - 0.5, vec2<f32>(0.0), vec2<f32>(size - 1u));
+    let a = vec2<u32>(q);
+    let b = min(a + 1u, size - 1u);
+    return Cells(
+        vec4<u32>(a.y * size.x + a.x, a.y * size.x + b.x, b.y * size.x + a.x, b.y * size.x + b.x),
+        q - vec2<f32>(a),
+    );
+}
+
+fn between(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, t: vec2<f32>) -> vec4<f32> {
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// What the shading is gathered from: src = mid, gf = near (small), gc = the
+// image, out (rgb x w, w). Skin outside the stroke that resembles the painted
+// skin: no lips, hair or deep shadow, nor the blurred seam beside them. Where
+// the mask is negative, a face part was taken out of it: never a source.
+@compute @workgroup_size(8, 8)
+fn fill_sources(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.core_w || id.y >= p.core_h) {
         return;
     }
     let i = id.y * p.in_w + id.x;
-    let at = vec2<i32>(id.xy);
-    let r = f32(p.radius);
+    let c = src[i].rgb;
+    let q = cells(id.xy);
+    let n = between(gf[q.i.x], gf[q.i.y], gf[q.i.z], gf[q.i.w], q.t);
+    let r = n.rgb / max(n.a, 1e-6);
+    let e = gc[i].rgb;
+    let alike = (1.0 - smoothstep(0.7, 1.4, stops(c, r)))
+        * (1.0 - smoothstep(0.06, 0.12, hue(c, r)))
+        * (1.0 - smoothstep(0.7, 1.4, stops(e, r)))
+        * (1.0 - smoothstep(0.06, 0.12, hue(e, r)))
+        * (1.0 - smoothstep(0.2, 0.5, stops(c, e)));
+    var m = 1.0;
+    if ((p.flags & 1u) != 0u) {
+        m = abs(mask[i]);
+    }
+    let w = max(1.0 - 10.0 * m, 0.0) * alike * clamp(n.a * 1000.0, 0.0, 1.0);
+    dst[i] = vec4<f32>(c * w, w);
+}
+
+// One scale of the fill, over the wider one in src: used where enough skin is
+// this close. gf = the sources blurred at this scale. Bit 2 of flags: the
+// widest, over `near`, the painted skin's own shading, which stays where a
+// stroke is so wide that no skin around it is in reach. Bit 3: a correction,
+// added to the fill in gc.
+@compute @workgroup_size(8, 8)
+fn fill_pull(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
+    let g = gf[i];
+    let under = src[i].rgb / max(src[i].a, 1e-6);
+    var base = vec3<f32>(0.0);
+    if ((p.flags & 8u) != 0u) {
+        base = gc[i].rgb;
+    }
+    let enough = select(0.5, 0.2, (p.flags & 4u) != 0u);
+    let t = smoothstep(0.02, enough, g.a);
+    dst[i] = vec4<f32>(mix(under, base + g.rgb / max(g.a, 1e-6), t), 1.0);
+}
+
+// How far the fill (gf) misses the sources it was gathered from (src). An average flattens shading, most of all beside
+// hair or lips, where skin is on one side only; gathering what it misses the
+// same way, and adding it, gives the shading its slope back.
+@compute @workgroup_size(8, 8)
+fn fill_missed(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
+    }
+    let i = id.y * p.in_w + id.x;
     let s = src[i];
-    let here = dot(gc[i].rgb, LUMA);
-    var directions = DIRECTIONS;
-    // The skin beside the line, over the directions it could run in, weighted
-    // by how clearly it does.
-    var skin = vec3<f32>(0.0);
-    var tone = 0.0;
-    var weight = 0.0;
-    var found = 0.0;
-    for (var d = 0u; d < 8u; d++) {
-        let dir = directions[d];
-        let side = vec2<i32>(floor(vec2<f32>(-dir.y, dir.x) * r + 0.5));
-        var line = 0.0;
-        for (var k = -2; k <= 2; k++) {
-            // Too few of the points left to reach POINTS_FROM.
-            if (line + f32(3 - k) <= 5.0 * POINTS_FROM) {
-                break;
-            }
-            let q = at + vec2<i32>(floor(dir * (f32(k) * 0.6 * r) + 0.5));
-            let base = min(dot(soft_at(q + side), LUMA), dot(soft_at(q - side), LUMA));
-            let rel = (base - dot(soft_at(q), LUMA)) / max(base, 1e-4);
-            line += clamp((rel - LINE_FROM) / (LINE_FULL - LINE_FROM), 0.0, 1.0);
-        }
-        let g = smoothstep(POINTS_FROM, POINTS_FULL, line / 5.0);
-        if (g == 0.0) {
-            continue;
-        }
-        let a = soft_at(at + side);
-        let b = soft_at(at - side);
-        let base = min(dot(a, LUMA), dot(b, LUMA));
-        let k = g * max(base - here, 0.0) / max(base, 1e-4);
-        skin += k * (a + b);
-        tone += k * base;
-        weight += k;
-        found = max(found, g);
+    dst[i] = vec4<f32>(s.rgb - gf[i].rgb * s.a, s.a);
+}
+
+// The fill with the image's texture on it: faint detail (pores, grain) in
+// full, strong detail (the line itself) not. What is far darker than the
+// painted skin (nostrils, lashes) stays. gf = the image without texture finer
+// than `keep`, gc = mid; fill and near are small. value = amount.
+@compute @workgroup_size(8, 8)
+fn soften_lines(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.core_w || id.y >= p.core_h) {
+        return;
     }
-    var lift = vec3<f32>(0.0);
-    if (weight > 0.0) {
-        let base = tone / weight;
-        let f = gf[i].rgb;
-        if (dot(f, LUMA) < base) {
-            let deep = (base - dot(photo[i].rgb, LUMA)) / max(base, 1e-4);
-            let t = p.value * found * (1.0 - smoothstep(DEEP_FROM, DEEP_FULL, deep));
-            let target_rgb = skin * (base / max(dot(skin, LUMA), 1e-6));
-            lift = t * max(target_rgb - f, vec3<f32>(0.0));
-        }
+    let i = id.y * p.in_w + id.x;
+    let s = src[i];
+    let m = mask_at(i);
+    if (m <= 0.0) {
+        dst[i] = s;
+        return;
     }
-    dst[i] = vec4<f32>(s.rgb + lift, s.a);
+    let f = tone(gf[i].rgb);
+    let fine = log(tone(s.rgb) / f);
+    let mids = log(f / tone(gc[i].rgb));
+    let texture = fine * (1.0 - smoothstep(0.08, 0.2, abs(fine)))
+        + mids * (1.0 - smoothstep(0.01, 0.04, abs(mids)));
+    let q = cells(id.xy);
+    let n = between(near[q.i.x], near[q.i.y], near[q.i.z], near[q.i.w], q.t);
+    let to = between(fill[q.i.x], fill[q.i.y], fill[q.i.z], fill[q.i.w], q.t).rgb;
+    let deep = log2(tone(n.rgb / max(n.a, 1e-6)) / tone(gc[i].rgb));
+    let t = p.value * m * (1.0 - smoothstep(1.5, 2.5, deep));
+    dst[i] = vec4<f32>(mix(s.rgb, max(to, vec3<f32>(0.0)) * exp(texture), t), s.a);
 }
 
 // ---- display -------------------------------------------------------------

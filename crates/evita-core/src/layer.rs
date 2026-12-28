@@ -525,9 +525,14 @@ impl MaskSpec {
     /// sum to the coverage of the parts together. Combining them one by one
     /// would leave a dip along every border (0.75 where two parts meet half
     /// way), and intersecting them one by one would leave nothing.
+    ///
+    /// Where face parts are taken out and nothing is left, painted or not, the
+    /// value is minus their coverage. That is still "not in the mask" to every
+    /// effect, and tells `skin.wrinkles` that this is no skin to match (#11).
     pub fn combine_into(&self, sources: &[Option<SourceRows<'_>>], out: &mut [f32]) {
         assert_eq!(sources.len(), self.sources.len(), "one raster per source");
         out.fill(0.0);
+        let mut taken_out: Vec<f32> = Vec::new();
         let mut i = 0;
         while i < self.sources.len() {
             let run = self.part_run(i);
@@ -546,9 +551,15 @@ impl MaskSpec {
                         out.fill(0.0);
                     }
                 } else {
+                    if combine == Combine::Subtract {
+                        taken_out.resize(out.len(), 0.0);
+                    }
                     for (k, m) in out.iter_mut().enumerate() {
                         let u: f32 = parts.iter().map(|p| p[k].clamp(0.0, 1.0)).sum();
                         *m = combine.apply(*m, u.min(1.0));
+                        if combine == Combine::Subtract {
+                            taken_out[k] = taken_out[k].max(u.min(1.0));
+                        }
                     }
                 }
                 i += run;
@@ -582,6 +593,12 @@ impl MaskSpec {
         if self.invert {
             for m in out.iter_mut() {
                 *m = 1.0 - *m;
+            }
+            return;
+        }
+        for (m, t) in out.iter_mut().zip(&taken_out) {
+            if *m <= 0.0 {
+                *m = -t;
             }
         }
     }
@@ -1313,7 +1330,8 @@ mod face_part_tests {
             (Subtract, AiSource::Skin),
             (Subtract, AiSource::Eyes),
         ]));
-        assert!(m.iter().all(|v| v.abs() < 1e-6), "{m:?}");
+        // Below 0: not in the mask, and marked as face parts.
+        assert!(m.iter().all(|v| (v + 1.0).abs() < 1e-6), "{m:?}");
         // Intersected together they keep the union, not their overlap.
         let m = render(&spec(&[
             (Add, AiSource::Subject),

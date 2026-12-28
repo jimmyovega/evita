@@ -118,7 +118,7 @@ From the Windows M2 session (`docs/explore/M2.md`). Regression tests for #81, #8
 | layers | add two masks (button and brush), paint, a different exposure on each; each changes only its own area; delete restores the area exactly; undo/redo of the delete; 10 masks: preview time when the last or the first mask changes, and how many stages re-render | #91 timings |
 | heal | three planted spots, one click each with the blemish tool: each spot is where and as big as the click, on a layer of its own that switches off; dragging heals one spot and paints no line; clone, move, undo, export and project file | #151 |
 | blemishes | four red spots planted on the public portrait's skin don't show after a click each; preview matches export | #151 |
-| wrinkles | two planted dark lines: painting one with the wrinkle brush softens it and changes nothing outside the stroke; strength 0 is exact; its settings sit right under the brush button; erase, undo, export and project file; on the public portrait, a stroke over the whole face leaves eyes, brows, lips and hair as they are; slider time | #11 (fails without the face-part protection) |
+| wrinkles | two planted dark lines: painting one with the wrinkle brush softens it and changes nothing outside the stroke; strength 0 is exact; its settings sit right under the brush button; erase, undo, export and project file; on the public portrait, a stroke over the whole face leaves eyes, brows, lips and hair as they are and the skin's mean colour within 6/255; slider time | #11 (fails without the face-part protection) |
 
 Each mission was checked against its bug: putting #80, #81, #82 or #87 back makes it fail.
 

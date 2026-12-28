@@ -81,6 +81,61 @@ impl SkinParams {
     }
 }
 
+/// Wrinkle softening in pixels of the buffer it runs on (already scaled for a
+/// preview proxy).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineParams {
+    /// 0..1: how far to fade what is painted into the skin around it.
+    pub amount: f32,
+    /// The widest line or fold to take away.
+    pub width: f32,
+    /// Detail finer than this sigma is texture (pores, grain).
+    pub keep: f32,
+}
+
+impl LineParams {
+    /// Sigma that separates shading from the coarsest texture. It stops
+    /// growing with the width: pores are as big beside a fold as beside a line.
+    pub fn sigma_mid(&self) -> f32 {
+        (self.width / 8.0).clamp(1.5 * self.keep, 4.0 * self.keep)
+    }
+
+    /// Sigma of the average of the painted skin that sources must resemble.
+    pub fn sigma_near(&self) -> f32 {
+        self.width * 2.0 / 3.0
+    }
+
+    /// Sigmas the skin around the stroke is gathered at, narrow first. Close
+    /// to the stroke's edge the narrow ones decide, so no seam shows there.
+    pub fn sigmas_fill(&self) -> [f32; 4] {
+        [1.0 / 6.0, 1.0 / 3.0, 2.0 / 3.0, 4.0 / 3.0].map(|k| k * self.width)
+    }
+
+    /// How many times smaller the fill is worked out: its narrowest sigma
+    /// stays at 2.5 cells or more. At most [`Self::MAX_SHRINK`].
+    pub fn shrink(&self) -> u32 {
+        match self.width {
+            60.0.. => 4,
+            30.0.. => 2,
+            _ => 1,
+        }
+    }
+
+    /// Tiles that start at a multiple of this share their cells, so they show
+    /// no seams.
+    pub const MAX_SHRINK: u32 = 4;
+
+    /// Pixels of context a tile needs around its core.
+    pub fn halo(&self) -> u32 {
+        // The fill is gathered twice (see `fill_missed`), on cells of `k` px;
+        // averaging into cells and back takes up to a cell each time.
+        let k = self.shrink();
+        let small = |sigma: f32| box_radius(sigma / k as f32);
+        3 * box_radius(self.sigma_mid())
+            + k * (3 * small(self.sigma_near()) + 6 * small(self.sigmas_fill()[3]) + 4)
+    }
+}
+
 /// Box radius whose three passes approximate a Gaussian of `sigma`
 /// (variance of n boxes of width 2r+1 is n((2r+1)² − 1)/12).
 pub fn box_radius(sigma: f32) -> u32 {
@@ -374,6 +429,142 @@ impl Kernels {
                 (3, Res::Buf(mask_buf)),
                 (4, Res::Buf(&gf.buf)),
                 (5, Res::Buf(&gc.buf)),
+            ],
+        );
+        dst
+    }
+
+    /// Fade what is painted into the skin around it, texture kept. Matches
+    /// [`crate::cpu::soften_lines`].
+    pub fn soften_lines_into(
+        &self,
+        ctx: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        src: &GpuImage,
+        mask: Option<&GpuMask>,
+        lp: LineParams,
+    ) -> GpuImage {
+        let (w, h) = (src.width, src.height);
+        if let Some(m) = mask {
+            assert_eq!((m.width, m.height), (w, h), "mask matches the image");
+        }
+        let mask_buf = mask.map_or(&self.no_mask, |m| &m.buf);
+        let p = Params {
+            value: lp.amount,
+            flags: u32::from(mask.is_some()),
+            ..Params::whole(w, h)
+        };
+        let k = lp.shrink();
+        let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+        let reduce = |enc: &mut wgpu::CommandEncoder, src: &GpuImage| {
+            let dst = self.new_image(ctx, sw, sh);
+            let p = Params {
+                core_w: sw,
+                core_h: sh,
+                radius: k,
+                ..Params::whole(w, h)
+            };
+            self.pass(ctx, enc, &self.fill_reduce, src, &dst, p);
+            dst
+        };
+        let tmp = self.new_image(ctx, w, h);
+        let blur = |enc: &mut wgpu::CommandEncoder, sigma: f32| {
+            let out = self.new_image(ctx, w, h);
+            self.box_passes(ctx, enc, src, &tmp, &out, box_radius(sigma), 3);
+            out
+        };
+        let small_tmp = self.new_image(ctx, sw, sh);
+        let small_blur = |enc: &mut wgpu::CommandEncoder, src: &GpuImage, sigma: f32| {
+            let out = self.new_image(ctx, sw, sh);
+            let r = box_radius(sigma / k as f32);
+            self.box_passes(ctx, enc, src, &small_tmp, &out, r, 3);
+            out
+        };
+        let fine = blur(enc, lp.keep);
+        let mid = blur(enc, lp.sigma_mid());
+        let packed = self.new_image(ctx, w, h);
+        self.dispatch(
+            ctx,
+            enc,
+            &self.skin_pack,
+            p,
+            &[
+                (0, Res::Buf(&mid.buf)),
+                (1, Res::Buf(&packed.buf)),
+                (3, Res::Buf(mask_buf)),
+            ],
+        );
+        let near = reduce(enc, &packed);
+        let near = small_blur(enc, &near, lp.sigma_near());
+        self.dispatch(
+            ctx,
+            enc,
+            &self.fill_sources,
+            Params { radius: k, ..p },
+            &[
+                (0, Res::Buf(&mid.buf)),
+                (1, Res::Buf(&packed.buf)),
+                (3, Res::Buf(mask_buf)),
+                (4, Res::Buf(&near.buf)),
+                (5, Res::Buf(&src.buf)),
+            ],
+        );
+        let sources = reduce(enc, &packed);
+        // Widest first. `base` is the fill to correct, if there is one yet.
+        let gather = |enc: &mut wgpu::CommandEncoder, from: &GpuImage, base: Option<&GpuImage>| {
+            let mut fill: Option<GpuImage> = None;
+            for sigma in lp.sigmas_fill().into_iter().rev() {
+                let around = small_blur(enc, from, sigma);
+                let dst = self.new_image(ctx, sw, sh);
+                let first = if fill.is_none() { 4 } else { 0 };
+                let under = fill.as_ref().or(base).unwrap_or(&near);
+                self.dispatch(
+                    ctx,
+                    enc,
+                    &self.fill_pull,
+                    Params {
+                        flags: first | if base.is_some() { 8 } else { 0 },
+                        ..Params::whole(sw, sh)
+                    },
+                    &[
+                        (0, Res::Buf(&under.buf)),
+                        (1, Res::Buf(&dst.buf)),
+                        (4, Res::Buf(&around.buf)),
+                        (5, Res::Buf(&base.unwrap_or(&near).buf)),
+                    ],
+                );
+                fill = Some(dst);
+            }
+            fill.expect("four sigmas")
+        };
+        let average = gather(enc, &sources, None);
+        let missed = self.new_image(ctx, sw, sh);
+        self.dispatch(
+            ctx,
+            enc,
+            &self.fill_missed,
+            Params::whole(sw, sh),
+            &[
+                (0, Res::Buf(&sources.buf)),
+                (1, Res::Buf(&missed.buf)),
+                (4, Res::Buf(&average.buf)),
+            ],
+        );
+        let fill = gather(enc, &missed, Some(&average));
+        let dst = self.new_image(ctx, w, h);
+        self.dispatch(
+            ctx,
+            enc,
+            &self.soften_lines,
+            Params { radius: k, ..p },
+            &[
+                (0, Res::Buf(&src.buf)),
+                (1, Res::Buf(&dst.buf)),
+                (3, Res::Buf(mask_buf)),
+                (4, Res::Buf(&fine.buf)),
+                (5, Res::Buf(&mid.buf)),
+                (7, Res::Buf(&fill.buf)),
+                (8, Res::Buf(&near.buf)),
             ],
         );
         dst

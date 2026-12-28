@@ -18,7 +18,7 @@ pub mod cpu;
 pub mod resident;
 pub mod tile;
 
-pub use resident::{GpuImage, GpuMask, Overlay, SkinParams, box_radius};
+pub use resident::{GpuImage, GpuMask, LineParams, Overlay, SkinParams, box_radius};
 
 use evita_core::ImageF32;
 use std::sync::mpsc;
@@ -156,6 +156,11 @@ pub struct Kernels {
     box_blur_v: wgpu::ComputePipeline,
     skin_pack: wgpu::ComputePipeline,
     skin_combine: wgpu::ComputePipeline,
+    fill_reduce: wgpu::ComputePipeline,
+    fill_sources: wgpu::ComputePipeline,
+    fill_pull: wgpu::ComputePipeline,
+    fill_missed: wgpu::ComputePipeline,
+    soften_lines: wgpu::ComputePipeline,
     to_display: wgpu::ComputePipeline,
     tint: wgpu::ComputePipeline,
     mask_blend: wgpu::ComputePipeline,
@@ -185,6 +190,11 @@ impl Kernels {
             box_blur_v: pipeline("box_blur_v"),
             skin_pack: pipeline("skin_pack"),
             skin_combine: pipeline("skin_combine"),
+            fill_reduce: pipeline("fill_reduce"),
+            fill_sources: pipeline("fill_sources"),
+            fill_pull: pipeline("fill_pull"),
+            fill_missed: pipeline("fill_missed"),
+            soften_lines: pipeline("soften_lines"),
             to_display: pipeline("to_display"),
             tint: pipeline("tint"),
             mask_blend: pipeline("mask_blend"),

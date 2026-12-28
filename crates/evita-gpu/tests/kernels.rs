@@ -375,3 +375,36 @@ fn mask_blend_matches_cpu() {
     );
     assert!(d <= 1e-6, "{d}");
 }
+
+/// #11: wrinkle softening on the GPU matches the CPU, with and without a mask,
+/// including windows bigger than the image and a blur radius that rounds to 0.
+#[test]
+fn resident_soften_lines_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let (ctx, k) = &*g;
+    let img = pattern(70, 48);
+    let mask: Vec<f32> = (0..70 * 48)
+        .map(|i| ((18.0 - ((i % 70) as f32 - 35.0).abs()) / 9.0).clamp(0.0, 1.0))
+        .collect();
+    for (width, keep) in [(6.0, 1.5), (1.0, 0.2), (30.0, 1.5), (90.0, 3.0)] {
+        for mask in [None, Some(&mask[..])] {
+            let lp = evita_gpu::LineParams {
+                amount: 0.8,
+                width,
+                keep,
+            };
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            let src = k.upload(ctx, &img);
+            let gm = mask.map(|m| k.upload_mask(ctx, 70, 48, m));
+            let out = k.soften_lines_into(ctx, &mut enc, &src, gm.as_ref(), lp);
+            let got = k.download(ctx, enc, &out).unwrap();
+            let want = cpu::soften_lines(&img, mask, lp);
+            assert!(
+                width == 1.0 || max_diff(&want, &img) > 0.01,
+                "the effect did something"
+            );
+            let d = max_diff(&got, &want);
+            assert!(d <= 5e-4, "width {width}, mask {}: {d}", mask.is_some());
+        }
+    }
+}

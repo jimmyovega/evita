@@ -7,7 +7,7 @@
 //! the brush paint on that layer (painting with "Whole image" selected adds a
 //! layer). Every action is one undo step.
 
-use crate::edits::{EXPOSURE, Edits, SKIN, Target};
+use crate::edits::{EXPOSURE, Edits, LINE_WIDTH, SKIN, Target, WRINKLES};
 use evita_core::edge::{self, Edge};
 use evita_core::{AiMasks, AiSource, Combine, EVERYWHERE, LayerId, MaskSource, MaskSpec};
 
@@ -375,6 +375,48 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
     out
 }
 
+/// The settings of a wrinkle layer (#11), shown under the wrinkle brush's
+/// button.
+pub fn wrinkle_settings(ui: &mut egui::Ui, e: &mut Edits, t: Target) -> Outcome {
+    let mut out = Outcome::default();
+    let mut on = e.enabled(t, WRINKLES);
+    if ui.checkbox(&mut on, "Soften wrinkles").changed() {
+        e.set_enabled(t, WRINKLES, on);
+        out.step("Wrinkles on/off");
+    }
+    for (name, label, tip) in [
+        (
+            "amount",
+            "Strength",
+            "How far to fade what you painted into the skin around it; 0 changes nothing",
+        ),
+        (
+            "width",
+            "Line width",
+            "The widest line or fold to take away. Raise it for a smile fold, lower it for fine lines",
+        ),
+    ] {
+        let mut v = e.param(t, WRINKLES, name);
+        let s = if name == "width" {
+            egui::Slider::new(&mut v, LINE_WIDTH)
+                .logarithmic(true)
+                .step_by(1.0)
+                .suffix(" px")
+        } else {
+            egui::Slider::new(&mut v, 0.0..=1.0).step_by(0.01)
+        };
+        let r = ui.add(s.text(label)).on_hover_text(tip);
+        if r.changed() {
+            e.set_param(t, WRINKLES, name, v);
+            out.changed = true;
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            out.commit = Some(label);
+        }
+    }
+    out
+}
+
 /// Where whole-image skin smoothing applies (#139): detected skin, or the
 /// whole photo when asked for.
 fn skin_target(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcome {
@@ -496,7 +538,17 @@ pub fn side(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks, show_mask: &mut 
     out.merge(adjustments(ui, e, ai));
     if e.selected_layer().is_some() {
         ui.add_space(8.0);
-        out.merge(mask_sources(ui, e, ai));
+        if e.selected_layer().is_some_and(Edits::is_wrinkle_layer) {
+            // Its mask is the strokes minus the face parts, rarely changed:
+            // folded, so the brush tools below stay in reach.
+            let r =
+                egui::CollapsingHeader::new("Mask details").show(ui, |ui| mask_sources(ui, e, ai));
+            if let Some(o) = r.body_returned {
+                out.merge(o);
+            }
+        } else {
+            out.merge(mask_sources(ui, e, ai));
+        }
     }
     out
 }

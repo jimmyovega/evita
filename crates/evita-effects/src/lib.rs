@@ -15,7 +15,6 @@
 //! proxy shows what the export will look like.
 #![forbid(unsafe_code)]
 
-pub mod blemish;
 pub mod heal;
 
 use evita_core::{AiMasks, EditOp, EditStack, ImageF32, NoAiMasks, mask::Frame};
@@ -518,7 +517,7 @@ pub fn render_with(
         .frame
         .unwrap_or_else(|| Frame::whole(img.width(), img.height()));
     let mut img = img;
-    heal::apply(&mut img, &edits.spots, frame);
+    heal::apply(&mut img, &edits.visible_spots(), frame);
     if steps.is_empty() {
         return Ok((img, report));
     }
@@ -657,7 +656,6 @@ mod tests {
         EditStack {
             ops: ops.to_vec(),
             layers: Vec::new(),
-            spots: Vec::new(),
         }
     }
 
@@ -712,7 +710,6 @@ mod tests {
         let e = EditStack {
             ops: vec![],
             layers: vec![hidden],
-            spots: Vec::new(),
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -740,7 +737,6 @@ mod tests {
             let e = EditStack {
                 ops: vec![],
                 layers: vec![layer(1, half_mask(), &ops)],
-                spots: Vec::new(),
             };
             let msg = validate(&e).unwrap_err().to_string();
             assert!(msg.starts_with("layer \"L1\": op 1"), "{msg}");
@@ -769,7 +765,6 @@ mod tests {
                 half_mask(),
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
-            spots: Vec::new(),
         };
         let (out, _) = render(&e, img(), None).unwrap();
         let m = half_mask().rasterize(4, 3);
@@ -788,7 +783,6 @@ mod tests {
                 Mask::default(),
                 &[EditOp::new("exposure").with("ev", 1.0)],
             )],
-            spots: Vec::new(),
         };
         assert_eq!(render(&e, img(), None).unwrap().0, img());
     }
@@ -826,12 +820,10 @@ mod tests {
         let both = EditStack {
             ops: vec![],
             layers: vec![a.clone(), b.clone()],
-            spots: Vec::new(),
         };
         let only = |l: &Layer| EditStack {
             ops: vec![],
             layers: vec![l.clone()],
-            spots: Vec::new(),
         };
         let base = pattern(w, h);
         let (out, _) = render(&both, base.clone(), None).unwrap();
@@ -879,7 +871,6 @@ mod tests {
                 dot(0.3, 0.4),
                 &[EditOp::new("skin.smooth").with("size", 6.0)],
             )],
-            spots: Vec::new(),
         };
         let (before, _) = render(&base_edits, pattern(w, h), None).unwrap();
         let mut added = base_edits.clone();
@@ -938,18 +929,23 @@ mod tests {
             mode: SpotMode::Clone,
         };
         let mut edits = global(&[EditOp::new("exposure").with("ev", 1.0)]);
-        edits.spots = vec![spot];
+        let mut blemishes = Layer::new(LayerId(1), "Blemishes");
+        blemishes.spots = Some(vec![spot]);
+        edits.layers = vec![blemishes.clone()];
         let (out, _) = render(&edits, img.clone(), None).unwrap();
         // Cloned from the band (0.1), then exposure doubles it.
         assert!((out.get(40, 32)[0] - 0.2).abs() < 1e-5);
         assert!((out.get(20, 32)[0] - 1.0).abs() < 1e-5, "elsewhere 0.5 x 2");
         // With no ops the spots still render.
-        let only = EditStack {
-            spots: vec![spot],
+        let mut only = EditStack {
+            layers: vec![blemishes],
             ..Default::default()
         };
-        let (out, _) = render(&only, img, None).unwrap();
+        let (out, _) = render(&only, img.clone(), None).unwrap();
         assert!((out.get(40, 32)[0] - 0.1).abs() < 1e-5);
+        // Their layer switched off: the photo as it was.
+        only.layers[0].visible = false;
+        assert_eq!(render(&only, img.clone(), None).unwrap().0, img);
     }
 
     #[test]
@@ -970,7 +966,6 @@ mod tests {
         let e = EditStack {
             ops: vec![],
             layers: vec![layer(1, mask, &[EditOp::new("exposure").with("ev", -0.5)])],
-            spots: Vec::new(),
         };
         let (full, _) = render(&e, whole.clone(), None).unwrap();
         let (x0, y0, cw, ch) = (7u32, 5u32, 20u32, 18u32);

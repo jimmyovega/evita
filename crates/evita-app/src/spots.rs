@@ -1,106 +1,19 @@
-//! The heal tool (#151): spots on the canvas and their list in the panel.
+//! The blemish tool (#151): spots on the canvas and their list in the panel.
 //!
-//! With the Heal tool (J), a click heals a spot the size of the brush: Evita
-//! picks a nearby source on skin and matches it to the colour around the spot.
-//! In Clone mode a click copies from the point set with Alt-click. Dragging a
-//! spot moves it; the list deletes spots. Every action is one undo step.
-//!
-//! The blemish brush (K) heals only the blemishes inside the stroke the user
-//! paints (`evita_effects::blemish`): each one it finds becomes an ordinary
-//! heal spot, so it can be moved or deleted like any other, and a stroke is
-//! one undo step. Its sensitivity and mole setting apply to the next stroke.
+//! A click (K, or J) heals one spot the size of the brush: Evita picks a
+//! nearby source on skin and matches it to the colour around the spot. The
+//! user chooses the place and the size; nothing is detected, and dragging
+//! doesn't paint. In Clone mode a click copies from the point set with
+//! Alt-click. Dragging a spot moves it; the list deletes spots. Every action
+//! is one undo step. The spots live on a blemish layer, listed under Masks.
 
 use crate::edits::Edits;
 use crate::preview::Preview;
 use crate::view::View;
 use egui::{Color32, Painter, Pos2, Rect, Stroke as UiStroke, pos2};
 use evita_core::spot::MAX_SPOT_RADIUS;
-use evita_core::{AiSource, ImageF32, Spot, SpotMode};
-use evita_effects::{blemish, heal};
-use evita_vision::Scene;
-
-/// The blemish brush's settings.
-#[derive(Debug, Clone, Copy)]
-pub struct BlemishBrush {
-    /// 0 = only obvious spots, 1 = faint marks too.
-    pub sensitivity: f32,
-    /// Heal moles too (kept by default).
-    pub moles: bool,
-}
-
-impl Default for BlemishBrush {
-    fn default() -> Self {
-        Self {
-            sensitivity: blemish::SENSITIVITY,
-            moles: false,
-        }
-    }
-}
-
-/// Heal spots for the blemishes inside a stroke (`points` and `radius` in
-/// long-edge units) on the photo `full`, with sources picked on the preview,
-/// clear of `existing` spots and of each other. Spots already healed are
-/// skipped.
-pub fn blemish_spots(
-    full: &ImageF32,
-    preview: &Preview,
-    scene: Option<&Scene>,
-    points: &[[f32; 2]],
-    radius: f32,
-    settings: BlemishBrush,
-    existing: &[Spot],
-) -> Vec<Spot> {
-    let t = std::time::Instant::now();
-    let masks = scene.map(Scene::masks);
-    let skin = |f| masks.as_ref().and_then(|m| m.blemish_area(f));
-    let keep_out = |f| masks.as_ref().and_then(|m| m.blemish_keep_out(f));
-    let face = blemish::Face {
-        skin: &skin,
-        keep_out: &keep_out,
-    };
-    let stroke = blemish::Stroke { points, radius };
-    let found = blemish::find(full, stroke, &face, settings.sensitivity);
-    let frame = preview.frame();
-    let ai = preview.ai();
-    let skin = ai
-        .has(AiSource::Skin)
-        .then(|| ai.raster(AiSource::Skin, frame))
-        .flatten();
-    let mut placed: Vec<Spot> = existing.to_vec();
-    let first = placed.len();
-    for c in found.iter().filter(|c| settings.moles || !c.mole) {
-        let healed = existing
-            .iter()
-            .any(|s| (s.at[0] - c.at[0]).hypot(s.at[1] - c.at[1]) <= s.radius * 0.6);
-        if healed {
-            continue;
-        }
-        let radius = c.radius.clamp(1e-4, MAX_SPOT_RADIUS);
-        let offset = heal::pick_source(
-            preview.proxy(),
-            frame,
-            c.at,
-            radius,
-            &placed,
-            skin.as_deref(),
-        );
-        placed.push(Spot {
-            at: c.at,
-            radius,
-            offset: offset.map(|v| v.clamp(-1.0, 1.0)),
-            mode: SpotMode::Heal,
-        });
-    }
-    let out = placed.split_off(first);
-    log::info!(
-        "blemish brush: {} found ({} moles), {} healed in {:.0} ms",
-        found.len(),
-        found.iter().filter(|c| c.mole).count(),
-        out.len(),
-        t.elapsed().as_secs_f64() * 1e3
-    );
-    out
-}
+use evita_core::{AiSource, Spot, SpotMode};
+use evita_effects::heal;
 
 /// What the heal tool does on the next click, and where Clone copies from.
 #[derive(Debug, Clone, Default)]
@@ -112,7 +25,6 @@ pub struct HealTool {
     pub moving: Option<usize>,
     /// A hint for the panel (e.g. no clone source yet).
     pub note: Option<String>,
-    pub blemish: BlemishBrush,
 }
 
 /// The spot under `at` (long-edge units), topmost first.
@@ -214,19 +126,18 @@ pub struct PanelOut {
     pub commit: Option<&'static str>,
 }
 
-/// The Spots section of the side panel. `brush`: the blemish brush is the
-/// tool, so its settings show.
-pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, brush: bool) -> PanelOut {
+/// The blemish tool's settings and the spots of its layer, shown under its
+/// button.
+pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool) -> PanelOut {
     let mut out = PanelOut::default();
-    if brush {
-        let b = &mut tool.blemish;
-        ui.add(egui::Slider::new(&mut b.sensitivity, 0.0..=1.0).text("Sensitivity"))
-            .on_hover_text(
-                "Low: only obvious spots. High: fainter marks too. Applies to the next stroke.",
-            );
-        ui.checkbox(&mut b.moles, "Remove moles too")
-            .on_hover_text("Moles are kept by default: they're part of what a face looks like");
-    }
+    let name = e.find_blemish_layer().and_then(|id| e.layer(id));
+    match name.map(|l| l.name.clone()) {
+        Some(n) => ui.label(egui::RichText::new(n).strong()),
+        None => ui.label(
+            egui::RichText::new("Click a blemish to heal it: one spot, the size of the brush.")
+                .weak(),
+        ),
+    };
     let commit = &mut out.commit;
     ui.horizontal(|ui| {
         ui.label("Spot mode:");
@@ -235,6 +146,14 @@ pub fn panel(ui: &mut egui::Ui, e: &mut Edits, tool: &mut HealTool, brush: bool)
         ui.selectable_value(&mut tool.mode, SpotMode::Clone, "Clone")
             .on_hover_text("Copies from the point you Alt-click, as it is: for hair across skin or edges next to an eye or lip");
     });
+    if ui
+        .button("New blemish layer")
+        .on_hover_text("Keep other spots apart, to switch on or off or delete on their own")
+        .clicked()
+    {
+        e.add_blemish_layer();
+        *commit = Some("Add blemish layer");
+    }
     if let Some(n) = &tool.note {
         ui.label(egui::RichText::new(n).weak());
     }

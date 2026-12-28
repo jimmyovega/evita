@@ -228,6 +228,9 @@ pub fn mask_sources(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outco
             out.commit_on_release = Some("Mask colour");
         }
     });
+    if Edits::is_blemish_layer(&layer) {
+        return out; // Its spots aren't limited by a mask.
+    }
     let mut remove = None;
     for (i, item) in layer.mask.sources.iter().enumerate() {
         ui.horizontal(|ui| {
@@ -323,6 +326,11 @@ pub fn adjustments(ui: &mut egui::Ui, e: &mut Edits, ai: &dyn AiMasks) -> Outcom
         None => "Adjustments: Whole image".to_owned(),
     };
     ui.label(egui::RichText::new(title).strong());
+    if e.selected_layer().is_some_and(Edits::is_blemish_layer) {
+        let note = "This layer holds blemish spots only. They are listed under the Blemish button.";
+        ui.label(egui::RichText::new(note).weak());
+        return out;
+    }
 
     ui.heading("Light");
     let mut ev = e.param(t, EXPOSURE, "ev");
